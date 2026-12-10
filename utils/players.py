@@ -13,6 +13,7 @@ from utils.data_parser import list_episodes
 from utils.net_tools import requests_urllib, save_sub_file
 from utils.python_mpv_jsonipc import MPV
 from utils.tools import activate_window_by_pid
+from utils.version_filter import paths_equal
 
 logger = MyLogger()
 prefetch_data = dict(on=True, stop_sec_dict={}, done_list=[])
@@ -209,27 +210,38 @@ title=Main
     return chap_path
 
 
-def episode_matches_data(ep, data):
-    """Whether a parsed episode entry is the one currently playing."""
-    return bool(
-        (data.get('item_id') and ep.get('item_id') == data['item_id'])
-        or (data.get('media_source_id') and ep.get('media_source_id') == data['media_source_id'])
-        or (data.get('file_path') and ep.get('file_path') == data['file_path'])
-        or (data.get('index') is not None and ep.get('index') == data['index'])
-    )
-
-
 def locate_current_index(episodes, data):
     """Index of the playing episode, falling back to basename then 0.
 
-    Locating only by basename leaves ``cur_index = None`` when multiple
-    versions have different names, which used to crash the playlist window
-    arithmetic.
+    Identity fields are tested in priority order over the whole list, so a
+    same-numbered episode from another season can never shadow the real
+    ``item_id`` match. ``index`` is only used when it is unambiguous.
     """
-    index = next((i for i, ep in enumerate(episodes) if episode_matches_data(ep, data)), None)
-    if index is None:
-        index = next((i for i, ep in enumerate(episodes)
-                      if ep.get('basename') == data.get('basename')), None)
+    for field in ('item_id', 'media_source_id', 'file_path'):
+        wanted = data.get(field)
+        if not wanted:
+            continue
+        for i, ep in enumerate(episodes):
+            value = ep.get(field)
+            if not value:
+                continue
+            if field == 'file_path':
+                if paths_equal(value, wanted):
+                    return i
+            elif value == wanted:
+                return i
+
+    index = data.get('index')
+    if index is not None:
+        parent = (data.get('main_ep_info') or {}).get('ParentIndexNumber')
+        matches = [i for i, ep in enumerate(episodes)
+                   if ep.get('index') == index
+                   and (parent is None or ep.get('ParentIndexNumber') == parent)]
+        if len(matches) == 1:
+            return matches[0]
+
+    index = next((i for i, ep in enumerate(episodes)
+                  if ep.get('basename') == data.get('basename')), None)
     if index is None:
         logger.warn('playlist: current episode not found, default to first')
         return 0
@@ -263,7 +275,8 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
         for ep in eps:
             basename = ep['basename']
             media_title = ep['media_title']
-            if basename == data['basename']:
+            # 用定位阶段写入的标记，而不是 basename：多版本时 basename 可能不同。
+            if ep.get('is_start_file'):
                 if intro_end := ep.get('intro_end'):
                     chap_path = mpv_intro_chapters_maker(start=ep['intro_start'], end=intro_end, file_name=basename)
                     mpv.command('set_property', 'chapters-file', chap_path)

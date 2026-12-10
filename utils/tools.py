@@ -350,6 +350,7 @@ def version_prefer_emby(sources):
 
 
 def version_prefer_for_playlist(_ep_success_map, current_key, file_path, cur_list, eps_data):
+    """Deprecated compatibility wrapper; new code calls version_filter directly."""
     enabled = configs.raw.getboolean('dev', 'version_prefer_for_playlist', fallback=True)
     rules = configs.ini_str_split('dev', 'version_prefer')
     res = _select_preferred_versions(cur_list, eps_data, _ep_success_map, current_key,

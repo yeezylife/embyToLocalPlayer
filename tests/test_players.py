@@ -1,11 +1,12 @@
 import os
 import sys
+import threading
 import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from utils.players import init_player_instance, locate_current_index  # noqa: E402
+from utils.players import init_player_instance, locate_current_index, playlist_add_mpv  # noqa: E402
 
 
 def episode(item_id, basename, index=None, path=''):
@@ -30,6 +31,66 @@ class LocateCurrentTest(unittest.TestCase):
         episodes = [episode('1', 'a.mkv'), episode('2', 'b.mkv')]
         current = episode('9', 'z.mkv', index=9)
         self.assertEqual(locate_current_index(episodes, current), 0)
+
+    def test_item_id_wins_over_same_index_from_another_season(self):
+        episodes = [episode('205', 'S02E05.mkv', 5),
+                    episode('105', 'S01E05.mkv', 5),
+                    episode('103', 'S01E03.mkv', 3)]
+        current = episode('105', 'S01E05.mkv', 5)
+        self.assertEqual(locate_current_index(episodes, current), 1)
+
+    def test_index_fallback_only_when_unambiguous(self):
+        episodes = [{'index': 5, 'basename': 'a.mkv'},
+                    {'index': 3, 'basename': 'b.mkv'}]
+        current = {'index': 3, 'basename': 'b.mkv'}
+        self.assertEqual(locate_current_index(episodes, current), 1)
+
+
+class _FakeMpv:
+    is_iina = False
+    is_mpvnet = False
+
+    def __init__(self):
+        self.commands = []
+        self.done = threading.Event()
+
+    def command(self, *args):
+        self.commands.append(args)
+        if args == ('get_property', 'command-list'):
+            return [{'name': 'loadfile', 'args': [{'name': 'index'}]}]
+        if args == ('script-message', 'etlp-playlist-done'):
+            self.done.set()
+        return None
+
+    def wait_for_property(self, *_args):
+        pass
+
+
+class PlaylistAddTest(unittest.TestCase):
+    def test_current_episode_is_not_appended_when_basename_differs(self):
+        current = {
+            'item_id': '105', 'media_source_id': 'src-105', 'index': 5,
+            'basename': 'S01E05.VCB.mkv', 'media_title': 'S01E05 VCB',
+            'media_path': '/media/current', 'file_path': '/media/current',
+            'sub_file': None, 'fake_name': 'current', 'intro_end': None,
+        }
+        other = {
+            'item_id': '106', 'media_source_id': 'src-106', 'index': 6,
+            'basename': 'S01E06.VCB.mkv', 'media_title': 'S01E06 VCB',
+            'media_path': '/media/other', 'file_path': '/media/other',
+            'sub_file': None, 'fake_name': 'other', 'intro_end': None,
+        }
+        data = {
+            'item_id': '105', 'media_source_id': 'src-105',
+            'basename': 'S01E05.Baha.mkv',  # different version name
+            'file_path': '/media/current', 'mount_disk_mode': False,
+            'sub_file': '', 'gui_without_confirm': None,
+        }
+        mpv = _FakeMpv()
+        playlist_add_mpv(mpv, data, eps_data=[current, other])
+        self.assertTrue(mpv.done.wait(2))
+        loadfiles = [cmd for cmd in mpv.commands if cmd[0] == 'loadfile']
+        self.assertEqual([cmd[1] for cmd in loadfiles], ['/media/other'])
 
 
 class InitPlayerTest(unittest.TestCase):

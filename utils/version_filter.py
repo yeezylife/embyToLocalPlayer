@@ -137,8 +137,13 @@ def build_episode_template_regex(name, index):
     text = _RE_EP.sub(_EP_PH, text)
     text = _RE_ZH_EP.sub(_EP_PH, text)
     if index is not None:
-        number_re = re.compile(r'([\s\-_.\[(]|^)0*%d([\s\-_.\])]|$)' % index, re.I)
-        text = number_re.sub(lambda m: f'{m.group(1)}{_EP_PH}{m.group(2)}', text)
+        try:
+            index_num = int(index)
+        except (TypeError, ValueError):
+            index_num = None
+        if index_num is not None:
+            number_re = re.compile(r'([\s\-_.\[(]|^)0*%d([\s\-_.\])]|$)' % index_num, re.I)
+            text = number_re.sub(lambda m: f'{m.group(1)}{_EP_PH}{m.group(2)}', text)
 
     if _SEASON_EP_PH not in text and _EP_PH not in text:
         return None
@@ -385,7 +390,9 @@ def version_filter(episodes, file_path, media_source_id='', playlist=False,
         if prefer:
             return _merge_by_key(prefer, template_partial, seq_keys) \
                 if template_partial else prefer
-        return template_partial or list(episodes)
+        # A partial template cannot fill unmatched episode keys on its own.
+        # Keep the original list instead of silently dropping those episodes.
+        return list(episodes)
 
     builtin_kind, builtin_res = _builtin_pass(
         episodes, eps_after, ep_current, seq_keys, cut_keys, _name_rules(file_path))

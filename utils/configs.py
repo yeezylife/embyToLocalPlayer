@@ -68,7 +68,9 @@ class RotatingLogFile:
                 self.file.close()
 
     def flush(self):
-        pass
+        with self.lock:
+            if not self.file.closed:
+                self.file.flush()
 
 
 class Stdout:
@@ -90,7 +92,12 @@ class Stdout:
             self.log_file.write(log)
 
     def flush(self):
-        pass
+        try:
+            raw_stdout.flush()
+        except ValueError:
+            pass
+        if self.log_file:
+            self.log_file.flush()
 
 
 if mini_conf().get('dev', 'log_file', fallback=''):

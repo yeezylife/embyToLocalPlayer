@@ -633,10 +633,17 @@ def list_episodes(data: dict):
         return False
 
     def fill_miss_eps_item(episodes_data):
-        # 旧版 Emby 每集每个版本一个条目；新版会把所有版本塞进同一集的
-        # MediaSources。仅对后者扁平化，避免管理员账号下重复入列。
-        # 随机播放列表保持“一项一集”，否则顺序和条目数都会被破坏。
-        if playlist_info or has_legacy_shape(episodes_data):
+        if playlist_info:
+            return episodes_data
+        if data['server'] == 'emby':
+            # 旧版 Emby 每集每个版本一个条目；新版会把所有版本塞进同一集的
+            # MediaSources。仅对后者扁平化，避免管理员账号下重复入列。
+            if has_legacy_shape(episodes_data):
+                return episodes_data
+        elif main_ep_info.get('CanDelete') \
+                or match_version_range(data['server_version'], '0-4.8.99'):
+            # Jellyfin 没有 version_filter 兜底，保持旧的 CanDelete/版本判定，
+            # 避免给管理员的多版本季平白增加重复条目。
             return episodes_data
 
         id_set = set()

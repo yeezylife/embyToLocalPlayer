@@ -37,6 +37,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/redirect':
             self._send(302, {}, {'Location': '/json'})
+        elif self.path == '/multiple':
+            self._send(300, {'choices': []})
         elif self.path.startswith('/json'):
             self._send(200, {'path': self.path})
         else:
@@ -86,6 +88,33 @@ class NetToolsTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as raised:
             net_tools.requests_urllib(f'{self.base}/missing', get_json=True)
         self.assertEqual(raised.exception.code, 404)
+        raised.exception.close()
+
+    def test_unhandled_3xx_is_an_error(self):
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            net_tools.requests_urllib(f'{self.base}/multiple', get_json=True)
+        self.assertEqual(raised.exception.code, 300)
+        raised.exception.close()
+
+
+class PoolCleanupTest(unittest.TestCase):
+    def test_idle_sweep_closes_expired_sockets(self):
+        class FakeConnection:
+            sock = object()
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        key = ('http', 'idle.example', 80)
+        fake = FakeConnection()
+        with net_tools._http_pool_lock:
+            net_tools._http_pool[key] = [(fake, time.monotonic() - 1000)]
+        net_tools._HTTP_POOL_LAST_SWEEP = 0
+        net_tools._sweep_http_pool(time.monotonic())
+        self.assertTrue(fake.closed)
+        with net_tools._http_pool_lock:
+            self.assertNotIn(key, net_tools._http_pool)
 
 
 class ProxyBypassTest(unittest.TestCase):
@@ -108,13 +137,23 @@ class RedirectCacheTest(unittest.TestCase):
         raw = ConfigParser()
         raw.read_dict({'dev': {'redirect_expire_minute': 'example:1'}})
         net_tools.configs.raw = raw
+        net_tools._redirect_rules_cache = (None, [])
         with net_tools._redirect_cache_lock:
             net_tools._redirect_cache.clear()
 
     def tearDown(self):
         net_tools.configs.raw = self._old_raw
+        net_tools._redirect_rules_cache = (None, [])
         with net_tools._redirect_cache_lock:
             net_tools._redirect_cache.clear()
+
+    def test_malformed_rule_is_ignored_instead_of_raising(self):
+        raw = ConfigParser()
+        raw.read_dict({'dev': {'redirect_expire_minute': 'bad-entry; example:2'}})
+        net_tools.configs.raw = raw
+        net_tools._redirect_rules_cache = (None, [])
+        rules = net_tools._redirect_expire_rules()
+        self.assertEqual([pattern.pattern for pattern, _ in rules], ['example'])
 
     def test_ttl_is_evaluated_lazily(self):
         key = 'https://example.com/a'

@@ -1,3 +1,4 @@
+import atexit
 import http.client
 import io
 import ipaddress
@@ -31,8 +32,15 @@ logger = MyLogger()
 # with a fresh connection.
 _HTTP_POOL_IDLE_SEC = 90
 _HTTP_POOL_MAX_IDLE = 4
+_HTTP_POOL_SWEEP_SEC = 30
+_HTTP_POOL_LAST_SWEEP = 0.0
 _http_pool = {}
 _http_pool_lock = threading.Lock()
+
+
+class _NotPoolable(Exception):
+    """The (possibly redirected) URL needs urllib's protocol support."""
+
 
 # Redirect URL cache: key -> (target_url, inserted_at). TTL is evaluated
 # lazily on read, so expired entries disappear even when no background thread
@@ -118,8 +126,46 @@ def _new_http_connection(key, timeout):
     return http.client.HTTPConnection(host, port, timeout=timeout)
 
 
+def _close_connections(connections):
+    for conn in connections:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _sweep_http_pool(now):
+    """Drop idle sockets that outlived their TTL; cap growth across hosts."""
+    global _HTTP_POOL_LAST_SWEEP
+    if now - _HTTP_POOL_LAST_SWEEP < _HTTP_POOL_SWEEP_SEC:
+        return
+    _HTTP_POOL_LAST_SWEEP = now
+    expired = []
+    with _http_pool_lock:
+        for key in list(_http_pool):
+            alive = []
+            for conn, stamp in _http_pool[key]:
+                if now - stamp <= _HTTP_POOL_IDLE_SEC and conn.sock is not None:
+                    alive.append((conn, stamp))
+                else:
+                    expired.append(conn)
+            if alive:
+                _http_pool[key] = alive
+            else:
+                del _http_pool[key]
+    _close_connections(expired)
+
+
+def _drop_idle_connections(key):
+    """Discard all idle sockets for `key` (e.g. after a server restart)."""
+    with _http_pool_lock:
+        idle = _http_pool.pop(key, [])
+    _close_connections(conn for conn, _ in idle)
+
+
 def _take_http_connection(key, timeout):
     now = time.monotonic()
+    _sweep_http_pool(now)
     with _http_pool_lock:
         idle = _http_pool.get(key)
         while idle:
@@ -136,10 +182,12 @@ def _take_http_connection(key, timeout):
 
 
 def _return_http_connection(key, conn):
+    now = time.monotonic()
+    _sweep_http_pool(now)
     with _http_pool_lock:
         idle = _http_pool.setdefault(key, [])
         if len(idle) < _HTTP_POOL_MAX_IDLE:
-            idle.append((conn, time.monotonic()))
+            idle.append((conn, now))
             return
     conn.close()
 
@@ -147,23 +195,24 @@ def _return_http_connection(key, conn):
 def close_http_pool():
     """Close every idle keep-alive connection (clean shutdown / tests)."""
     with _http_pool_lock:
-        for idle in _http_pool.values():
-            for conn, _ in idle:
-                conn.close()
+        idle = [conn for bucket in _http_pool.values() for conn, _ in bucket]
         _http_pool.clear()
+    _close_connections(idle)
 
 
 def _reset_locks_after_fork():
     """A forked child must not reuse sockets or locks owned by the parent."""
-    global _http_pool_lock, _redirect_cache_lock
+    global _http_pool_lock, _redirect_cache_lock, _HTTP_POOL_LAST_SWEEP
     _http_pool.clear()
     _redirect_cache.clear()
     _http_pool_lock = threading.Lock()
     _redirect_cache_lock = threading.Lock()
+    _HTTP_POOL_LAST_SWEEP = 0.0
 
 
 if hasattr(os, 'register_at_fork'):
     os.register_at_fork(after_in_child=_reset_locks_after_fork)
+atexit.register(close_http_pool)
 
 
 def _request_target(url):
@@ -185,7 +234,7 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False):
     while True:
         key = _pool_key(url)
         if key is None:
-            raise ConnectionError(f'not poolable: {url}')
+            raise _NotPoolable(url)
         target = _request_target(url)
         attempts = 0
         stale_retry = True
@@ -214,6 +263,7 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False):
                     raise TimeoutError(f'{attempts=} {url=}') from None
             except (http.client.RemoteDisconnected, BrokenPipeError) as e:
                 conn.close()
+                _drop_idle_connections(key)  # server may have restarted
                 if stale_retry:  # the pooled socket was closed by the server
                     stale_retry = False
                     attempts -= 1
@@ -236,13 +286,17 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False):
                 if redirects > 5:
                     raise ConnectionError(f'too many redirects: {url}')
                 url = safe_url(urllib.parse.urljoin(url, location))
+                if _pool_key(url) is None:
+                    raise _NotPoolable(url)
                 if status in (301, 302, 303) and method != 'HEAD':
                     method, body = 'GET', None
                     headers = {k: v for k, v in headers.items()
                                if k.lower() not in ('content-type', 'content-length', 'transfer-encoding')}
                 continue
 
-        if status >= 400:
+        # Match urllib: any non-2xx status is an HTTPError, including
+        # unhandled 300/304/305 responses.
+        if not 200 <= status < 300:
             raise urllib.error.HTTPError(url, status, reason, response_headers, io.BytesIO(data))
         return data
 
@@ -276,13 +330,19 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
         request_method = req.get_method()
         if _json and request_method == 'GET':
             request_method = 'POST'
-        data = _pooled_request(host, request_method, _json, dict(req.header_items()),
-                               timeout, retry, silence)
-        if decode:
-            return data.decode()
-        if get_json:
-            return json.loads(data.decode())
-        return None
+        try:
+            data = _pooled_request(host, request_method, _json, dict(req.header_items()),
+                                   timeout, retry, silence)
+        except _NotPoolable as e:
+            # A redirect left the poolable subset (IPv6/userinfo/other scheme);
+            # let urllib handle the whole request instead.
+            logger.info(f'http pool fallback to urllib: {e}')
+        else:
+            if decode:
+                return data.decode()
+            if get_json:
+                return json.loads(data.decode())
+            return None
 
     response = None
     for try_times in range(1, retry + 1):
@@ -341,18 +401,25 @@ def check_miss_runtime_start_sec(netloc, item_id, basename, start_sec=0, stop_se
 
 
 def _redirect_expire_rules():
-    """Compiled ``pattern -> ttl`` rules, cached until the config reloads."""
+    """Compiled ``pattern -> ttl`` rules, cached until the config reloads.
+
+    A malformed entry must never break playback: skip it (the cache entry then
+    simply never expires) and keep the valid rules.
+    """
     global _redirect_rules_cache
     raw = configs.raw
     if _redirect_rules_cache[0] is raw:
         return _redirect_rules_cache[1]
-    ini_dict = configs.get_match_value('', 'dev', 'redirect_expire_minute', get_ini_dict=True) or {}
     rules = []
-    for pattern, minutes in ini_dict.items():
-        try:
-            rules.append((re.compile(pattern), int(minutes) * 60))
-        except (re.error, ValueError):
+    for entry in configs.ini_str_split('dev', 'redirect_expire_minute', split_by=';'):
+        pattern, sep, minutes = entry.rpartition(':')
+        if not sep or not pattern.strip():
+            logger.warn(f'redirect_expire_minute invalid entry ignored: {entry}')
             continue
+        try:
+            rules.append((re.compile(pattern.strip()), int(minutes.strip()) * 60))
+        except (re.error, ValueError, TypeError) as e:
+            logger.warn(f'redirect_expire_minute invalid entry ignored: {entry} ({e})')
     _redirect_rules_cache = (raw, rules)
     return rules
 

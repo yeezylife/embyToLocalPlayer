@@ -5,6 +5,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from utils.version_filter import (  # noqa: E402
+    build_episode_template_regex,
     filter_by_raw_name,
     shortest_episode,
     version_filter,
@@ -91,6 +92,25 @@ class VersionFilterTest(unittest.TestCase):
                episode('a2', 1, 'C:\\Media\\S01E01.alt.mkv')]
         result = version_filter(eps, 'C:/Media/S01E01.alt.mkv')
         self.assertEqual([e['Id'] for e in result], ['a2'])
+
+    def test_partial_template_without_prefer_does_not_drop_episodes(self):
+        # E03 has an extra suffix and cannot match the template derived from
+        # E02. With prefer disabled, dropping it silently is worse than
+        # keeping the unfiltered list.
+        eps = [episode('01a', 1, '/m/Show S01E01 - 1080p.mkv'),
+               episode('01b', 1, '/m/Show S01E01 - 720p.mkv'),
+               episode('02', 2, '/m/Show S01E02 - 1080p.mkv'),
+               episode('03', 3, '/m/Show S01E03 - 1080p extra.mkv'),
+               episode('04', 4, '/m/Show S01E04 - 1080p.mkv')]
+        result = version_filter(eps, '/m/Show S01E02 - 1080p.mkv',
+                                version_filter_re='',
+                                version_prefer=(), version_prefer_enabled=False)
+        self.assertIn('03', [e['Id'] for e in result])
+        self.assertEqual(len(result), len(eps))
+
+    def test_string_episode_index_does_not_raise(self):
+        self.assertIsNotNone(build_episode_template_regex('Show - 05.mkv', '05'))
+        self.assertIsNone(build_episode_template_regex('Show - 05.mkv', 'not-a-number'))
 
 
 class PreferTest(unittest.TestCase):
