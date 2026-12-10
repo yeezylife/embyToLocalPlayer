@@ -309,6 +309,109 @@ class PlaylistAddTest(unittest.TestCase):
         self.assertEqual(sibling['mpv_cmd'][1], '/ver_a/S01E01.mkv')
 
 
+
+    def _plain_ep(self, item_id, name):
+        return {
+            'item_id': item_id, 'media_source_id': f'src-{item_id}',
+            'index': int(item_id), 'basename': f'{name}.mkv',
+            'media_title': name, 'media_path': f'/media/{name}',
+            'file_path': f'/media/{name}', 'sub_file': None,
+            'fake_name': name, 'intro_end': None,
+        }
+
+    def _plain_data(self, item_id='1', name='ep1'):
+        return {
+            'item_id': item_id, 'media_source_id': f'src-{item_id}',
+            'basename': f'{name}.mkv', 'file_path': f'/media/{name}',
+            'mount_disk_mode': False, 'sub_file': '',
+            'gui_without_confirm': None,
+        }
+
+    def test_malformed_start_episode_does_not_mis_mark_next(self):
+        playing = self._plain_ep('1', 'ep1')
+        playing['media_title'] = ''
+        playing['basename'] = ''
+        second = self._plain_ep('2', 'ep2')
+        third = self._plain_ep('3', 'ep3')
+        mpv = _FakeMpv()
+        playlist_data = playlist_add_mpv(
+            mpv, self._plain_data(), eps_data=[playing, second, third])
+        self.assertTrue(mpv.done.wait(2))
+        # ep2 is loadfile'd (not mis-marked as already playing) and
+        # nobody carries the start marker.
+        loadfiles = [cmd[1] for cmd in mpv.commands if cmd[0] == 'loadfile']
+        self.assertEqual(loadfiles, ['/media/ep2', '/media/ep3'])
+        self.assertFalse(any(ep.get('is_start_file')
+                             for ep in (second, third)))
+        self.assertEqual(list(playlist_data.values()), [second, third])
+
+    def test_generator_episodes_and_blank_title_fallback(self):
+        playing = self._plain_ep('1', 'ep1')
+        second = self._plain_ep('2', 'ep2')
+        second['media_title'] = '   '
+        mpv = _FakeMpv()
+        playlist_data = playlist_add_mpv(
+            mpv, self._plain_data(),
+            eps_data=(ep for ep in [playing, second]))
+        self.assertTrue(mpv.done.wait(2))
+        loadfiles = [cmd[1] for cmd in mpv.commands if cmd[0] == 'loadfile']
+        self.assertEqual(loadfiles, ['/media/ep2'])
+        self.assertIn('ep2.mkv', playlist_data)
+
+    def test_stale_redirect_state_cleared_on_episode_reuse(self):
+        playing = self._plain_ep('1', 'ep1')
+        second = self._plain_ep('2', 'ep2')
+        second['_redirect_pending_remove'] = {
+            'cu_id': 1, 'copy_id': 3, 'old_next_id': 2}
+        second['redirect_url'] = 'http://cdn/old-session'
+        mpv = _FakeMpv()
+        playlist_add_mpv(mpv, self._plain_data(),
+                         eps_data=[playing, second])
+        self.assertTrue(mpv.done.wait(2))
+        self.assertNotIn('_redirect_pending_remove', second)
+        self.assertNotIn('redirect_url', second)
+
+    def test_loadfile_timeout_does_not_drop_remaining_episodes(self):
+        class TimeoutMpv(_FakeMpv):
+            def command(self, *args):
+                if args[0] == 'loadfile' and args[1] == '/media/ep2':
+                    self.commands.append(args)
+                    raise TimeoutError('reply lost')
+                return super().command(*args)
+
+        playing = self._plain_ep('1', 'ep1')
+        second = self._plain_ep('2', 'ep2')
+        third = self._plain_ep('3', 'ep3')
+        mpv = TimeoutMpv()
+        playlist_add_mpv(mpv, self._plain_data(),
+                         eps_data=[playing, second, third])
+        self.assertTrue(mpv.done.wait(2))
+        loadfiles = [cmd[1] for cmd in mpv.commands if cmd[0] == 'loadfile']
+        self.assertEqual(loadfiles, ['/media/ep2', '/media/ep3'])
+        self.assertTrue(second.get('_mpv_cmd_uncertain'))
+        self.assertIn('mpv_cmd', third)
+        wait_mpv_cmd_final(self, (playing, second, third))
+
+
+
+    def test_malformed_start_keeps_pre_episodes_inserted(self):
+        pre = self._plain_ep('0', 'ep0')
+        playing = self._plain_ep('1', 'ep1')
+        playing['media_title'] = None
+        playing['basename'] = None
+        second = self._plain_ep('2', 'ep2')
+        mpv = _FakeMpv()
+        playlist_add_mpv(mpv, self._plain_data(),
+                         eps_data=[pre, playing, second])
+        self.assertTrue(mpv.done.wait(2))
+        loadfiles = [(cmd[1], cmd[2]) for cmd in mpv.commands
+                     if cmd[0] == 'loadfile']
+        self.assertCountEqual(loadfiles, [('/media/ep0', 'insert-at'),
+                                          ('/media/ep2', 'append')])
+        self.assertFalse(any(ep.get('is_start_file')
+                             for ep in (pre, second)))
+
+
 class InitPlayerTest(unittest.TestCase):
     def test_retries_with_backoff_instead_of_fixed_one_second(self):
         calls = []
@@ -464,7 +567,8 @@ class InitPlayerTest(unittest.TestCase):
         fake_mpv.on_event = lambda _name: (lambda func: func)
         captured = {}
 
-        def fake_init(_function, attempt_budget=None, **_kwargs):
+        def fake_init(_function, timeout=None, attempt_budget=None, **_kwargs):
+            captured['timeout'] = timeout
             captured['attempt_budget'] = attempt_budget
             return fake_mpv
 
@@ -483,8 +587,120 @@ class InitPlayerTest(unittest.TestCase):
                 data={'intro_start': 0, 'intro_end': 90,
                       'main_ep_info': None})
         self.assertIs(result['mpv'], fake_mpv)
-        # Budget covers pipe poll + both list commands + cleanup joins.
-        self.assertEqual(captured['attempt_budget'], 13.0)
+        # Budget covers pipe poll + both list commands + probe +
+        # cleanup joins, and the total fits two worst-case attempts
+        # so a slow first failure can always retry (bound >= timeout
+        # previously made slow retries impossible).
+        self.assertEqual(captured['attempt_budget'],
+                         players_module._MPV_INIT_ATTEMPT_BUDGET)
+        self.assertGreater(captured['timeout'],
+                           2 * captured['attempt_budget'])
+
+
+
+    def test_mpv_slow_failure_retries_with_real_budget(self):
+        # Integration with the actual mpv budget/timeout pair: a
+        # >1s first failure (Windows pipe poll / dead-on-verify)
+        # must retry, not return None. Previously attempt_budget=13
+        # exceeded the 12s total and this never retried.
+        calls = []
+
+        def slow_then_ok():
+            calls.append(1)
+            if len(calls) == 1:
+                time.sleep(1.05)
+                raise ConnectionError('pipe not ready yet')
+            return 'connected'
+
+        self.assertEqual(
+            init_player_instance(
+                slow_then_ok, timeout=players_module._MPV_INIT_TIMEOUT,
+                attempt_budget=players_module._MPV_INIT_ATTEMPT_BUDGET),
+            'connected')
+        self.assertEqual(len(calls), 2)
+
+    def test_checked_init_probe_and_terminate_failures(self):
+        # is_alive raising must still terminate and surface as
+        # ConnectionError; terminate raising must not mask it.
+        broken = mock.Mock()
+        broken.is_alive.side_effect = RuntimeError('flag read failed')
+        with mock.patch.object(players_module, 'MPV', return_value=broken):
+            with self.assertRaises(ConnectionError):
+                players_module._init_mpv_checked(
+                    start_mpv=False, ipc_socket='pipe')
+        broken.terminate.assert_called_once_with()
+
+        dead = mock.Mock()
+        dead.is_alive.return_value = False
+        dead.terminate.side_effect = RuntimeError('cleanup failed')
+        with mock.patch.object(players_module, 'MPV', return_value=dead):
+            with self.assertRaises(ConnectionError):
+                players_module._init_mpv_checked(
+                    start_mpv=False, ipc_socket='pipe')
+
+        # EOF not yet processed by the recv thread: flags read alive
+        # but the probe command dies -> reject for retry.
+        corpse = mock.Mock()
+        corpse.is_alive.return_value = True
+        corpse.command.side_effect = BrokenPipeError('eof')
+        with mock.patch.object(players_module, 'MPV', return_value=corpse):
+            with self.assertRaises(ConnectionError):
+                players_module._init_mpv_checked(
+                    start_mpv=False, ipc_socket='pipe')
+        corpse.terminate.assert_called_once_with()
+
+        # Probe timeout with flags still alive is a busy mpv, not a
+        # dead one: keep the handle.
+        busy = mock.Mock()
+        busy.is_alive.return_value = True
+        busy.command.side_effect = TimeoutError('busy loading')
+        with mock.patch.object(players_module, 'MPV', return_value=busy):
+            self.assertIs(players_module._init_mpv_checked(
+                start_mpv=False, ipc_socket='pipe'), busy)
+        busy.terminate.assert_not_called()
+
+        # Probe timeout and flags now dead: reject.
+        dying = mock.Mock()
+        dying.is_alive.side_effect = [True, False]
+        dying.command.side_effect = TimeoutError('no reply')
+        with mock.patch.object(players_module, 'MPV', return_value=dying):
+            with self.assertRaises(ConnectionError):
+                players_module._init_mpv_checked(
+                    start_mpv=False, ipc_socket='pipe')
+        dying.terminate.assert_called_once_with()
+
+    def test_cache_intro_start_malformed_messages_do_not_raise(self):
+        handlers = {}
+        fake_mpv = mock.Mock()
+        fake_mpv.command = mock.Mock(return_value=None)
+        fake_mpv.on_event = lambda name: (
+            lambda func: handlers.setdefault(name, func))
+        with mock.patch.object(players_module.subprocess, 'Popen',
+                               return_value=mock.Mock(pid=123)), \
+                mock.patch.object(players_module, 'activate_window_by_pid'), \
+                mock.patch.object(players_module, 'init_player_instance',
+                                  lambda *_a, **_k: fake_mpv), \
+                mock.patch.object(players_module.configs.raw, 'get',
+                                  return_value=''), \
+                mock.patch.object(players_module.configs, 'fullscreen', False), \
+                mock.patch.object(players_module.configs, 'disable_audio', False):
+            players_module.mpv_player_start(
+                ['mpv', 'http://host/ep1'], start_sec=0,
+                media_title='Ep1',
+                data={'intro_start': 0, 'intro_end': None,
+                      'main_ep_info': {'SeriesName': 'IntroTestShow',
+                                       'SeriesId': 'intro-test-1'}})
+        handler = handlers['client-message']
+        for msg in (None, {}, {'args': None}, {'args': ['intro-start-sec']},
+                    {'args': ['intro-start-sec', 'abc']},
+                    {'args': ['intro-start-sec', '1e999']},
+                    {'args': ['intro-start-sec', float('nan')]},
+                    {'args': ['intro-start-sec', -5]},
+                    {'args': 'intro-start-sec'}):
+            handler(msg)  # must not raise
+        handler({'args': ['intro-start-sec', '42.9']})
+        settings = players_module.MpvPersonal.settings['intro_start']
+        self.assertEqual(settings.get('IntroTestShow-intro-test-1'), '42')
 
 
 class PickStrmSourceTest(unittest.TestCase):
@@ -924,25 +1140,48 @@ class _RedirectFakeMpv:
     Entries with an ``id`` get fresh ids on loadfile, like real mpv.
     """
 
-    def __init__(self, playlist, fail_move=False, fail_remove=0, hook=None):
+    def __init__(self, playlist, fail_move=False, fail_remove=0, hook=None,
+                 pre_hook=None, timeout_once=(), timeout_snapshots=(),
+                 normalize_copy=False):
         self.playlist = [dict(item) for item in playlist]
         self.commands = []
         self.fail_move = fail_move
         self.fail_remove = fail_remove
         self.hook = hook
+        # pre_hook runs after the caller took its snapshot but before
+        # the command applies: the final-snapshot->move/remove window.
+        self.pre_hook = pre_hook
+        # Command names that apply, then raise TimeoutError once
+        # (reply lost, not command lost).
+        self.timeout_once = set(timeout_once)
+        # 1-based get_property counts that raise TimeoutError.
+        self.timeout_snapshots = set(timeout_snapshots)
+        self.normalize_copy = normalize_copy
+        self.gets = 0
 
     def command(self, *args):
         self.commands.append(args)
+        if self.pre_hook is not None:
+            self.pre_hook(self, args)
+        if args == ('get_property', 'playlist'):
+            self.gets += 1
+            if self.gets in self.timeout_snapshots:
+                self.timeout_snapshots.discard(self.gets)
+                raise TimeoutError('snapshot reply lost')
         result = self._handle(args)
         if self.hook is not None:
             self.hook(self, args)
+        if args[0] in self.timeout_once:
+            self.timeout_once.discard(args[0])
+            raise TimeoutError(f'{args[0]} reply lost')
         return result
 
     def _handle(self, args):
         if args == ('get_property', 'playlist'):
             return [dict(item) for item in self.playlist]
         if args[0] == 'loadfile':
-            entry = {'filename': args[1]}
+            filename = args[1] + '/' if self.normalize_copy else args[1]
+            entry = {'filename': filename}
             ids = [i['id'] for i in self.playlist if isinstance(i.get('id'), int)]
             if ids:
                 entry['id'] = max(ids) + 1
@@ -1148,6 +1387,280 @@ class RedirectLoopTest(unittest.TestCase):
         # mpv_cmd is only rewritten after full success.
         self.assertEqual(next_ep['mpv_cmd'][1], 'http://host/ep2')
         self.assertNotIn('redirect_url', next_ep)
+
+
+    def _filenames(self, mpv):
+        return [i['filename'] for i in mpv.playlist]
+
+    def test_insert_in_final_move_window_is_repaired(self):
+        # Insert-at-0 after the pre-move snapshot, before move
+        # applies: the stale index moves ep3 instead of the copy.
+        # Post-move verification must restore order and finish.
+        playlist = self._id_playlist() + [
+            {'filename': 'http://host/ep3', 'id': 3}]
+        inserted = []
+
+        def pre_hook(fake, args):
+            if args[0] == 'playlist-move' and not inserted:
+                inserted.append(1)
+                fake.playlist.insert(
+                    0, {'filename': 'http://host/pre', 'id': 90})
+
+        mpv = _RedirectFakeMpv(playlist, pre_hook=pre_hook)
+        result, next_ep = self._apply_direct(mpv)
+        self.assertEqual(result, 'done')
+        self.assertEqual(self._filenames(mpv), [
+            'http://host/pre', 'http://host/ep1',
+            'http://cdn/ep2', 'http://host/ep3'])
+        self.assertEqual(next_ep['mpv_cmd'][1], 'http://cdn/ep2')
+
+    def test_insert_in_final_remove_window_does_not_false_done(self):
+        # Insert-at-0 in the pre-remove window: remove deletes the
+        # copy, not the old entry. Must degrade, not report done.
+        playlist = self._id_playlist() + [
+            {'filename': 'http://host/ep3', 'id': 3}]
+        inserted = []
+
+        def pre_hook(fake, args):
+            if args[0] == 'playlist-remove' and not inserted:
+                inserted.append(1)
+                fake.playlist.insert(
+                    0, {'filename': 'http://host/pre', 'id': 90})
+
+        mpv = _RedirectFakeMpv(playlist, pre_hook=pre_hook)
+        result, next_ep = self._apply_direct(mpv)
+        self.assertEqual(result, 'failed_after_load')
+        self.assertEqual(self._filenames(mpv), [
+            'http://host/pre', 'http://host/ep1',
+            'http://host/ep2', 'http://host/ep3'])
+        self.assertEqual(next_ep['mpv_cmd'][1], 'http://host/ep2')
+        self.assertNotIn('redirect_url', next_ep)
+        self.assertNotIn('_redirect_pending_remove', next_ep)
+
+    def test_delete_in_final_remove_window_restores_legit_episode(self):
+        # Pre entry deleted in the window: remove hits ep3 instead
+        # of old ep2. Verification restores ep3, removes old, done.
+        playlist = [{'filename': 'http://host/pre', 'id': 90}] \
+            + self._id_playlist() + [{'filename': 'http://host/ep3', 'id': 3}]
+        deleted = []
+
+        def pre_hook(fake, args):
+            if args[0] == 'playlist-remove' and not deleted:
+                deleted.append(1)
+                fake.playlist.pop(0)
+
+        mpv = _RedirectFakeMpv(playlist, pre_hook=pre_hook)
+        result, next_ep = self._apply_direct(mpv)
+        self.assertEqual(result, 'done')
+        # Both the externally deleted pre entry and the ep3 our
+        # remove hit are restored: after our action, a missing
+        # tracked entry is presumed our doing. Nothing is lost.
+        self.assertEqual(self._filenames(mpv), [
+            'http://host/pre', 'http://host/ep1',
+            'http://cdn/ep2', 'http://host/ep3'])
+        self.assertEqual(next_ep['redirect_url'], 'http://cdn/ep2')
+
+    def test_insert_in_remove_copy_cleanup_window_restores_legit(self):
+        # Move always rejected -> abandon removes the copy; insert
+        # in that window makes cleanup delete ep3 instead.
+        playlist = self._id_playlist() + [
+            {'filename': 'http://host/ep3', 'id': 3}]
+        inserted = []
+
+        def pre_hook(fake, args):
+            if args[0] == 'playlist-remove' and not inserted:
+                inserted.append(1)
+                fake.playlist.insert(
+                    0, {'filename': 'http://host/pre', 'id': 90})
+
+        mpv = _RedirectFakeMpv(playlist, fail_move=True, pre_hook=pre_hook)
+        result, next_ep = self._apply_direct(mpv)
+        self.assertEqual(result, 'failed_after_load')
+        self.assertEqual(self._filenames(mpv), [
+            'http://host/pre', 'http://host/ep1',
+            'http://host/ep2', 'http://host/ep3'])
+        self.assertEqual(next_ep['mpv_cmd'][1], 'http://host/ep2')
+
+    def test_command_timeouts_verify_instead_of_exiting(self):
+        # Loadfile/move/remove each apply but lose their reply:
+        # verification from snapshots finishes correctly.
+        for command in ('loadfile', 'playlist-move', 'playlist-remove'):
+            with self.subTest(command=command):
+                mpv = _RedirectFakeMpv(self._id_playlist(),
+                                       timeout_once={command})
+                result, next_ep = self._apply_direct(mpv)
+                self.assertEqual(result, 'done')
+                self.assertEqual(self._filenames(mpv), [
+                    'http://host/ep1', 'http://cdn/ep2'])
+                self.assertEqual(next_ep['redirect_url'],
+                                 'http://cdn/ep2')
+
+    def test_snapshot_timeout_is_remove_pending_then_recovers(self):
+        # Snapshot 3 is the pre-move validation; 4 is post-move.
+        for timeout_at in (3, 4):
+            with self.subTest(timeout_at=timeout_at):
+                mpv = _RedirectFakeMpv(
+                    self._id_playlist(), timeout_snapshots={timeout_at})
+                result, next_ep = self._apply_direct(mpv)
+                self.assertEqual(result, 'remove_pending')
+                self.assertIn('_redirect_pending_remove', next_ep)
+                manager = PrefetchManager.__new__(PrefetchManager)
+                result = manager._retry_redirect_remove(
+                    mpv, next_ep, next_ep['_redirect_pending_remove'])
+                self.assertEqual(result, 'done')
+                self.assertEqual(self._filenames(mpv), [
+                    'http://host/ep1', 'http://cdn/ep2'])
+
+    def test_mixed_id_playlist_still_uses_id_identity(self):
+        # An unrelated entry without id (same filename as the copy!)
+        # must not force filename identity on the whole playlist.
+        playlist = self._id_playlist() + [
+            {'filename': 'http://cdn/ep2'},
+            {'filename': 'http://host/ep3', 'id': 3}]
+        mpv = _RedirectFakeMpv(playlist)
+        result, _next_ep = self._apply_direct(mpv)
+        self.assertEqual(result, 'done')
+        self.assertEqual([i.get('id') for i in mpv.playlist],
+                         [1, 4, None, 3])
+
+    def test_normalized_copy_filename_recognized_by_new_id(self):
+        mpv = _RedirectFakeMpv(self._id_playlist(), normalize_copy=True)
+        result, next_ep = self._apply_direct(mpv)
+        self.assertEqual(result, 'done')
+        self.assertEqual(self._filenames(mpv), [
+            'http://host/ep1', 'http://cdn/ep2/'])
+        self.assertEqual(next_ep['redirect_url'], 'http://cdn/ep2/')
+
+    def test_no_id_insert_in_move_window_restores_order(self):
+        playlist = [
+            {'filename': 'http://host/ep1', 'playing': True},
+            {'filename': 'http://host/ep2'},
+            {'filename': 'http://host/ep3'},
+        ]
+        inserted = []
+
+        def pre_hook(fake, args):
+            if args[0] == 'playlist-move' and not inserted:
+                inserted.append(1)
+                fake.playlist.insert(0, {'filename': 'http://host/pre'})
+
+        mpv = _RedirectFakeMpv(playlist, pre_hook=pre_hook)
+        result, _next_ep = self._apply_direct(mpv)
+        self.assertEqual(result, 'done')
+        self.assertEqual(self._filenames(mpv), [
+            'http://host/pre', 'http://host/ep1',
+            'http://cdn/ep2', 'http://host/ep3'])
+
+    def test_no_id_pending_does_not_delete_same_name_legit(self):
+        # Old already removed; a legitimate same-filename episode
+        # sits later. Pending retry must finalize, not delete it.
+        mpv = _RedirectFakeMpv([
+            {'filename': 'http://host/ep1', 'playing': True},
+            {'filename': 'http://cdn/ep2'},
+            {'filename': 'http://host/ep3'},
+            {'filename': 'http://host/ep2'},
+        ])
+        next_ep = {'stream_url': 'http://host/ep2',
+                   'mpv_cmd': ['loadfile', 'http://host/ep2']}
+        pending = {
+            'cu_id': None, 'old_next_id': None, 'copy_id': None,
+            'cu_filenames': ('http://host/ep1',),
+            'ne_url': 'http://host/ep2', 'ne_re_url': 'http://cdn/ep2',
+            'copy_filename': 'http://cdn/ep2',
+            'new_cmd': ['loadfile', 'http://cdn/ep2'],
+            'attempts': 0, 'acted': True,
+            'tracked': [
+                {'id': None, 'filename': 'http://host/ep1'},
+                {'id': None, 'filename': 'http://host/ep2'},
+                {'id': None, 'filename': 'http://host/ep3'},
+                {'id': None, 'filename': 'http://host/ep2'},
+                {'id': None, 'filename': 'http://cdn/ep2'},
+            ],
+        }
+        next_ep['_redirect_pending_remove'] = pending
+        manager = PrefetchManager.__new__(PrefetchManager)
+        result = manager._retry_redirect_remove(mpv, next_ep, pending)
+        self.assertEqual(result, 'done')
+        self.assertEqual(self._filenames(mpv), [
+            'http://host/ep1', 'http://cdn/ep2',
+            'http://host/ep3', 'http://host/ep2'])
+
+    def test_pending_id_collision_filename_mismatch_abandons(self):
+        # Stale pending ids now belong to a new session's episodes:
+        # filename validation must stop any move/remove.
+        mpv = _RedirectFakeMpv([
+            {'filename': 'http://new/ep1', 'playing': True, 'id': 1},
+            {'filename': 'http://new/ep2', 'id': 2},
+            {'filename': 'http://new/ep3', 'id': 3},
+        ])
+        next_ep = {'stream_url': 'http://host/ep2',
+                   'mpv_cmd': ['loadfile', 'http://host/ep2']}
+        pending = {
+            'cu_id': 1, 'old_next_id': 2, 'copy_id': 3,
+            'cu_filenames': ('http://host/ep1',),
+            'ne_url': 'http://host/ep2', 'ne_re_url': 'http://cdn/ep2',
+            'copy_filename': 'http://cdn/ep2',
+            'new_cmd': ['loadfile', 'http://cdn/ep2'],
+            'attempts': 0, 'acted': True, 'tracked': [],
+        }
+        next_ep['_redirect_pending_remove'] = pending
+        manager = PrefetchManager.__new__(PrefetchManager)
+        result = manager._retry_redirect_remove(mpv, next_ep, pending)
+        self.assertEqual(result, 'failed_after_load')
+        self.assertEqual(self._filenames(mpv), [
+            'http://new/ep1', 'http://new/ep2', 'http://new/ep3'])
+        self.assertNotIn('playlist-remove', [c[0] for c in mpv.commands])
+        self.assertNotIn('playlist-move', [c[0] for c in mpv.commands])
+
+    def test_next_mismatch_is_bounded_not_polled_forever(self):
+        mpv = _RedirectFakeMpv([
+            {'filename': 'http://host/ep1', 'playing': True, 'id': 1},
+            {'filename': 'http://host/other', 'id': 9},
+        ])
+        resolves = []
+        self._run_loop(
+            mpv,
+            lambda _u, follow_redirect=True: resolves.append(1),
+            passes=6)
+        self.assertEqual(mpv.gets, 3)
+        self.assertEqual(resolves, [])
+
+    def test_failure_counters_are_per_kind(self):
+        # Two unavailable-playlist passes + two resolve failures
+        # must not sum into giving up before the successful pass.
+        class FlakyPlaylistMpv(_RedirectFakeMpv):
+            def command(self, *args):
+                if args == ('get_property', 'playlist') \
+                        and getattr(self, 'unavailable', 0) < 2:
+                    self.unavailable = getattr(self, 'unavailable', 0) + 1
+                    self.commands.append(args)
+                    return None
+                return super().command(*args)
+
+        mpv = FlakyPlaylistMpv(self._id_playlist())
+        resolves = []
+
+        def resolve(_url, follow_redirect=True):
+            resolves.append(1)
+            if len(resolves) <= 2:
+                raise ConnectionError('resolve down')
+            return 'http://cdn/ep2'
+
+        _ep, next_ep = self._run_loop(mpv, resolve, passes=5)
+        self.assertEqual(self._filenames(mpv), [
+            'http://host/ep1', 'http://cdn/ep2'])
+        self.assertEqual(next_ep['redirect_url'], 'http://cdn/ep2')
+
+    def test_loop_playlist_timeout_counts_and_recovers(self):
+        mpv = _RedirectFakeMpv(self._id_playlist(),
+                               timeout_snapshots={1, 2})
+        _ep, next_ep = self._run_loop(
+            mpv, lambda _u, follow_redirect=True: 'http://cdn/ep2',
+            passes=3)
+        self.assertEqual(self._filenames(mpv), [
+            'http://host/ep1', 'http://cdn/ep2'])
+        self.assertEqual(next_ep['redirect_url'], 'http://cdn/ep2')
+
 
 class MpcHttpApiTest(unittest.TestCase):
     def _api(self):
@@ -1754,13 +2267,23 @@ class UnixSocketFramingTest(unittest.TestCase):
 
     def test_send_timeout_shuts_down_desynchronized_stream(self):
         sock = UnixSocket.__new__(UnixSocket)
-        sock.socket = mock.Mock()
-        sock.socket.sendall = mock.Mock(side_effect=socket.timeout('slow peer'))
+        raw = mock.Mock()
+        raw.sendall = mock.Mock(side_effect=socket.timeout('slow peer'))
+        sock.socket = raw
+        quit_fired = threading.Event()
+        sock.quit_callback = quit_fired.set
+        sock._quit_gate = ipc_module._QuitGate()
         with self.assertRaises(TimeoutError):
             sock.send({'command': ['loadfile', 'x']}, timeout=0.1)
         # A partial write may have truncated the line: the stream must
-        # not be reused for the next command.
-        sock.socket.shutdown.assert_called_once()
+        # not be reused for the next command, and quit must fire from
+        # the send path itself, not only if recv happens to wake.
+        raw.shutdown.assert_called_once()
+        raw.close.assert_called_once()
+        self.assertIsNone(sock.socket)
+        self.assertTrue(quit_fired.wait(2))
+        with self.assertRaises(BrokenPipeError):
+            sock.send({'command': ['quit']})
 
     def test_overlong_terminated_line_is_capped(self):
         # The cap used to check only the residual: a huge line ending in
@@ -1864,6 +2387,29 @@ class UnixSocketFramingTest(unittest.TestCase):
             peer.close()
 
 
+
+    def test_send_non_oserror_closes_and_fires_quit(self):
+        sock = UnixSocket.__new__(UnixSocket)
+        raw = mock.Mock()
+        raw.sendall = mock.Mock(side_effect=RuntimeError('send exploded'))
+        sock.socket = raw
+        quit_fired = threading.Event()
+        sock.quit_callback = quit_fired.set
+        sock._quit_gate = ipc_module._QuitGate()
+        with self.assertRaises(RuntimeError):
+            sock.send({'command': ['quit']})
+        self.assertIsNone(sock.socket)
+        raw.close.assert_called_once()
+        self.assertTrue(quit_fired.wait(2))
+
+    def test_run_quit_callback_base_exception_does_not_propagate(self):
+        sock = self._socket([b''])
+        sock.quit_callback = mock.Mock(
+            side_effect=KeyboardInterrupt('callback boom'))
+        sock.run()  # must not raise
+        self.assertIsNone(sock.socket)
+
+
 class WindowsSocketSendTest(unittest.TestCase):
     def _socket(self, pipe):
         sock = WindowsSocket.__new__(WindowsSocket)
@@ -1881,11 +2427,14 @@ class WindowsSocketSendTest(unittest.TestCase):
         pipe.send_bytes = mock.Mock(
             side_effect=[None, OSError('pipe broken')])
         sock = self._socket(pipe)
+        quit_fired = threading.Event()
+        sock.quit_callback = mock.Mock(side_effect=quit_fired.set)
         with self.assertRaises(OSError):
             sock.send({'command': ['loadfile', 'x' * 100000]})
         self.assertEqual(pipe.send_bytes.call_count, 2)
         pipe.close.assert_called_once_with()
         self.assertIsNone(sock.socket)
+        self.assertTrue(quit_fired.wait(2))
         sock.quit_callback.assert_called_once_with()
         with self.assertRaises(BrokenPipeError):
             sock.send({'command': ['quit']})
@@ -1899,6 +2448,50 @@ class WindowsSocketSendTest(unittest.TestCase):
             sock.send({'command': ['quit']})
         pipe.close.assert_called_once_with()
         self.assertIsNone(sock.socket)
+
+
+
+    def test_send_failure_close_and_quit_exceptions_do_not_mask(self):
+        pipe = mock.Mock()
+        pipe.send_bytes = mock.Mock(side_effect=OSError('pipe broken'))
+        pipe.close = mock.Mock(side_effect=RuntimeError('close failed'))
+        sock = self._socket(pipe)
+        quit_fired = threading.Event()
+
+        def quit_callback():
+            quit_fired.set()
+            raise KeyboardInterrupt('callback boom')
+
+        sock.quit_callback = quit_callback
+        with self.assertRaisesRegex(OSError, 'pipe broken'):
+            sock.send({'command': ['quit']})
+        self.assertTrue(quit_fired.wait(2))
+        self.assertIsNone(sock.socket)
+
+    def test_quit_callback_blocking_does_not_stall_sender(self):
+        # Sender holds MPVInter.socket_lock in real use; a blocking
+        # quit_callback must run on its own thread.
+        pipe = mock.Mock()
+        pipe.send_bytes = mock.Mock(side_effect=OSError('pipe broken'))
+        sock = self._socket(pipe)
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def quit_callback():
+            started.set()
+            release.wait(5)
+            finished.set()
+
+        sock.quit_callback = quit_callback
+        try:
+            with self.assertRaises(OSError):
+                sock.send({'command': ['quit']})
+            self.assertTrue(started.wait(2))
+            self.assertFalse(finished.is_set())
+        finally:
+            release.set()
+        self.assertTrue(finished.wait(2))
 
 
 class MpvBindingsAndTerminateTest(unittest.TestCase):
@@ -2014,7 +2607,7 @@ class WaitForPropertyTest(unittest.TestCase):
         with self.assertRaises(BrokenPipeError):
             mpv.wait_for_property('time-pos', timeout=30)
         self.assertLess(time.monotonic() - started, 1)
-        self.assertEqual(seen, ['get_property', 'observe_property'])
+        self.assertEqual(seen[:2], ['get_property', 'observe_property'])
         self.assertEqual(mpv.property_bindings, {})
 
     def test_bind_failure_does_not_leak_binding(self):
@@ -2145,6 +2738,53 @@ class WaitForPropertyTest(unittest.TestCase):
         finally:
             release.set()
             mpv.event_handler.stop()
+
+
+    def test_bind_any_failure_best_effort_unobserves(self):
+        for error in (MPVError('rejected'), BrokenPipeError('died'),
+                      TimeoutError('silent')):
+            with self.subTest(error=type(error).__name__):
+                unobserved = threading.Event()
+                seen = []
+
+                def command(*args, **_kwargs):
+                    seen.append(args[0])
+                    if args[0] == 'observe_property':
+                        raise error
+                    if args[0] == 'unobserve_property':
+                        unobserved.set()
+                    return None
+
+                mpv = self._mpv(command)
+                with self.assertRaises(type(error)):
+                    mpv.bind_property_observer(
+                        'time-pos', lambda *a: None, timeout=0.1)
+                self.assertEqual(mpv.property_bindings, {})
+                self.assertTrue(unobserved.wait(2))
+
+    def test_best_effort_unobserve_retries_timeout_once(self):
+        calls = []
+
+        def command(*args, **_kwargs):
+            calls.append(args[0])
+            if len(calls) == 1:
+                raise TimeoutError('send lock starved')
+            return None
+
+        mpv = self._mpv(command)
+        mpv._best_effort_unobserve(7)
+        self.assertEqual(calls, ['unobserve_property'] * 2)
+
+        calls.clear()
+
+        def dead(*args, **_kwargs):
+            calls.append(args[0])
+            raise BrokenPipeError('gone')
+
+        mpv = self._mpv(dead)
+        mpv._best_effort_unobserve(7)
+        self.assertEqual(calls, ['unobserve_property'])
+
 
 if __name__ == '__main__':
     unittest.main()

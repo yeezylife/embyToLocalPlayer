@@ -78,6 +78,49 @@ def _as_bool(value):
     return False
 
 
+_RE_REMOTE_PATH = re.compile(
+    r'(?:[a-z][a-z0-9+.-]{1,}:[\\/]{2}|//|\\\\)', re.I)
+
+
+def _is_remote_path(path):
+    """True for URL-shaped source paths, whatever ``IsRemote`` says.
+
+    A strm source's Path is a URL even when the server leaves
+    ``IsRemote`` false or absent, and the scheme is not always http:
+    ftp/rtsp/... and protocol-relative ``//host/...`` count too, as
+    does a leading-whitespace spelling.  A single-letter scheme is a
+    Windows drive (``C://media``), not a URL.
+    """
+    return isinstance(path, str) \
+        and bool(_RE_REMOTE_PATH.match(path.strip()))
+
+
+def _source_is_remote(source):
+    """One remote-source test for flatten, strm sync and parse_item.
+
+    ``IsRemote`` alone is unreliable for strm alternates (see
+    :func:`_is_remote_path`); every stage must agree, or the
+    constructed local-shaped path that prefer/filter match on is
+    discarded by whichever stage still trusts the flag.
+    """
+    if not isinstance(source, dict):
+        return False
+    return _as_bool(source.get('IsRemote')) \
+        or _is_remote_path(source.get('Path'))
+
+
+def _url_id(value):
+    """Id as it may appear in a stream URL: quoted and length-capped.
+
+    Normal ids (GUIDs, numbers, zero-padded forms) pass through
+    unchanged; an id containing ``+``/``&``/``=``/``/`` is quoted so
+    it cannot be decoded as a space or inject extra query parameters,
+    and an absurdly long malformed id is truncated instead of
+    flooding every log line the URL lands in.
+    """
+    return urllib.parse.quote(str(value)[:256], safe='')
+
+
 def _clean_source(source):
     """Copy of a media source with malformed fields normalized.
 
@@ -295,9 +338,9 @@ def parse_received_data_emby(received_data):
         stream_name = 'main'
         container = '.m3u8'
         logger.info('WARNING: bluray bdmv found, may trigger transcode')
-    stream_url = f'{scheme}://{netloc}{extra_str}/videos/{item_id}/{stream_name}{container}' \
-                 f'?DeviceId={device_id}&MediaSourceId={media_source_id}' \
-                 f'&PlaySessionId={play_session_id}&api_key={api_key}&Static=true'
+    stream_url = f'{scheme}://{netloc}{extra_str}/videos/{_url_id(item_id)}/{stream_name}{container}' \
+                 f'?DeviceId={_url_id(device_id)}&MediaSourceId={_url_id(media_source_id)}' \
+                 f'&PlaySessionId={_url_id(play_session_id)}&api_key={_url_id(api_key)}&Static=true'
     stream_netloc = netloc
     if is_http_direct_strm := is_strm and strm_direct and is_http_source:
         stream_url = source_path
@@ -348,7 +391,7 @@ def parse_received_data_emby(received_data):
     sub_jellyfin_str = '' if is_emby \
         else f'{item_id[:8]}-{item_id[8:12]}-{item_id[12:16]}-{item_id[16:20]}-{item_id[20:]}/'
     if sub_dict and sub_inner_idx == 0:
-        sub_emby_str = f'/{media_source_id}' if is_emby else ''
+        sub_emby_str = f'/{_url_id(media_source_id)}' if is_emby else ''
         # sub_data = media_source_info['MediaStreams'][sub_index]
         fallback_sub = f'{extra_str}/videos/{sub_jellyfin_str}{item_id}{sub_emby_str}/Subtitles' \
                        f'/{sub_index}/0/Stream.{sub_dict["Codec"]}?api_key={api_key}'
@@ -361,7 +404,7 @@ def parse_received_data_emby(received_data):
         if sub_all_match := sub_via_other_media_version(main_ep_info['MediaSources']):
             _sub_source_id, _sub_index, _sub_codec = list(sub_all_match.values())[0]
             if not sub_all_match.get(media_source_id):
-                sub_emby_str = f'/{_sub_source_id}' if is_emby else ''
+                sub_emby_str = f'/{_url_id(_sub_source_id)}' if is_emby else ''
                 sub_delivery_url = f'{extra_str}/videos/{sub_jellyfin_str}{item_id}{sub_emby_str}/Subtitles' \
                                    f'/{_sub_index}/0/Stream.{_sub_codec}?api_key={api_key}'
                 logger.info(f'other version sub found, url={sub_delivery_url}')
@@ -611,13 +654,12 @@ def list_episodes(data: dict):
                 source_path = _str_or_empty(source.get('Path'))
                 # A pathless alternate keeps its constructed Path (and
                 # container extension); only a real local source path
-                # syncs.  A remote alternate's source Path is a URL:
+                # syncs.  A remote alternate's source Path is a URL
+                # (whatever IsRemote claims -- same test as flatten):
                 # overwriting the constructed local-shaped path with
                 # it would hide the version tag prefer/filter match on
                 # (and the playing remote version would not collapse).
-                if source_path and not _as_bool(source.get('IsRemote')) \
-                        and not source_path.lower().startswith(
-                            ('http://', 'https://')):
+                if source_path and not _source_is_remote(source):
                     i['Path'] = source_path
 
         return episodes_data
@@ -646,25 +688,49 @@ def list_episodes(data: dict):
             return str(value)[:32] if isinstance(value, (str, float)) \
                 else '?'
 
-        season_eps = [ep for ep in episodes_info
-                      if isinstance(ep, dict)
-                      and id_key(ep.get('SeasonId')) == id_key(season_id)]
-        # Unnumbered specials have no episode key.  A lone special is
-        # unambiguous, so it keeps its pretty title/intro under the
-        # None key (parse_item only looks that up when the playlist
-        # itself holds exactly one special); several specials would
-        # overwrite each other, so they are skipped as before.
+        # Season membership must be positively established: a missing
+        # SeasonId matching a missing season_id (id_key(None) ==
+        # id_key(None)) once let other seasons' entries into the map.
+        # When the playing season is unknown, infer it only from an
+        # unambiguous episodes_info (exactly one distinct season, or
+        # no season ids at all -- the legacy shape); entries without
+        # a SeasonId are then excluded whenever any entry has one.
+        info_eps = [ep for ep in episodes_info if isinstance(ep, dict)]
+        season_eps = []
+        target_season = id_key(season_id)
+        if target_season is None:
+            distinct = {id_key(ep.get('SeasonId')) for ep in info_eps}
+            distinct.discard(None)
+            if len(distinct) == 1:
+                target_season = next(iter(distinct))
+            elif not distinct:
+                season_eps = info_eps  # legacy: no season ids anywhere
+        if target_season is not None:
+            season_eps = [ep for ep in info_eps
+                          if id_key(ep.get('SeasonId')) == target_season]
+        elif id_key(season_id) is None and any(
+                id_key(ep.get('SeasonId')) is not None for ep in info_eps):
+            season_eps = []  # several seasons, playing one unknown
+        # Unnumbered specials have no episode key, so they are keyed
+        # by item identity: a special's title/intro must land on that
+        # special, not on whichever lone special the playlist holds.
+        # Only an id-less lone special keeps the None key (parse_item
+        # looks that up only for a lone playlist special).
         special_count = sum(1 for ep in season_eps
                             if episode_key(ep) is None)
         for ep in season_eps:
             # Same normalized key parse_item looks up, so '01' vs 1 and
             # 1.0 vs 1 agree at any magnitude.
             _key = episode_key(ep)
-            if _key is None and special_count != 1:
-                continue
-            series = _str_or_empty(ep.get('SeriesName'))
-            name = _str_or_empty(ep.get('Name'))
             if _key is None:
+                special_id = id_key(ep.get('Id'))
+                if special_id is not None:
+                    _key = ('special', special_id)
+                elif special_count != 1:
+                    continue
+            series = _str_or_empty(ep.get('SeriesName'))[:128]
+            name = _str_or_empty(ep.get('Name'))[:256]
+            if episode_key(ep) is None:
                 _t = f'{series} - {name}' if series else name
             elif ep.get('IndexNumberEnd') is not None:
                 _t = f"{series} S{display(ep.get('ParentIndexNumber'))}" \
@@ -752,13 +818,13 @@ def list_episodes(data: dict):
                              path_extension(file_path))
              if ext and ext.lower() != '.strm'),
             path_extension(file_path) or source_container)
-        stream_url = f'{scheme}://{netloc}{extra_str}/videos/{item_id}/{stream_name}{container}' \
-                     f'?DeviceId={device_id}&MediaSourceId={media_source_id}' \
-                     f'&PlaySessionId={play_session_id}&api_key={api_key}&Static=true'
+        stream_url = f'{scheme}://{netloc}{extra_str}/videos/{_url_id(item_id)}/{stream_name}{container}' \
+                     f'?DeviceId={_url_id(device_id)}&MediaSourceId={_url_id(media_source_id)}' \
+                     f'&PlaySessionId={_url_id(play_session_id)}&api_key={_url_id(api_key)}&Static=true'
         if is_http_direct_strm:
             stream_url = source_path
 
-        is_remote = _as_bool(source_info.get('IsRemote'))
+        is_remote = _source_is_remote(source_info)
         if is_remote:
             # A remote source has no local file to translate to, even in
             # mount mode (its constructed path is only a naming aid);
@@ -786,11 +852,22 @@ def list_episodes(data: dict):
             or _str_or_empty(item.get('Name'))
         index = item.get('IndexNumber', 0)
         # Normalized key: '01' vs 1 agree at any magnitude.  An
-        # unnumbered special uses the None-key entry only when it is
-        # the playlist's lone special (matching the map side).
+        # unnumbered special looks up its own item identity first
+        # (matching the map side); the None-key entry -- an id-less
+        # lone special in episodes_info -- is used only by a lone
+        # playlist special, never as a cross-special fallback when
+        # both sides carry (different) ids.
         unique_key = episode_key(item)
-        lookup_key = unique_key if unique_key is not None else \
-            (None if playlist_special_count == 1 else '')
+        if unique_key is not None:
+            lookup_key = unique_key
+        else:
+            special_key = ('special', id_key(item.get('Id')))
+            if special_key[1] is not None and special_key in title_data:
+                lookup_key = special_key
+            elif playlist_special_count == 1:
+                lookup_key = None
+            else:
+                lookup_key = ''
         emby_title = title_data.get(lookup_key)
         media_title = f'{emby_title}  |  {basename}' if pretty_title and emby_title else basename
         media_title = media_title.replace('"', '”')
@@ -805,7 +882,7 @@ def list_episodes(data: dict):
 
         sub_file = None
         if sub_dict and sub_inner_idx == 0:
-            sub_file = f'{scheme}://{netloc}/Videos/{item_id}/{media_source_id}/Subtitles' \
+            sub_file = f'{scheme}://{netloc}/Videos/{_url_id(item_id)}/{_url_id(media_source_id)}/Subtitles' \
                        f'/{sub_dict.get("Index")}/Stream{os.path.splitext(_str_or_empty(sub_dict.get("Path")))[-1]}'
 
         result = data.copy()
@@ -899,8 +976,9 @@ def list_episodes(data: dict):
         # 条目按无编号特典保留；真正无源的条目在下面过滤，全部无源时
         # 才禁用播放列表。
         summary = [f"E{(episode_key(i) or '?')[:64]}"
-                   f"-{_str_or_empty(i.get('Name')) or '?'}"
-                   f"-id={normalize_id(i.get('Id'))}" for i in eps_error]
+                   f"-{(_str_or_empty(i.get('Name')) or '?')[:64]}"
+                   f"-id={(normalize_id(i.get('Id')) or '')[:64]}"
+                   for i in eps_error]
         logger.error(f'some ep miss path or runtime data, may leak error\n'
                      f'{summary[:10]}...{len(summary)=}')
 
@@ -920,11 +998,21 @@ def list_episodes(data: dict):
         # 去重以 (集, 身份来源, media source id 比较键) 为准：旧形态
         # 条目与展开的 alternate 指向同一个源时只留一份，两种先后
         # 顺序都一样；跨集恰好同 Id（畸形数据/Id 复用）不能误删整集。
-        # 身份来源必须进键：真实 source id 与 ItemId 冒充的身份是两个
-        # 命名空间，alternate 的 ItemId 恰等于默认源 source id 时，
-        # 正在播放的 alternate 不能被当作重复丢弃。比较走 id_key，
-        # '0123' 与 123 是同一个源；写回条目的仍是线格式 id。
+        # 身份来源必须进键：真实 source id、源自己的 ItemId、父条目
+        # Id 兜底是三个命名空间，alternate 的 ItemId 恰等于默认源
+        # source id 或父条目 Id 时，正在播放的 alternate 不能被当作
+        # 重复丢弃。fallback 身份（非真实 source id）还要带路径判别：
+        # 同一集多个无 id 源共享父 Id 兜底，路径不同就是不同版本，
+        # 只有同路径的重复列出才去重。比较走 id_key，'0123' 与 123
+        # 是同一个源；写回条目的仍是线格式 id。
         seen_sources = set()
+
+        def dedup_key(scope, origin, source_id, path, name):
+            if origin == 'source':
+                return scope, origin, id_key(source_id)
+            discriminator = path.replace('\\', '/') if path else name
+            return scope, origin, id_key(source_id), discriminator
+
         flat_eps = []
 
         for position, ep in enumerate(episodes_data):
@@ -945,7 +1033,8 @@ def list_episodes(data: dict):
             scope = episode_key(ep) or 'item:{}'.format(
                 id_key(ep_id) or base_path or f'#{position}')
             df_source_id, df_origin = source_identity(ep, df_so)
-            df_key = (scope, df_origin, id_key(df_source_id))
+            df_key = dedup_key(scope, df_origin, df_source_id,
+                               base_path, _str_or_empty(df_so.get('Name')))
             if df_source_id and df_key in seen_sources:
                 pass  # same source already listed for this episode
             else:
@@ -979,17 +1068,23 @@ def list_episodes(data: dict):
                 # 丢弃理由，同集重复条目由 version_filter 按集 key
                 # 折叠。
                 source_id, origin = source_identity(ep, so)
-                seen_key = (scope, origin, id_key(source_id))
-                if not source_id or seen_key in seen_sources:
+                if not source_id:
                     continue
                 so_name = _str_or_empty(so.get('Name'))
                 constructed = f'{path_parts[0]}{so_name}{path_parts[1]}' \
                     if path_parts and so_name else ''
-                if _as_bool(so.get('IsRemote')):
-                    # Name 为空时不能拼假路径，退回源自己的 Path。
+                if _source_is_remote(so):
+                    # 远程判定与 strm sync 共用（IsRemote 为假但 Path
+                    # 是 URL 时同样优先拼出的本地形态路径，否则
+                    # prefer/filter 看不到版本标签）。Name 为空时
+                    # 不能拼假路径，退回源自己的 Path。
                     new_path = constructed or _str_or_empty(so.get('Path'))
                 else:
                     new_path = _str_or_empty(so.get('Path')) or constructed
+                seen_key = dedup_key(scope, origin, source_id,
+                                     new_path, so_name)
+                if seen_key in seen_sources:
+                    continue
                 new_item = ep.copy()
                 new_item['Path'] = new_path
                 new_item['MediaSources'] = [dict(so, Id=source_id)]
@@ -1041,13 +1136,13 @@ def list_episodes(data: dict):
             if not isinstance(rule, str) or not rule.strip().strip('|'):
                 continue
             if is_dangerous_regex(rule):
-                logger.error(f'dangerous version_prefer regex {rule!r} '
+                logger.error(f'dangerous version_prefer regex {rule[:128]!r} '
                              '(catastrophic backtracking risk), disabled')
                 continue
             try:
                 re.compile(rule)
             except (re.error, RecursionError, OverflowError) as e:
-                logger.error(f'invalid version_prefer regex {rule!r}: {e}')
+                logger.error(f'invalid version_prefer regex {rule[:128]!r}: {e}')
                 continue
             version_prefer_rules.append(rule)
         episodes = version_filter(
@@ -1059,6 +1154,7 @@ def list_episodes(data: dict):
             version_prefer=version_prefer_rules,
             version_prefer_enabled=configs.raw.getboolean(
                 'dev', 'version_prefer_for_playlist', fallback=True),
+            item_id=data.get('item_id'),
         )
     if not episodes:
         logger.error('disable playlist, no playable episode data')
@@ -1067,47 +1163,55 @@ def list_episodes(data: dict):
     # Decide the single playing entry up front, with the same
     # ambiguity policy as version_filter.find_current: a unique source
     # id match wins; a shared source id (two episodes, or an ItemId
-    # fallback colliding with a real source id) is disambiguated by
-    # the playing path, then by a unique item id; still ambiguous
-    # means no entry inherits start_sec/title rather than two of them
-    # doing so.  Without a playing source id, item id + basename
-    # decides, first match only.
+    # fallback colliding with a real source id) is disambiguated by a
+    # unique item id first -- the playing path may point at the
+    # default version (strm multi-version) while the item id names
+    # the alternate actually playing -- then by the playing path;
+    # still ambiguous means no entry inherits start_sec/title rather
+    # than two of them doing so.  A playing source id with no match
+    # at all (stale/reissued id, GUID spelling drift) falls back like
+    # a missing one: a unique item id + basename match, else a unique
+    # exact-path match, instead of dropping start_sec/title for the
+    # whole season.
     playlist_special_count = sum(1 for ep in episodes
                                  if episode_key(ep) is None)
     playing_key = id_key(data.get('media_source_id'))
+    playing_item = id_key(data.get('item_id'))
     identities = []
     for ep in episodes:
         sources = ep.get('MediaSources') or []
         source_info = sources[0] if sources else {}
+        item_keys = {id_key(ep.get('Id')),
+                     id_key(source_info.get('ItemId'))}
+        item_keys.discard(None)
         identities.append((
             id_key(source_identity(ep, source_info)[0]),
-            id_key(normalize_id(ep.get('Id'))
-                   or normalize_id(source_info.get('ItemId'))),
+            item_keys,
             _str_or_empty(ep.get('Path'))))
-    if playing_key:
-        matches = [order for order, identity in enumerate(identities)
-                   if identity[0] == playing_key]
-        if len(matches) == 1:
-            chosen_order = matches[0]
-        elif matches:
-            by_path = [order for order in matches
-                       if paths_equal(identities[order][2],
-                                      data.get('file_path'))]
-            playing_item = id_key(data.get('item_id'))
-            by_item = [order for order in matches
-                       if playing_item
-                       and identities[order][1] == playing_item]
-            if by_path:
-                chosen_order = by_path[0]
-            elif len(by_item) == 1:
-                chosen_order = by_item[0]
+    matches = [order for order, identity in enumerate(identities)
+               if playing_key and identity[0] == playing_key]
+    if len(matches) == 1:
+        chosen_order = matches[0]
+    elif matches:
+        by_item = [order for order in matches
+                   if playing_item and playing_item in identities[order][1]]
+        by_path = [order for order in matches
+                   if paths_equal(identities[order][2],
+                                  data.get('file_path'))]
+        if len(by_item) == 1:
+            chosen_order = by_item[0]
+        elif by_path:
+            chosen_order = by_path[0]
     else:
-        playing_item = id_key(data.get('item_id'))
-        chosen_order = next(
-            (order for order, identity in enumerate(identities)
-             if playing_item and identity[1] == playing_item
-             and os.path.basename(identity[2]) == main_ep_basename),
-            None)
+        by_item = [order for order, identity in enumerate(identities)
+                   if playing_item and playing_item in identity[1]
+                   and os.path.basename(identity[2]) == main_ep_basename]
+        by_path = [order for order, identity in enumerate(identities)
+                   if paths_equal(identity[2], data.get('file_path'))]
+        if len(by_item) == 1:
+            chosen_order = by_item[0]
+        elif len(by_path) == 1:
+            chosen_order = by_path[0]
     episodes = [parse_item(i, o) for (o, i) in enumerate(episodes)]
 
     if title_intro_map_fail:

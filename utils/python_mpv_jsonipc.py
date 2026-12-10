@@ -117,6 +117,34 @@ class _QuitGate:
             return not self._stop_requested
 
 
+def _notify_quit(owner, async_dispatch=False):
+    """Claim the quit gate and deliver quit_callback exactly once.
+
+    Delivery never raises into the caller: a callback raising even
+    BaseException must not mask the send error that discovered the
+    death, nor kill the recv thread before it closes its end.
+    ``async_dispatch`` is for the send path, where the caller holds
+    MPVInter.socket_lock: a callback that blocks (or issues its own
+    command, deadlocking on that lock) must not stall every other
+    command behind it, so it runs on its own daemon thread.
+    """
+    callback = getattr(owner, "quit_callback", None)
+    if not callback or not owner._quit_gate.claim_quit():
+        return False
+
+    def deliver():
+        try:
+            callback()
+        except BaseException:
+            log.error("quit_callback failed.", exc_info=1)
+
+    if async_dispatch:
+        threading.Thread(target=deliver, daemon=True).start()
+    else:
+        deliver()
+    return True
+
+
 def _dispatch_ipc_lines(lines, callback):
     for item in lines:
         if not item:
@@ -202,7 +230,7 @@ class WindowsSocket(threading.Thread):
         if sock is not None:
             try:
                 sock.close()
-            except OSError:
+            except Exception:
                 pass # Ignore socket close failure.
         if join and self.ident is not None and threading.current_thread() is not self:
             self.join(timeout=2)
@@ -229,7 +257,7 @@ class WindowsSocket(threading.Thread):
         try:
             for offset in range(0, len(payload), 65536):
                 sock.send_bytes(payload[offset:offset + 65536])
-        except OSError as ex:
+        except Exception as ex:
             # A failed chunk may have partial-written the JSON line, so
             # the stream is desynchronized exactly as on the Unix path:
             # close the pipe instead of letting the next command glue
@@ -238,14 +266,12 @@ class WindowsSocket(threading.Thread):
             # the recv thread EOF; claim the quit gate here as well in
             # case a blocked recv_bytes does not wake on close (the
             # gate keeps quit_callback exactly-once and stop() wins).
+            # Async: the sender holds MPVInter.socket_lock, and the
+            # callback must neither block behind it nor re-enter it.
             self._close_pipe(sock)
-            if self.quit_callback and self._quit_gate.claim_quit():
-                try:
-                    self.quit_callback()
-                except Exception:
-                    log.error("quit_callback failed after pipe send error.",
-                              exc_info=1)
-            if len(ex.args) == 1 and ex.args[0] == "handle is closed":
+            _notify_quit(self, async_dispatch=True)
+            if isinstance(ex, OSError) and len(ex.args) == 1 \
+                    and ex.args[0] == "handle is closed":
                 raise BrokenPipeError("handle is closed") from ex
             raise
 
@@ -254,8 +280,11 @@ class WindowsSocket(threading.Thread):
             self.socket = None
         try:
             sock.close()
-        except OSError:
-            pass # Already closed.
+        except Exception:
+            # Already closed, or a non-OSError close failure: it must
+            # never mask the send error that brought us here, nor
+            # suppress the quit notification that follows.
+            pass
 
     def run(self):
         """Process pipe events. Do not run this directly. Use *start*."""
@@ -286,8 +315,7 @@ class WindowsSocket(threading.Thread):
             # still holding the pipe) would linger on a dead stream.
             if sock is not None:
                 self._close_pipe(sock)
-            if self.quit_callback and self._quit_gate.claim_quit():
-                self.quit_callback()
+            _notify_quit(self)
 
 class UnixSocket(threading.Thread):
     """
@@ -332,14 +360,7 @@ class UnixSocket(threading.Thread):
         self._quit_gate.request_stop()
         sock, self.socket = self.socket, None
         if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass # Already disconnected.
-            try:
-                sock.close()
-            except OSError:
-                pass # Ignore socket close failure.
+            self._close_socket(sock)
         if join and self.ident is not None and threading.current_thread() is not self:
             self.join(timeout=2)
             if self.is_alive():
@@ -374,21 +395,41 @@ class UnixSocket(threading.Thread):
                 if timeout is not None:
                     try:
                         sock.settimeout(None)
-                    except OSError:
+                    except Exception:
                         pass # Closed concurrently; send outcome stands.
         except (socket.timeout, TimeoutError) as ex:
-            self._shutdown(sock)
+            self._fail_send(sock)
             raise TimeoutError("timed out sending to MPV") from ex
-        except OSError:
-            self._shutdown(sock)
+        except Exception:
+            self._fail_send(sock)
             raise
+
+    def _fail_send(self, sock):
+        # Symmetric with the Windows path: mark the socket gone and
+        # claim quit here instead of relying solely on the recv
+        # thread waking from the shutdown -- if that thread already
+        # exited (or never wakes), quit would never fire and later
+        # sends would keep writing into a desynchronized stream.
+        # Async delivery: the sender holds MPVInter.socket_lock.
+        if self.socket is sock:
+            self.socket = None
+        self._close_socket(sock)
+        _notify_quit(self, async_dispatch=True)
 
     @staticmethod
     def _shutdown(sock):
         try:
             sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
+        except Exception:
             pass # Already disconnected.
+
+    @classmethod
+    def _close_socket(cls, sock):
+        cls._shutdown(sock)
+        try:
+            sock.close()
+        except Exception:
+            pass # Already closed; never mask the original error.
 
     def run(self):
         """Process socket events. Do not run this directly. Use *start*."""
@@ -421,13 +462,8 @@ class UnixSocket(threading.Thread):
             if sock is not None:
                 if self.socket is sock:
                     self.socket = None
-                self._shutdown(sock)
-                try:
-                    sock.close()
-                except OSError:
-                    pass # Already closed.
-            if self.quit_callback and self._quit_gate.claim_quit():
-                self.quit_callback()
+                self._close_socket(sock)
+            _notify_quit(self)
 
 class MPVProcess:
     """
@@ -1012,25 +1048,39 @@ class MPV:
             # The handler must not outlive a failed bind: it would be
             # called for every later property change with nobody waiting.
             self.property_bindings.pop(observer_id, None)
-            if isinstance(ex, TimeoutError):
-                # The reply timed out but mpv may still register the
-                # observer when it processes the command; without an
-                # unobserve it leaks server-side and streams events
-                # for the rest of the session. IPC commands on one
+            if isinstance(ex, Exception):
+                # Any failure after the command may have been sent --
+                # reply timeout, MPVError on a later stage, connection
+                # dropping mid-reply -- can leave the observer
+                # registered server-side, streaming events for the
+                # rest of the session. Only a failure provably before
+                # sending would be safe to skip, and command() does
+                # not distinguish those, so always best-effort
+                # unobserve: for an observer that never registered it
+                # is a harmless no-op, and on a dead connection it
+                # fails fast in the background. IPC commands on one
                 # connection are processed in order, so an unobserve
-                # sent now lands after the observe. Best-effort in the
-                # background: the peer is already unresponsive, and
-                # the caller must not wait another timeout for cleanup.
+                # sent now lands after the observe. The caller must
+                # not wait another timeout for cleanup.
                 threading.Thread(target=self._best_effort_unobserve,
                                  args=(observer_id,), daemon=True).start()
             raise
         return observer_id
 
     def _best_effort_unobserve(self, observer_id):
-        try:
-            self.command("unobserve_property", observer_id, timeout=2)
-        except Exception:
-            pass # Peer gone/silent; nothing more can be done.
+        # Two attempts: the first unobserve's 2s budget includes
+        # acquiring the send lock, so a stuck sender can starve it
+        # entirely; retrying once gives the cleanup a second window
+        # after that sender times out. A dead connection
+        # (BrokenPipeError) will not recover, so do not retry it.
+        for _attempt in range(2):
+            try:
+                self.command("unobserve_property", observer_id, timeout=2)
+                return
+            except TimeoutError:
+                continue
+            except Exception:
+                return # Peer gone; nothing more can be done.
 
     def unbind_property_observer(self, observer_id, timeout=2):
         """

@@ -413,13 +413,15 @@ class _FakeReply:
 
 
 class _FakeConn:
-    sock = object()
-
     def __init__(self, reply=None, error=None, close_error=None):
         self.reply = reply or _FakeReply()
         self.error = error
         self.close_error = close_error
         self.closed = False
+        # 真 socketpair：_connection_has_unread_data 对无 fileno 的
+        # 假 sock 保守判死（第六轮），假连接也要有真 fd 才可复用。
+        self._pair = socket.socketpair()
+        self.sock = self._pair[0]
 
     def request(self, *args, **kwargs):
         if self.error:
@@ -430,6 +432,11 @@ class _FakeConn:
 
     def close(self):
         self.closed = True
+        for sock in self._pair:
+            try:
+                sock.close()
+            except OSError:
+                pass
         if self.close_error:
             raise self.close_error
 
@@ -1060,6 +1067,8 @@ class MiscFixTest(_NetToolsServerBase):
         key = ('http', 'a.example', 80)
         conn = _FakeConn()
         conn.sock = mock.Mock()
+        conn.sock.pending.return_value = 0
+        conn.sock.fileno.return_value = conn._pair[0].fileno()
         with net_tools._http_pool_lock:
             net_tools._http_pool[key] = [(conn, time.monotonic(),
                                           time.monotonic())]
@@ -1266,6 +1275,7 @@ class FourthReviewNetTest(_NetToolsServerBase):
         alive, expired = _FakeConn(), _FakeConn()
         alive.sock = mock.Mock()
         alive.sock.pending.return_value = 0
+        alive.sock.fileno.return_value = alive._pair[0].fileno()
         now = time.monotonic()
         with net_tools._http_pool_lock:
             # pop 从尾部取：expired 在尾部先被弹出、alive 在其后。
@@ -1694,3 +1704,167 @@ class FifthReviewNetTest(_NetToolsServerBase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SixthReviewNetTest(_NetToolsServerBase):
+    """第六轮审查修复的回归测试（旧代码上应失败）。"""
+
+    def test_credential_header_weak_stem_family_stripped(self):
+        strip = ('X-Pwd2', 'X-Key2', 'xpass', 'X-Pass2', 'X-Sig2',
+                 'X-Keys', 'Userpwd', 'Dbpass', 'Masterpwd', 'X-Sign2',
+                 'X-Private2', 'Sessid', 'Sid', 'Phpsessid',
+                 'Connect.Sid', 'x|pass', 'Authorisation',
+                 'Authentication')
+        keep = ('WWW-Authenticate', 'Authenticate', 'X-Token-Count',
+                'Signature-Algorithm', 'Public-Key', 'Secretary',
+                'Tokenizer', 'X-Custom', 'X-Author', 'X-Monkey')
+        headers = {name: 'v' for name in strip + keep}
+        result = net_tools._headers_for_redirect(
+            'http://a.example/x', 'http://b.example/x', headers)
+        for name in strip:
+            self.assertNotIn(name, result, name)
+        for name in keep:
+            self.assertIn(name, result, name)
+
+    def test_weak_stem_headers_stripped_cross_host_integration(self):
+        variants = {'X-Pwd2': 'a', 'X-Key2': 'b', 'Sessid': 'c',
+                    'WWW-Authenticate': 'Basic realm="x"',
+                    'X-Token-Count': '3', 'Public-Key': 'pub',
+                    'X-Custom': 'keep'}
+        result = net_tools.requests_urllib(
+            f'{self.base}/redirect-cross-host', headers=variants,
+            get_json=True)
+        received = result['headers']
+        for name in ('x-pwd2', 'x-key2', 'sessid'):
+            self.assertNotIn(name, received, name)
+        for name in ('www-authenticate', 'x-token-count', 'public-key',
+                     'x-custom'):
+            self.assertIn(name, received, name)
+
+    def test_truncated_body_error_family(self):
+        import ssl as ssl_module
+
+        class RaisingReply(_FakeReply):
+            def __init__(self, error):
+                super().__init__(status=200, body=b'x' * 10)
+                self.error = error
+
+            def read(self, amt=None):
+                raise self.error
+
+            read1 = read
+
+        errors = (ConnectionAbortedError('aborted'),
+                  ssl_module.SSLError('tls'),
+                  ssl_module.SSLEOFError('eof'),
+                  ValueError('invalid chunk size'))
+        for error in errors:
+            for status, need_body in ((404, True), (302, True),
+                                      (200, False)):
+                with self.subTest(error=type(error).__name__,
+                                  status=status):
+                    data, consumed = net_tools._read_pooled_body(
+                        RaisingReply(error), status, need_body)
+                    self.assertEqual(data, b'')
+                    self.assertFalse(consumed)
+
+    def test_unread_check_fileno_failure_is_conservative(self):
+        conn = _FakeConn()
+        try:
+            conn.sock = mock.Mock()
+            conn.sock.pending.return_value = 0
+            conn.sock.fileno.side_effect = OSError('closed')
+            self.assertTrue(net_tools._connection_has_unread_data(conn))
+            conn.sock = mock.Mock()
+            conn.sock.pending.return_value = 0
+            conn.sock.fileno.return_value = -1
+            self.assertTrue(net_tools._connection_has_unread_data(conn))
+            conn.sock = None
+            self.assertTrue(net_tools._connection_has_unread_data(conn))
+        finally:
+            conn.close()
+
+    def test_overread_check_with_real_high_fd(self):
+        # 真造 fd >= FD_SETSIZE：select 在此抛 ValueError，poll
+        # 路径必须仍能查出未读字节（旧假绿测试 mock 掉 select，
+        # 删掉 poll 分支也能靠 except 返回 True 通过）。
+        if not hasattr(net_tools.select, 'poll'):
+            self.skipTest('no select.poll')
+        left, right = socket.socketpair()
+        high = None
+        try:
+            try:
+                os.dup2(left.fileno(), 1025)
+            except OSError:
+                self.skipTest('cannot dup2 to high fd')
+            high = socket.socket(fileno=1025)
+            conn = _FakeConn()
+            conn.sock = high
+            try:
+                self.assertFalse(
+                    net_tools._connection_has_unread_data(conn))
+                right.sendall(b'EXTRA')
+                self.assertTrue(
+                    net_tools._connection_has_unread_data(conn))
+            finally:
+                conn.close()
+        finally:
+            left.close()
+            right.close()
+            if high is not None:
+                try:
+                    high.close()
+                except OSError:
+                    pass
+
+    def test_redirect_handler_reuse_direct_request_resets_pending(self):
+        handler = net_tools.FollowHTTPRedirectHandler()
+        opener = net_tools._build_http_opener('', handler)
+        response = opener.open(f'{self.base}/redirect', timeout=5)
+        response.read()
+        response.close()
+        self.assertIsNotNone(handler.state.pending)
+        # 直达请求（不重定向）后 pending/跳数必须重置，
+        # 不能残留上一条链的目标。
+        response = opener.open(f'{self.base}/json', timeout=5)
+        response.read()
+        response.close()
+        self.assertIsNone(handler.state.pending)
+        self.assertEqual(handler.state.redirects, 0)
+        # 之后再跟随重定向仍正常（跳数从 0 计）。
+        for _ in range(net_tools._MAX_REDIRECTS + 2):
+            response = opener.open(f'{self.base}/redirect', timeout=5)
+            try:
+                result = json.loads(response.read().decode())
+            finally:
+                response.close()
+            self.assertEqual(result['path'], '/json')
+
+    def test_update_and_downloader_prints_mask_idn_and_bytes(self):
+        import io
+        from contextlib import redirect_stdout
+        from utils import downloader as downloader_module
+        from utils import update as update_module
+        output = io.StringIO()
+        with mock.patch.object(
+                update_module.configs, 'script_proxy',
+                'user:secretpw@münchen.de:8080'), \
+                mock.patch.object(update_module, 'requests_urllib',
+                                  side_effect=RuntimeError('stop')), \
+                redirect_stdout(output):
+            with self.assertRaises(RuntimeError):
+                update_module.main()
+        self.assertNotIn('secretpw', output.getvalue())
+        dl = object.__new__(downloader_module.Downloader)
+        dl.size, dl.url, dl.id = None, 'http://example.com/x', 'x'
+        resp = mock.Mock()
+        resp.getheader.return_value = None
+        resp.headers = {b'X-Api-Key': b'secretcookie',
+                        'Set-Cookie': 'id=secretcookie2'}
+        output = io.StringIO()
+        with mock.patch.object(downloader_module, 'requests_urllib',
+                               return_value=resp), \
+                redirect_stdout(output):
+            with self.assertRaises(TypeError):
+                dl.get_size()
+        self.assertNotIn('secretcookie', output.getvalue())

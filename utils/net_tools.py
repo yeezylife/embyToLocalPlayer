@@ -364,7 +364,7 @@ def _connection_has_unread_data(conn):
     """
     sock = getattr(conn, 'sock', None)
     if sock is None:
-        return False
+        return True  # 无 socket 的连接已死，绝不能借出
     try:
         pending = sock.pending()
         if isinstance(pending, int) and pending > 0:
@@ -374,9 +374,9 @@ def _connection_has_unread_data(conn):
     try:
         fileno = sock.fileno()
     except (AttributeError, OSError, ValueError):
-        return False
+        return True  # 检查失败保守当作不可复用（与 poll 失败一致）
     if not isinstance(fileno, int) or fileno < 0:
-        return False
+        return True  # fd 已关/无效：死连接，不能借出
     try:
         if hasattr(select, 'poll'):
             # poll 无 FD_SETSIZE 上限：fd >= 1024 时 select 抛
@@ -757,6 +757,18 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_302 = http_error_303 = http_error_307 = http_error_308 \
         = http_error_301
 
+    def http_request(self, req):
+        # opener 对每条请求（含直达、不重定向的）都会走 request
+        # 链：handler 复用时在这里重置上一条逻辑请求的跳数/
+        # pending。只在 _follow_redirect 里重置的话，先跟随一次
+        # 重定向、再发直达请求，pending 会残留旧目标被重试误用。
+        # 重定向生成的请求与 _urllib_request 的重试都打了同一
+        # state 标记，_begin_request 对它们不重置。
+        self._begin_request(req)
+        return req
+
+    https_request = http_request
+
     def _begin_request(self, req):
         # handler 被复用服务下一条逻辑请求时重置跳数/pending，
         # 否则状态随实例累积、第 11 条单跳重定向就误报超限。
@@ -868,10 +880,13 @@ def _build_http_opener(proxy='', redirect_handler=None):
 # 语义相同——已收到的状态码/头是可信的，缺的只是 body 尾巴。
 # 真实网络截断常伴随 RST（服务端崩溃/代理断开），只认 FIN 会让
 # 错误状态变成 ConnectionError 整请求重试、重定向不跟随、
-# 不需要 body 的成功请求抛错，与 urllib 路径不一致。
+# 不需要 body 的成功请求抛错，与 urllib 路径不一致。相邻形态
+# 同理：Windows 的 ConnectionAbortedError(10053)、TLS 突然关闭
+# 的 ssl.SSLError/SSLEOFError、畸形 chunk 大小的 ValueError
+# （http.client 解析 chunk 头失败）都是"状态码可信、body 截断"。
 _TRUNCATED_BODY_ERRORS = (http.client.IncompleteRead,
-                          ConnectionResetError, BrokenPipeError,
-                          TimeoutError)
+                          ConnectionResetError, ConnectionAbortedError,
+                          BrokenPipeError, TimeoutError, ssl.SSLError)
 
 
 def _read_pooled_body(response, status, need_body):
@@ -890,7 +905,7 @@ def _read_pooled_body(response, status, need_body):
         if length is not None and length <= _HTTP_POOL_REUSE_MAX_BODY:
             try:
                 data = response.read()
-            except _TRUNCATED_BODY_ERRORS as e:
+            except _TRUNCATED_BODY_ERRORS + (ValueError,) as e:
                 # body 本就不需要：请求已成功，截断（FIN/RST/超时）
                 # 只影响连接复用，不能把“发完不管”变成重试/抛错
                 # （与 urllib 一致）。RST 时已读字节可能随异常丢失，
@@ -915,7 +930,7 @@ def _read_pooled_body(response, status, need_body):
     while received < limit:
         try:
             chunk = reader(limit - received)
-        except _TRUNCATED_BODY_ERRORS as e:
+        except _TRUNCATED_BODY_ERRORS + (ValueError,) as e:
             chunks.append(getattr(e, 'partial', None) or b'')
             data = b''.join(chunks)[:_ERROR_BODY_MAX]
             return data, False

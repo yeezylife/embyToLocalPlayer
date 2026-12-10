@@ -917,5 +917,158 @@ class FifthReviewRegressionTest(unittest.TestCase):
         self.assertEqual(self.ids(result), ['s0', '1a', 'sp', '2a'])
 
 
+class SixthReviewRegressionTest(unittest.TestCase):
+    """Cases from the sixth review of e7f6e43."""
+
+    def ids(self, result):
+        return [e['Id'] for e in result]
+
+    # -- H1: class ranges expand over raw endpoints ----------------------
+    def test_class_range_folded_endpoints_do_not_hide_overlap(self):
+        for pattern in (r'([A-z]x|_x)+$', r'([Z-a]x|_x)+$',
+                        r'([K-K]x|_x)+$', r'([S-ſ]x|_x)+$',
+                        r'([i-İ]x|_x)+$', r'([0-５]x|_x)+$',
+                        r'([ -\xa0]x|_x)+$', r'([５-９]x|7x)+$',
+                        r'([a-ſ]x|sx)+$', r'([ſ-ſ]x|sx)+$',
+                        r'([ı-ı]x|ix)+$', r'([\--0]x|-x)+$',
+                        r'([À-Þ]x|àx)+$'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+        # Ranges that really exclude the sibling branch stay allowed.
+        for pattern in (r'([A-Y]x|_x)+$', r'([５-９]x|4x)+$',
+                        r'([a-m]x|zx)+$'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+
+    # -- L1: digits/whitespace fold by identity, not to one char ---------
+    def test_same_width_digit_rules_not_rejected(self):
+        for pattern in (r'(1080p|2160p)+', r'(720|1080)+',
+                        r'(x264|x265)+', r'(h264|h265)+', r'(5|6)+',
+                        r'(?:\d{4}|720p)+', r'([0-9]{4}|720p)+',
+                        r'(\d{10}|720p)+', r'(\s{3}|abc)+',
+                        # Arabic-Indic brace counts are literal text.
+                        r'(a{١,٢}a)+'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+        # ...while \d / \s / fullwidth spellings still overlap literals.
+        for pattern in (r'(\d\d|５)+$', r'([0-9][0-9]|55)+$',
+                        r'(５５|55)+$', r'(\s\s|\xa0)+$',
+                        r'([\d]x|5x)+$', r'([\s]x|\xa0x)+$',
+                        r'([0-9a]x|5x)+$'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+
+    # -- L2: many-branch overlap check is not quadratic -------------------
+    def test_dangerous_regex_many_branches_not_quadratic(self):
+        import itertools
+        import string
+
+        from utils.version_filter import _is_dangerous_regex_cached
+        branches = [f'{a}{b}[ab]{{4}}'
+                    for a, b in itertools.islice(
+                        itertools.product(string.ascii_lowercase, repeat=2),
+                        200)]
+        pattern = '(' + '|'.join(branches) + ')+'
+        self.assertGreater(len(pattern), 1900)
+        _is_dangerous_regex_cached.cache_clear()
+        start = time.perf_counter()
+        self.assertFalse(is_dangerous_regex(pattern))
+        self.assertLess(time.perf_counter() - start, 0.25)
+        # Repeated checks of the same rule (config validation, then
+        # the prefer pass) are served from cache.
+        start = time.perf_counter()
+        self.assertFalse(is_dangerous_regex(pattern))
+        self.assertLess(time.perf_counter() - start, 0.05)
+
+    # -- L3: id normalization family ---------------------------------------
+    def test_id_key_unicode_digits_and_guid_wrappers(self):
+        self.assertEqual(id_key('１２３'), id_key(123))
+        self.assertEqual(id_key('+１２３'), '123')
+        self.assertEqual(id_key('0123'), '123')
+        guid = '01234567-89ab-cdef-0123-456789abcdef'
+        for spelling in (guid, guid.upper(), guid.replace('-', ''),
+                         '{' + guid + '}', '{' + guid.upper() + '}',
+                         '(' + guid + ')', 'urn:uuid:' + guid,
+                         'URN:UUID:' + guid.upper()):
+            self.assertEqual(id_key(spelling), id_key(guid), spelling)
+        self.assertEqual(
+            episode_key({'ParentIndexNumber': '１', 'IndexNumber': '２'}),
+            '1-2')
+        # Wire form is still preserved verbatim.
+        self.assertEqual(normalize_id('{ABC}'), '{ABC}')
+
+    # -- L4: empty-alternative salvage with prefixed groups ----------------
+    def test_prefer_empty_alternative_prefixed_groups_salvaged(self):
+        eps = [episode('a', 2, '/m/S01E02.720.mkv'),
+               episode('b', 2, '/m/S01E02.remux.mkv')]
+        for rule in ('(?:|remux)', '(?i:|remux)', '(?P<x>|remux)',
+                     '(?>|remux)', '(?i)|remux', '[(?(]||remux',
+                     '((?:|remux))'):
+            result = version_prefer_for_playlist(
+                ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
+                [rule], True)
+            self.assertEqual(self.ids(result), ['b'], rule)
+        # A lookaround empty branch is load-bearing, not a typo: the
+        # rule matches everywhere and is discarded, not salvaged.
+        self.assertIsNone(version_prefer_for_playlist(
+            ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
+            ['(?=|remux)'], True))
+
+    # -- L7: lookaround contents do not taint the outer group --------------
+    def test_lookaround_inner_variable_length_not_flagged(self):
+        for pattern in (r'((?=a+))+$', r'((?=aa?)a)+$',
+                        r'((?!a+)b|c)+$', r'((?=a)b|c)+$'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+        for pattern in (r'(?=(a|aa)+)', r'((?=a)b|b)+$'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+
+    # -- M2/M3/M4: identity priority ---------------------------------------
+    def test_find_current_shared_id_item_id_beats_path(self):
+        eps = [episode('e1a', 1, '/m/Show S01E01 - 720p.mkv'),
+               episode('e1b', 1, '/m/Show S01E01 - 1080p.mkv')]
+        for ep in eps:
+            ep['MediaSources'][0]['Id'] = 'shared'
+        # Path points at the default version; item id names the
+        # alternate actually playing.
+        self.assertEqual(find_current(
+            eps, '/m/Show S01E01 - 720p.mkv', 'shared',
+            item_id='e1b')['Id'], 'e1b')
+        # Without an item id the path still disambiguates.
+        self.assertEqual(find_current(
+            eps, '/m/Show S01E01 - 720p.mkv', 'shared')['Id'], 'e1a')
+
+    def test_version_filter_shared_id_keeps_playing_version(self):
+        eps = [episode('e1a', 1, '/m/Show S01E01 - 720p.mkv'),
+               episode('e1b', 1, '/m/Show S01E01 - 1080p.mkv'),
+               episode('e2a', 2, '/m/Show S01E02 - 720p.mkv'),
+               episode('e2b', 2, '/m/Show S01E02 - 1080p.mkv')]
+        eps[0]['MediaSources'][0]['Id'] = 'shared'
+        eps[1]['MediaSources'][0]['Id'] = 'shared'
+        result = version_filter(
+            eps, '/m/Show S01E01 - 720p.mkv', media_source_id='shared',
+            version_prefer=['720'], item_id='e1b')
+        self.assertEqual(self.ids(result), ['e1b', 'e2a'])
+
+    def test_find_current_stale_source_id_falls_back(self):
+        eps = [episode('e1a', 1, '/m/Show S01E01 - 720p.mkv'),
+               episode('e1b', 1, '/m/Show S01E01 - 1080p.mkv')]
+        # Exact path fallback.
+        self.assertEqual(find_current(
+            eps, '/m/Show S01E01 - 1080p.mkv', 'reissued')['Id'], 'e1b')
+        # Translated directory: unique item id + basename fallback.
+        self.assertEqual(find_current(
+            eps, '/converted/Show S01E01 - 1080p.mkv', 'reissued',
+            item_id='e1b')['Id'], 'e1b')
+        self.assertIsNone(find_current(
+            eps, '/converted/other.mkv', 'reissued', item_id='e1b'))
+
+    def test_source_identity_origins_are_distinct_namespaces(self):
+        from utils.version_filter import source_identity
+        ep = {'Id': 'parent'}
+        self.assertEqual(source_identity(ep, {'Id': 's'}),
+                         ('s', 'source'))
+        self.assertEqual(source_identity(ep, {'ItemId': 'parent'}),
+                         ('parent', 'item-self'))
+        self.assertEqual(source_identity(ep, {}),
+                         ('parent', 'item-parent'))
+        self.assertEqual(source_identity({}, {}), (None, None))
+
+
 if __name__ == '__main__':
     unittest.main()

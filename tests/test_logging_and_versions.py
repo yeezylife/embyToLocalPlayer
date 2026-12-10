@@ -645,7 +645,7 @@ class FifthReviewLoggingTest(unittest.TestCase):
                 dead.start()
                 dead.join(2)
                 stdout.write('main-line\n')
-                self.assertIn('dead-partialmain-line\n', raw.getvalue())
+                self.assertIn('dead-partial\nmain-line\n', raw.getvalue())
                 self.assertEqual(stdout._buffers, {})
             finally:
                 cleanup()
@@ -664,6 +664,247 @@ class FifthReviewLoggingTest(unittest.TestCase):
                 self.assertEqual(raw.getvalue(), '.')
             finally:
                 cleanup()
+
+
+class SixthReviewLoggingTest(unittest.TestCase):
+    """第六轮审查修复的回归测试：按相邻变体族覆盖，旧代码应失败。"""
+
+    SECRET = 'SECRETVAL'
+
+    def assert_masked(self, cases):
+        for text in cases:
+            with self.subTest(text=text[:70]):
+                self.assertNotIn(self.SECRET, mask_sensitive_text(text))
+
+    def test_weak_stem_and_session_name_family(self):
+        names = ('pwd2', 'pass2', 'key2', 'sig2', 'pin2', 'sign2',
+                 'keys', 'userpwd', 'dbpass', 'xpass', 'masterpwd',
+                 'xsign', 'private2', 'xprivate', 'sessid', 'sess_id',
+                 'sid', 'phpsessid', 'connect.sid', 'pwdhash',
+                 'api%5Fkey')
+        self.assert_masked([f'{n}={self.SECRET}' for n in names])
+        self.assert_masked([f'X-{n}: {self.SECRET}' for n in
+                            ('Pwd2', 'Key2', 'Pass2', 'Sig2')])
+        self.assert_masked([f'xpass: {self.SECRET}',
+                            f'x|pass={self.SECRET}'])
+
+    def test_sensitive_name_judgment_family(self):
+        from utils.configs import is_sensitive_header_name
+        for name in ('x|pass', 'X-Pwd2', 'connect.sid', 'Authorisation',
+                     'X-Authorization2', 'secretary-token',
+                     'tokenizer-secret', 'monkey-key', 'authentication',
+                     'oauth', 'authid', 'xauth'):
+            with self.subTest(name=name):
+                self.assertTrue(is_sensitive_header_name(name), name)
+        for name in ('WWW-Authenticate', 'Authenticate', 'X-Token-Count',
+                     'Signature-Algorithm', 'Public-Key', 'X-Public-Key',
+                     'secretary', 'tokenizer', 'monkey', 'author',
+                     'keyboard', 'compass', 'design', 'shipping',
+                     'footprint', 'session-count', 'key-length'):
+            with self.subTest(name=name):
+                self.assertFalse(is_sensitive_header_name(name), name)
+
+    def test_userinfo_host_family(self):
+        hosts = ('münchen.de', '例子.测试', '%65xample.com',
+                 '[fe80::1%25eth0]', 'host:12345678901234567',
+                 'host:8080_abc', 'example.com')
+        self.assert_masked([f'http://user:{self.SECRET}@{h}/x'
+                            for h in hosts])
+        self.assert_masked([
+            f'http://user:{self.SECRET}@host\\path',
+            f'http://user:{self.SECRET}@host|path',
+            f'http://user:{self.SECRET}@host&x=1',
+            f'user: {self.SECRET}@host',
+            f'/user:{self.SECRET}@host/x',
+            f':user:{self.SECRET}@host',
+            f'user:my pass@proxy:8080',
+            f'error: something user:{self.SECRET}@host.example',
+            f'dl_proxy: user:{self.SECRET}@proxy.example:8080',
+        ])
+
+    def test_delimiter_and_repr_family(self):
+        s = self.SECRET
+        self.assert_masked([
+            f"{{b'X-Api-Key': b'{s}'}}", f"token=b'{s}'",
+            f'token=rb"{s}"', f'api_key         = {s}',
+            f'token=          {s}', f'"api_key":\n  "{s}"',
+            f'api_key[]={s}', f'token[0]={s}', f'auth[token]={s}',
+            f'foo[token]={s}', f'<api_key>{s}</api_key>',
+            f'<token type="x">{s}</token>', f'token => {s}',
+            f'token -> {s}', f'X-Api-Key {s}', f'api_key：{s}',
+            f'token%3D{s}', f'token%3d{s}', f'ａｐｉ＿ｋｅｙ={s}',
+        ])
+
+    def test_value_truncation_family(self):
+        s = self.SECRET
+        self.assert_masked([
+            f'token=abc;{s}', f'password=abc,{s}',
+            f'password=abc {s}', f'cookie=abc}}{s}',
+            f'password: "abc" {s}', f'token="abc"{s}',
+            f'token=<{s}>', f'token=_hide{s}', f'token=[{s}]',
+            f'secret=abc {s}', f'X-Plex-Token: abc {s}',
+        ])
+        # 占位符本身不重复遮、正常参数不被吞（& 分隔）。
+        self.assertEqual(mask_sensitive_text('token=_hide_&x=1'),
+                         'token=_hide_&x=1')
+        self.assertIn('x=1', mask_sensitive_text(
+            f'password={s}&x=1'))
+
+    def test_bot_bearer_jwt_path_family(self):
+        s = self.SECRET
+        self.assert_masked([
+            f'/BOT123456789:AA{s}/send', f'/Bot123456789:AA{s}',
+            f'/bot123456789%3AAA{s}', f'Bearer abc123',
+            f'Bearer abc$def{s}', f'Bearer\n{s}VAL',
+            f'Basic dXNlcjpwYXNz{s}',
+            'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.'
+            'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+            f'/token/{s}/', f'/api-key/{s}', f'/auth/{s}/x',
+        ])
+
+    def test_overmask_family(self):
+        for text in ('secretary=alice tokenizer=bert',
+                     'meeting 12:30@cafe', 'ratio a:b@c',
+                     'path /botany/page', 'version 12345:abcdef',
+                     'note: alice@example.com',
+                     'password required', 'Bearer of bad news',
+                     'GET /auth/login HTTP/1.1',
+                     'Content-Type: application/json'):
+            with self.subTest(text=text):
+                self.assertEqual(mask_sensitive_text(text), text)
+
+    def test_masking_multi_colon_no_at_not_quadratic(self):
+        import json
+        import time
+        texts = (
+            json.dumps({f'k{i}': f'v{i}' for i in range(3000)},
+                       separators=(',', ':')),
+            'x:y ' * 8000,
+            '12:30:45 ' * 4000,
+            ''.join(f'X-H{i}:v{i}\n' for i in range(4000)),
+            'a@b.co ' * 5000,
+            'user:pass@host.example ' * 2000,
+        )
+        for text in texts:
+            start = time.monotonic()
+            mask_sensitive_text(text)
+            # 旧实现紧凑 JSON 约 2.9s、x:y 约 1.3s；新实现毫秒级，
+            # 阈值宽松防 CI 抖动但能抓住二次方。
+            self.assertLess(time.monotonic() - start, 1.0)
+
+    def _stdout_with_mix(self, folder):
+        stdout, raw, log_path, cleanup = _make_stdout(folder)
+        MyLogger.need_mix = True  # _make_stdout 关了打码，这里打开
+        return stdout, raw, log_path, cleanup
+
+    def test_stdout_split_credential_never_leaks(self):
+        import threading
+        s = self.SECRET
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = self._stdout_with_mix(folder)
+            try:
+                # 定时器分片：tok 先写、静置超时、再写后半段。
+                stdout._PARTIAL_FLUSH_SEC = 0.05
+                stdout.write('tok')
+                threading.Event().wait(0.25)
+                self.assertNotIn('tok', raw.getvalue())
+                stdout.write(f'en={s}\n')
+                # \r 分片。
+                stdout._PARTIAL_FLUSH_SEC = None
+                stdout.write('tok\r')
+                stdout.write(f'en={s}\n')
+                # flush() 分片。
+                stdout.write(f'token={s[:4]}')
+                stdout.flush()
+                self.assertNotIn(s[:4], raw.getvalue())
+                stdout.write(f'{s[4:]}\n')
+                # 跨行值分片。
+                stdout.write('"api_key":\n')
+                stdout.write(f'"{s}"\n')
+                stdout.write('Bearer\n')
+                stdout.write(f'{s}\n')
+                stdout.flush()
+            finally:
+                cleanup()
+            self.assertNotIn(s, raw.getvalue())
+            with open(log_path, encoding='utf-8') as file:
+                self.assertNotIn(s, file.read())
+            self.assertIn('_hide_', raw.getvalue())
+
+    def test_stdout_buffer_max_split_suppresses_continuation(self):
+        s = self.SECRET
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = self._stdout_with_mix(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = None
+                stdout._BUFFER_MAX = 16
+                stdout.write('token=' + 'A' * 20)
+                stdout.write(f'{s}\n')  # 值续段应被抑制丢弃
+                stdout.write('after-line\n')
+            finally:
+                cleanup()
+            self.assertNotIn(s, raw.getvalue())
+            self.assertIn('after-line', raw.getvalue())
+
+    def test_stdout_timer_is_idle_based(self):
+        import threading
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = _make_stdout(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = 0.3
+                stdout.write('.')
+                threading.Event().wait(0.15)
+                stdout.write('.')  # 重置静置计时
+                threading.Event().wait(0.15)
+                self.assertEqual(raw.getvalue(), '')
+                for _ in range(200):
+                    if raw.getvalue() == '..':
+                        break
+                    threading.Event().wait(0.01)
+                self.assertEqual(raw.getvalue(), '..')
+            finally:
+                cleanup()
+
+    def test_stdout_file_interface(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = _make_stdout(folder)
+            try:
+                self.assertIsInstance(stdout.isatty(), bool)
+                self.assertIsInstance(stdout.encoding, str)
+                self.assertTrue(stdout.writable())
+                self.assertFalse(stdout.readable())
+                stdout.writelines(['line1\n', 'line2\n'])
+                stdout.flush()
+                self.assertIn('line1\nline2\n', raw.getvalue())
+                try:
+                    self.assertIsInstance(stdout.fileno(), int)
+                except OSError:
+                    pass  # 无 fd 时抛 OSError 而非 AttributeError
+            finally:
+                cleanup()
+
+    def test_rotating_log_fork_closed_not_revived(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'etlp.log')
+            log = RotatingLogFile(path, max_bytes=1000, max_files=3)
+            log.write('before-close\n')
+            log.close()
+            log._reset_after_fork()  # 模拟 fork 子进程重置
+            log.write('after-fork\n')
+            with open(path, encoding='utf-8') as file:
+                self.assertEqual(file.read(), 'before-close\n')
+            # 没关的日志 fork 后照常写。
+            log2 = RotatingLogFile(path, max_bytes=1000, max_files=3)
+            try:
+                log2._reset_after_fork()
+                log2.write('child-line\n')
+            finally:
+                log2.close()
+                for orphan in log2._fork_orphans:
+                    orphan.close()
+            with open(path, encoding='utf-8') as file:
+                self.assertIn('child-line', file.read())
+
 
 
 if __name__ == '__main__':
