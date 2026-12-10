@@ -318,7 +318,7 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             # playlist_data 条目数量可能大于实际数量。(目前 mpv 不会)
             list_playlist_data = list(self.playlist_data.values())
             start_file_index = next(
-                (i for i, e in enumerate(list_playlist_data) if e.get('is_start_file')), 0)
+                (i for i, e in enumerate(list_playlist_data) if e.get('is_start_file')), None)
             for key, stop_sec in stop_sec_dict.copy().items():
                 ep = self.playlist_data.get(key)
                 if not ep:
@@ -332,7 +332,8 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 if ep == list_playlist_data[-1]:
                     break
                 next_ep_index = list_playlist_data.index(ep) + 1
-                if next_ep_index <= start_file_index:
+                # 无起播标记（定位失败）时列表从头播放，不存在起播前追加的集。
+                if start_file_index is not None and next_ep_index <= start_file_index:
                     logger.info(f'redirect_next_ep: not support pre ep, skip {next_ep_index}')
                     done_list.append(key)
                     continue

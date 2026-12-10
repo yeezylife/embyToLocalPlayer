@@ -339,8 +339,9 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
                 logger.error('mpv exit: by playlist_add_mpv: except OSError')
                 return {}
 
-    # 多版本时 basename 可能与起播版本不同，先按 item_id/路径定位，再退回
-    # basename。定位失败时不要猜第一集：标记错集会把真正的一集从列表里删掉。
+    # 多版本时 basename 可能与起播版本不同，先按 media_source_id/路径/item_id
+    # 定位，再退回 index/basename。定位失败时不要猜第一集：标记错集会把真正
+    # 的一集从列表里删掉。
     cur_index = locate_current_index(episodes, data)
     start_index = cur_index
     if cur_index is None:

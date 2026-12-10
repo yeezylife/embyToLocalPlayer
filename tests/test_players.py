@@ -21,6 +21,8 @@ class LocateCurrentTest(unittest.TestCase):
                     episode('101', 'S01E02.VCB.mkv', 2),
                     episode('102', 'S01E03.VCB.mkv', 3)]
         current = episode('101', 'S01E02.Baha.mkv', 2)
+        for ep in episodes + [current]:
+            ep.pop('media_source_id')
         self.assertEqual(locate_current_index(episodes, current), 1)
 
     def test_basename_fallback(self):
@@ -38,6 +40,8 @@ class LocateCurrentTest(unittest.TestCase):
                     episode('105', 'S01E05.mkv', 5, parent=1),
                     episode('103', 'S01E03.mkv', 3, parent=1)]
         current = episode('105', 'S01E05.mkv', 5, parent=1)
+        for ep in episodes + [current]:
+            ep.pop('media_source_id')
         self.assertEqual(locate_current_index(episodes, current), 1)
 
     def test_index_fallback_uses_main_ep_info(self):
@@ -67,6 +71,16 @@ class LocateCurrentTest(unittest.TestCase):
         episodes[1]['media_source_id'] = 'src-720'
         current = {'item_id': '100', 'media_source_id': 'src-720',
                    'file_path': '/m/S01E01.720p.mkv'}
+        self.assertEqual(locate_current_index(episodes, current), 1)
+
+    def test_file_path_wins_when_media_source_id_missing(self):
+        # Without a media source id, the path is the next key that can tell
+        # two siblings sharing the episode id apart.
+        episodes = [episode('100', 'S01E01.1080p.mkv', 1, '/m/S01E01.1080p.mkv', parent=1),
+                    episode('100', 'S01E01.720p.mkv', 1, '/m/S01E01.720p.mkv', parent=1)]
+        for ep in episodes:
+            ep.pop('media_source_id')
+        current = {'item_id': '100', 'file_path': '/m/S01E01.720p.mkv'}
         self.assertEqual(locate_current_index(episodes, current), 1)
 
 
