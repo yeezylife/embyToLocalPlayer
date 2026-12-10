@@ -1,10 +1,11 @@
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from utils.players import locate_current_index  # noqa: E402
+from utils.players import init_player_instance, locate_current_index  # noqa: E402
 
 
 def episode(item_id, basename, index=None, path=''):
@@ -29,6 +30,22 @@ class LocateCurrentTest(unittest.TestCase):
         episodes = [episode('1', 'a.mkv'), episode('2', 'b.mkv')]
         current = episode('9', 'z.mkv', index=9)
         self.assertEqual(locate_current_index(episodes, current), 0)
+
+
+class InitPlayerTest(unittest.TestCase):
+    def test_retries_with_backoff_instead_of_fixed_one_second(self):
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise ConnectionError('not ready')
+            return 'connected'
+
+        started = time.monotonic()
+        self.assertEqual(init_player_instance(flaky), 'connected')
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(len(calls), 3)
 
 
 if __name__ == '__main__':

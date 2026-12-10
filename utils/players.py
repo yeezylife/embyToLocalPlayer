@@ -58,12 +58,15 @@ def get_pipe_or_port_str(get_pipe=False):
     return str(pipe_port)
 
 
+# 起播时尽快连上播放器，失败再退避重试；总等待时间与旧的 5 × 1s 相近。
+_PLAYER_INIT_DELAYS = (0.05, 0.1, 0.15, 0.3, 0.5, 1.0, 1.0, 1.0, 1.0)
+
+
 def init_player_instance(function, **kwargs):
-    init_times = 1
     player = None
-    while init_times <= 5:
+    for init_times, delay in enumerate(_PLAYER_INIT_DELAYS, 1):
         try:
-            time.sleep(1)
+            time.sleep(delay)
             player = function(**kwargs)
             break
         except Exception as e:
@@ -71,7 +74,6 @@ def init_player_instance(function, **kwargs):
             if function is MPV:
                 logger.error('may need set or unset static pipe -> dev[mpv_input_ipc_server] = <pipe_path>.'
                              '\nstatic pipe required by some lua script, but not support multi mpv instance')
-            init_times += 1
     return player
 
 
