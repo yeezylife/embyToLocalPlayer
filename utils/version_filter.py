@@ -9,8 +9,14 @@ more complete Rust implementation:
 * a template pass derives a season/episode-agnostic regex from the played
   file's stem, so derivation variants collapse even without any config;
 * ``version_prefer`` applies when no filter regex is configured;
-* every heuristic degrades safely to "current episode only" or "leave the
-  list untouched", never raising on malformed server data;
+* selection priority per episode key is: the version actually playing
+  (current key only), then an unambiguous hit of the user-configured
+  ``version_filter`` token, then filename heuristics (template / raw /
+  builtin), then ``version_prefer``, then the first source in server order;
+* with a configured filter the playlist is always completed to one entry
+  per episode instead of being truncated; without any config and without a
+  heuristic hit the list is left untouched rather than guessed at;
+* malformed server data never raises;
 * path comparisons tolerate ``/`` vs ``\\`` differences between Emby and the
   userscript;
 * grouping is dict-based (O(n)) instead of repeated list scans.
@@ -19,6 +25,7 @@ The module is pure: it never reads the config or performs I/O, which keeps it
 unit-testable.
 """
 
+import math
 import re
 from collections import Counter
 
@@ -26,29 +33,206 @@ _SEASON_EP_PH = '\x01SEASON_EP\x01'
 _EP_PH = '\x01EP\x01'
 
 _RE_SEASON_EP = re.compile(r's\d+[-_ ]*e\d+', re.I)
-# The lookbehind keeps titles like "The100" from yielding an "e100" marker.
-_RE_EP = re.compile(r'(?<![A-Za-z])ep?\d+', re.I)
+# Episode markers: a delimited ``E01``/``EP01`` of any length, or a glued
+# CamelCase ``ShowE01``/``ShowEP01`` (lowercase/digit + capital E + 1-2
+# digits).  The glued form is deliberately narrow: a lowercase glued ``e``
+# is indistinguishable from a word-internal one ("The100" must not yield an
+# "e100" marker), and a glued 3-digit number ("ShowE100") is ambiguous with
+# titles like "The100", so both are left unmarked; delimited forms such as
+# "Show E100" still match.
+_RE_EP = re.compile(
+    r'(?<![A-Za-z0-9])ep?\d+|(?-i:(?<=[a-z0-9])E[pP]?\d{1,2}(?!\d))', re.I)
 _RE_ZH_EP = re.compile(r'第?\s*\d+\s*[话話集期]')
 _RE_CLEAN_PATH = re.compile(r'E\d\d?', re.I)
+_RE_INT_TEXT = re.compile(r'[+-]?\d+')
 
 
 def _key_part(value):
-    try:
-        return int(value)
-    except (TypeError, ValueError):
+    """Normalize one season/episode number for grouping.
+
+    Ints and plain numeric strings (``"01"``, ``" 2 "``) group together, as
+    does an integral float.  Everything else keeps its own identity: a
+    fractional special (``1.5``) must not merge into E01, ``"1_0"`` is not
+    episode 10 (``int()`` would accept the underscore), and bools are
+    rejected by :func:`episode_key` before reaching here.
+    """
+    if isinstance(value, bool):
         return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else value
+    if isinstance(value, str):
+        text = value.strip()
+        return int(text) if _RE_INT_TEXT.fullmatch(text) else text
+    return value
 
 
 def episode_key(ep):
-    """``ParentIndexNumber-IndexNumber`` or ``None`` when either is missing.
+    """``ParentIndexNumber-IndexNumber`` or ``None`` when unnumbered.
 
-    Numeric strings are normalized so ``"01"`` and ``1`` group together.
+    ``None``, empty/blank strings, bools and non-finite floats count as
+    unnumbered (specials), so they are preserved individually instead of
+    being folded into a numbered episode or into each other.
     """
     parent = ep.get('ParentIndexNumber')
     index = ep.get('IndexNumber')
-    if parent is None or index is None:
-        return None
+    for value in (parent, index):
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
     return f'{_key_part(parent)}-{_key_part(index)}'
+
+
+# User regexes (version_filter / version_prefer) run on the playback-start
+# path, so a catastrophic-backtracking pattern would hang startup with no
+# log line.  The guard below is a heuristic, not a proof: it rejects the
+# classic shapes -- a quantified group that itself contains a quantifier
+# (``(a+)+``) or overlapping alternation branches (``(a|aa)+``) -- and the
+# match inputs are length-capped.  Polynomial patterns (``a*a*a*b``),
+# ambiguous alternation beyond a shared literal prefix and quantified
+# backreferences can still be slow; the rules come from the user's own ini,
+# so the residual risk is a self-inflicted slowdown, bounded by the caps.
+_MAX_TOKEN_TEXT = 2048
+_MAX_PREFER_NAME = 512
+_WILD = object()  # alternation branch that can start with (almost) anything
+
+
+def _quantifier_at(pattern, pos):
+    """``(end, repeats)`` if a quantifier starts at ``pos``, else ``None``.
+
+    ``repeats`` is True when the quantifier can match more than once
+    (``+``, ``*``, ``{2,}`` ...); ``?`` and ``{1}`` cannot nest dangerously.
+    """
+    if pos >= len(pattern):
+        return None
+    char = pattern[pos]
+    if char in '+*':
+        return pos + 1, True
+    if char == '?':
+        return pos + 1, False
+    if char == '{':
+        match = re.match(r'\{(\d+)(?:,(\d*))?\}', pattern[pos:])
+        if match:
+            if match.group(2) is None:
+                repeats = int(match.group(1)) > 1
+            elif match.group(2) == '':
+                repeats = True
+            else:
+                repeats = int(match.group(2)) > 1
+            return pos + match.end(), repeats
+    return None
+
+
+def _branches_overlap(branches):
+    """True when two alternation branches can match a common prefix."""
+    for i, left in enumerate(branches):
+        for right in branches[i + 1:]:
+            if left is _WILD or right is _WILD:
+                return True
+            if left.startswith(right) or right.startswith(left):
+                return True
+    return False
+
+
+def is_dangerous_regex(pattern):
+    """Heuristic catastrophic-backtracking check for user regexes.
+
+    Returns True for quantified groups containing a quantifier or
+    overlapping alternation branches.  Conservative: a few safe patterns
+    (e.g. ``(ab|a)+``) are rejected too, which the caller logs.
+    """
+    if not pattern:
+        return False
+    # Each frame: [has_inner_repeat, branch_prefixes, current_prefix]
+    # current_prefix is a literal string, _WILD, or None once the branch
+    # stops being a plain literal run.
+    stack = []
+    pos, end = 0, len(pattern)
+    while pos < end:
+        char = pattern[pos]
+        if char == '\\':
+            nxt = pattern[pos + 1:pos + 2]
+            if nxt and nxt not in 'bBAZz':  # zero-width escapes start nothing
+                _note_atom(stack, _WILD if nxt in 'dDwWsS' else nxt.lower())
+            pos += 2
+            continue
+        if char == '[':
+            _note_atom(stack, _WILD)
+            pos += 1
+            if pattern[pos:pos + 1] == '^':
+                pos += 1
+            if pattern[pos:pos + 1] == ']':
+                pos += 1
+            while pos < end and pattern[pos] != ']':
+                pos += 2 if pattern[pos] == '\\' else 1
+            pos += 1
+            continue
+        if char == '(':
+            prefix = re.match(r'\(\?(?:[:=!<]|P<[^>]*>|P=[^)]*\)|#[^)]*\)|[a-zA-Z-]*[:)])',
+                              pattern[pos:])
+            if prefix and prefix.group(0).endswith(')'):
+                pos += prefix.end()  # flag group / comment / backreference
+                continue
+            _note_atom(stack, _WILD)
+            stack.append([False, [], ''])
+            pos += prefix.end() if prefix else 1
+            continue
+        if char == ')':
+            if not stack:
+                return False  # unbalanced; re.compile will reject it anyway
+            inner_repeat, branches, current = stack.pop()
+            branches.append(current if current is not None else _WILD)
+            pos += 1
+            quant = _quantifier_at(pattern, pos)
+            if quant:
+                pos = quant[0]
+                if pattern[pos:pos + 1] == '?':  # lazy suffix
+                    pos += 1
+                if quant[1] and (inner_repeat or _branches_overlap(branches)):
+                    return True
+                if quant[1] and stack:
+                    stack[-1][0] = True
+            if inner_repeat and stack:
+                stack[-1][0] = True
+            continue
+        if char == '|':
+            if stack:
+                frame = stack[-1]
+                frame[1].append(frame[2] if frame[2] is not None else _WILD)
+                frame[2] = ''
+            pos += 1
+            continue
+        quant = _quantifier_at(pattern, pos)
+        if quant:
+            if quant[1] and stack:
+                stack[-1][0] = True
+            pos = quant[0]
+            if pattern[pos:pos + 1] == '?':
+                pos += 1
+            continue
+        if char in '^$':
+            pos += 1
+            continue
+        _note_atom(stack, _WILD if char == '.' else char.lower())
+        pos += 1
+    return False
+
+
+def _note_atom(stack, atom):
+    """Record an atom in the innermost group's current branch prefix."""
+    if not stack:
+        return
+    frame = stack[-1]
+    if frame[2] is None:
+        return
+    if atom is _WILD:
+        frame[2] = _WILD if frame[2] == '' else None
+    elif frame[2] is not _WILD:
+        frame[2] += atom
 
 
 def basename(path):
@@ -64,8 +248,14 @@ def stem(path):
 
 
 def paths_equal(left, right):
-    """Path equality tolerant of platform separator differences."""
+    """Path equality tolerant of platform separator differences.
+
+    Empty paths never match: a missing path is absence of evidence, not
+    evidence that two entries are the same file.
+    """
     left, right = left or '', right or ''
+    if not left or not right:
+        return False
     if left == right:
         return True
     return left.replace('\\', '/') == right.replace('\\', '/')
@@ -84,17 +274,21 @@ def _media_source_id(ep):
 def find_current(episodes, file_path, media_source_id):
     """Locate the playing episode.
 
-    A unique media source id wins (two entries can share one Path); when the
-    id is shared by several entries (legacy shape), the path disambiguates.
+    The exact path names the file actually playing, so it wins whenever it
+    matches an entry; the media source id only disambiguates *within* the
+    path matches (two entries can share one Path).  When no path matches --
+    e.g. the played path was rewritten by a mount/path translation -- the
+    id is the fallback.  An id pointing at a different episode than the
+    exact path is treated as stale server data, not as an override.
     """
     by_id = [ep for ep in episodes
              if media_source_id and _media_source_id(ep) == media_source_id]
-    if len(by_id) == 1:
-        return by_id[0]
-    for ep in episodes:
-        if paths_equal(ep.get('Path') or '', file_path) \
-                or paths_equal(_media_source_path(ep), file_path):
-            return ep
+    by_path = [ep for ep in episodes
+               if paths_equal(ep.get('Path') or '', file_path)
+               or paths_equal(_media_source_path(ep), file_path)]
+    if by_path:
+        by_id_ids = {id(ep) for ep in by_id}
+        return next((ep for ep in by_path if id(ep) in by_id_ids), by_path[0])
     return by_id[0] if by_id else None
 
 
@@ -151,9 +345,8 @@ def build_episode_template_regex(name, index):
     text = _RE_EP.sub(_EP_PH, text)
     text = _RE_ZH_EP.sub(_EP_PH, text)
     if index is not None:
-        try:
-            index_num = int(index)
-        except (TypeError, ValueError):
+        index_num = _key_part(index)
+        if not isinstance(index_num, int) or isinstance(index_num, bool):
             index_num = None
         if index_num is not None:
             number_re = re.compile(r'([\s\-_.\[(]|^)0*%d([\s\-_.\])]|$)' % index_num, re.I)
@@ -272,51 +465,62 @@ def _builtin_pass(episodes, eps_after, ep_current, seq_keys, cut_keys, rules):
 
 
 def extract_filter_tokens(pattern, text):
-    """Deduplicated lowercased regex matches, or ``None`` for a bad pattern."""
+    """Deduplicated lowercased regex matches, or ``None`` for a bad pattern.
+
+    A pattern rejected by :func:`is_dangerous_regex` counts as bad, so the
+    caller disables it instead of hanging on it.
+    """
     pattern = (pattern or '').strip().strip('|').replace('\r', '').replace('\n', '')
     if not pattern:
         return []
+    if is_dangerous_regex(pattern):
+        return None
     try:
         regex = re.compile(pattern, re.I)
     except re.error:
         return None
-    return dedup_keys(match.group(0).lower() for match in regex.finditer(text or ''))
+    text = (text or '')[:_MAX_TOKEN_TEXT]
+    return dedup_keys(match.group(0).lower() for match in regex.finditer(text))
 
 
-def _fallback(builtin_res, ep_current):
-    return builtin_res or [ep_current]
+def _unambiguous(ep_data):
+    """Token hits for keys with exactly one matching version.
 
-
-def _merge_by_key(prefer, matched, seq_keys):
-    """Merge non-contiguous matches with prefer, preserving seq_keys order."""
-    by_key = {}
-    for ep in matched:
-        by_key.setdefault(episode_key(ep), ep)
-    for ep in prefer:
-        by_key.setdefault(episode_key(ep), ep)
-    return [by_key[key] for key in seq_keys if key in by_key]
-
-
-def _success_map(partial, ep_data=()):
-    """(key, episode) pairs the prefer pass must not override.
-
-    Partial selections (template / raw-name) come first; from the token
-    pass only unambiguous hits count, so an episode with two matching
-    versions still falls through to ``version_prefer``.
+    An episode with two token-matching versions is ambiguous: it must fall
+    through to the heuristics / ``version_prefer`` instead of locking in
+    whichever file the server listed first.
     """
     counts = Counter(episode_key(ep) for ep in ep_data)
-    pairs = [(episode_key(ep), ep) for ep in partial]
-    pairs += [(episode_key(ep), ep) for ep in ep_data
-              if counts[episode_key(ep)] == 1]
-    return pairs
+    return [ep for ep in ep_data if counts[episode_key(ep)] == 1]
 
 
-def _fill_missing_keys(matched, episodes, seq_keys):
-    """One episode per key: matches win, unmatched keys take the first source."""
-    by_key = {episode_key(ep): ep for ep in matched}
+def _success_map(*selections):
+    """(key, episode) pairs the prefer pass must not override.
+
+    Selections are given in priority order (user token first, then filename
+    heuristics); the first selection for a key wins.
+    """
+    return [(episode_key(ep), ep)
+            for selection in selections for ep in selection]
+
+
+def _assemble(seq_keys, episodes, ep_current, *selections):
+    """One episode per key from priority-ordered selection layers.
+
+    Earlier layers win per key; keys no layer covers take the first source
+    in server order, so the playlist is never truncated.  When
+    ``ep_current`` is given, its key always keeps the version actually
+    playing, whichever layer selected a sibling for it.
+    """
+    chosen = {}
+    for selection in selections:
+        for ep in selection or ():
+            chosen.setdefault(episode_key(ep), ep)
     for ep in episodes:
-        by_key.setdefault(episode_key(ep), ep)
-    return [by_key[key] for key in seq_keys if key in by_key]
+        chosen.setdefault(episode_key(ep), ep)
+    if ep_current is not None:
+        chosen[episode_key(ep_current)] = ep_current
+    return [chosen[key] for key in seq_keys]
 
 
 def version_prefer_for_playlist(cur_list, eps_data, ep_success_map=None, current_key='',
@@ -324,8 +528,10 @@ def version_prefer_for_playlist(cur_list, eps_data, ep_success_map=None, current
     """Choose one version per episode key for the playlist.
 
     Priority: a single version; the version actually playing for the current
-    key; a version already selected by the filter pass; then the first
-    ``version_prefer`` regex that matches the joined basenames.
+    key; a version already selected by the filter pass (``ep_success_map``);
+    then the first ``version_prefer`` regex that matches a version's own
+    basename (matched per name, never on a joined string).  Rules rejected
+    by :func:`is_dangerous_regex` are skipped.
     """
     if not enabled or not rules:
         return None
@@ -340,6 +546,8 @@ def version_prefer_for_playlist(cur_list, eps_data, ep_success_map=None, current
         success_map.setdefault(key, ep)
     patterns = []
     for rule in rules:
+        if is_dangerous_regex(rule):
+            continue
         try:
             patterns.append(re.compile(rule, re.I))
         except re.error:
@@ -368,7 +576,8 @@ def version_prefer_for_playlist(cur_list, eps_data, ep_success_map=None, current
         # Match each name on its own: a rule like ".*remux" must not latch
         # onto the first source through a joined string.
         picked = next((ep for pattern in patterns for ep in sources
-                       if pattern.search(basename(ep.get('Path', '')).lower())),
+                       if pattern.search(
+                           basename(ep.get('Path', ''))[:_MAX_PREFER_NAME].lower())),
                       sources[0])
         result.append(picked)
     return result
@@ -389,22 +598,9 @@ def version_filter(episodes, file_path, media_source_id='', playlist=False,
 
     keys = [episode_key(ep) for ep in episodes]
     if any(key is None for key in keys):
-        # Unnumbered specials stay put; the numbered episodes still collapse.
-        keyed = [ep for ep, key in zip(episodes, keys) if key is not None]
-        filtered = version_filter(keyed, file_path, media_source_id, playlist,
-                                  version_filter_re, version_prefer,
-                                  version_prefer_enabled)
-        if len(filtered) == len(keyed):
-            return list(episodes)
-        selected = {episode_key(ep): ep for ep in filtered}
-        seen, result = set(), []
-        for ep, key in zip(episodes, keys):
-            if key is None:
-                result.append(ep)
-            elif key not in seen:
-                seen.add(key)
-                result.append(selected.get(key, ep))
-        return result
+        return _filter_with_specials(
+            episodes, keys, file_path, media_source_id, playlist,
+            version_filter_re, version_prefer, version_prefer_enabled)
     seq_keys = dedup_keys(keys)
     if len(seq_keys) == len(episodes):
         return list(episodes)
@@ -431,41 +627,33 @@ def version_filter(episodes, file_path, media_source_id='', playlist=False,
     cut_keys = seq_keys[seq_keys.index(current_key):]
     eps_after = [ep for ep in episodes if episode_key(ep) in set(cut_keys)]
 
-    # Files derived from a raw original (S01E01.mkv -> S01E01 - ver.mkv).
-    # A partial raw selection feeds the merge below instead of truncating
-    # the playlist at the first unclean episode.
+    # Filename heuristics.  A full raw/template selection is just a partial
+    # selection that happens to cover every key: it still ranks below an
+    # unambiguous user token and must not swap the playing version, so it
+    # goes through the same layered assembly instead of returning early.
     raw_partial = []
     if curr_count > 1:
         group = [ep for ep, key in zip(episodes, keys) if key == current_key]
         found = shortest_episode(group)
         if found and found[1] and paths_equal(found[0].get('Path', ''), file_path):
-            raw = filter_by_raw_name(episodes)
-            if _one_per_key(raw, seq_keys):
-                return _in_key_order(raw, seq_keys)
-            raw_partial = raw
+            raw_partial = filter_by_raw_name(episodes)
 
     # Template pass: works even when no version_filter regex is configured.
-    template_partial = []
     template = template_match(episodes, ep_current, seq_keys, file_path)
-    if template:
-        kind, matched = template
-        if kind == 'full':
-            return matched
-        template_partial = matched
+    template_partial = template[1] if template else []
 
-    # One selection per key from the partial passes; template wins over raw.
+    # One heuristic selection per key; template wins over raw.
     partial_by_key = {episode_key(ep): ep for ep in raw_partial}
     partial_by_key.update({episode_key(ep): ep for ep in template_partial})
     if partial_by_key:
-        # Gap filling must never swap the playing version for a sibling.
         partial_by_key[current_key] = ep_current
     partial = [partial_by_key[key] for key in seq_keys if key in partial_by_key]
 
     ver_re = version_filter_re.strip().strip('|')
     tokens = extract_filter_tokens(ver_re, file_path) if ver_re else []
     if tokens is None:
-        # A broken regex behaves like no regex (the caller logs it), so the
-        # template/prefer result is not thrown away.
+        # A broken or dangerous regex behaves like no regex (the caller
+        # logs it), so the template/prefer result is not thrown away.
         ver_re, tokens = '', []
 
     if not ver_re:
@@ -473,42 +661,98 @@ def version_filter(episodes, file_path, media_source_id='', playlist=False,
             keys, episodes, _success_map(partial), current_key, file_path,
             version_prefer, version_prefer_enabled,
             media_source_id=media_source_id)
-        if prefer:
-            return _merge_by_key(prefer, partial, seq_keys) if partial else prefer
-        if partial:
-            # Fill the gaps with any source rather than dropping those
-            # episodes or repeating the ones already collapsed.
-            return _fill_missing_keys(partial, episodes, seq_keys)
+        if prefer or partial:
+            return _assemble(seq_keys, episodes, ep_current, partial, prefer)
+        # No config and no heuristic hit: leave the duplicates untouched
+        # rather than arbitrarily picking a version per episode.
         return list(episodes)
 
-    builtin_kind, builtin_res = _builtin_pass(
-        episodes, eps_after, ep_current, seq_keys, cut_keys, _name_rules(file_path))
-    if builtin_kind == 'full':
-        return builtin_res
-
+    # A configured filter always completes the season to one entry per
+    # episode (see _assemble), even when it matches nothing: truncating the
+    # playlist to the current episode -- or doing so only when no special
+    # happens to be present -- is never the useful degradation.
     ep_data = [ep for ep in episodes
                if tokens and all(token in ep.get('Path', '').lower()
                                  for token in tokens)]
-    if _one_per_key(ep_data, seq_keys):
-        return _in_key_order(ep_data, seq_keys)
+    token_hits = _unambiguous(ep_data)
+
+    _, builtin_res = _builtin_pass(
+        episodes, eps_after, ep_current, seq_keys, cut_keys,
+        _name_rules(file_path))
+    # The stronger heuristic (more keys covered) ranks first; the other
+    # still fills keys it alone covers.  Both rank below the user token
+    # and above version_prefer.
+    if len(partial) >= len(builtin_res):
+        primary, secondary = partial, builtin_res
+    else:
+        primary, secondary = builtin_res, partial
 
     prefer = version_prefer_for_playlist(
-        keys, episodes, _success_map(partial, ep_data), current_key, file_path,
-        version_prefer, version_prefer_enabled,
+        keys, episodes, _success_map(token_hits, partial), current_key,
+        file_path, version_prefer, version_prefer_enabled,
         media_source_id=media_source_id)
-    seq_res = sequence_from_current(ep_data, ep_current, cut_keys) if ep_data else []
+    return _assemble(seq_keys, episodes, ep_current,
+                     token_hits, primary, secondary, prefer)
 
-    if partial and len(partial) >= len(seq_res) \
-            and len(partial) >= len(builtin_res):
-        return _merge_by_key(prefer, partial, seq_keys) if prefer \
-            else _fill_missing_keys(partial, episodes, seq_keys)
 
-    filter_res = seq_res if len(seq_res) > len(builtin_res) else builtin_res
-    if prefer:
-        # Merge by key: prefer fills every gap, so no episode is dropped
-        # or duplicated when the filter result is non-contiguous.
-        return _merge_by_key(prefer, filter_res, seq_keys) \
-            if len(filter_res) > 1 else prefer
-    if len(filter_res) > 1:
-        return _fill_missing_keys(filter_res, episodes, seq_keys)
-    return _fallback(filter_res, ep_current)
+def _filter_with_specials(episodes, keys, file_path, media_source_id,
+                          playlist, version_filter_re, version_prefer,
+                          version_prefer_enabled):
+    """Collapse numbered episodes while unnumbered specials stay in place."""
+    keyed = [ep for ep, key in zip(episodes, keys) if key is not None]
+    if not keyed:
+        return list(episodes)
+    ep_current = find_current(episodes, file_path, media_source_id)
+    if ep_current is None:
+        # The playing file is not in the list at all; do not guess.
+        return list(episodes)
+
+    if episode_key(ep_current) is not None:
+        filtered = version_filter(
+            keyed, file_path, media_source_id, playlist, version_filter_re,
+            version_prefer, version_prefer_enabled)
+        if len({episode_key(ep) for ep in filtered}) != len(filtered):
+            # The numbered pass left duplicates untouched (no config, no
+            # heuristic hit); reconstructing from it would arbitrarily
+            # collapse to first sources and could swap the playing version.
+            return list(episodes)
+    else:
+        # The playing episode is itself an unnumbered special, so there is
+        # no numbered anchor for the template/token passes.  Layer the
+        # selections that do not need one -- user token extracted from the
+        # special's path, then version_prefer over every numbered key --
+        # above a heuristic pass anchored at the first numbered version
+        # (its filename pattern is only a weak signal, hence last), and
+        # always complete to one entry per numbered episode.
+        keyed_keys = [episode_key(ep) for ep in keyed]
+        seq_keys = dedup_keys(keyed_keys)
+        ver_re = (version_filter_re or '').strip().strip('|')
+        tokens = extract_filter_tokens(ver_re, file_path) if ver_re else []
+        ep_data = [ep for ep in keyed
+                   if tokens and all(token in ep.get('Path', '').lower()
+                                     for token in tokens)]
+        token_hits = _unambiguous(ep_data)
+        prefer = version_prefer_for_playlist(
+            keyed_keys, keyed, _success_map(token_hits), '', file_path,
+            version_prefer, version_prefer_enabled)
+        anchor = keyed[0]
+        anchored = version_filter(
+            keyed, anchor.get('Path', ''), _media_source_id(anchor),
+            playlist, version_filter_re, version_prefer,
+            version_prefer_enabled)
+        # No numbered episode is "current" here, so no key is forced to
+        # the anchor version when token/prefer picked a sibling.
+        filtered = _assemble(seq_keys, keyed, None,
+                             token_hits, prefer, anchored)
+
+    selected = {}
+    for ep in filtered:
+        selected.setdefault(episode_key(ep), ep)
+    seen, result = set(), []
+    for ep, key in zip(episodes, keys):
+        if key is None:
+            result.append(ep)
+        elif key not in seen:
+            seen.add(key)
+            result.append(selected.get(key, ep))
+    return result

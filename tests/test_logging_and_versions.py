@@ -59,6 +59,57 @@ class LogRotationTest(unittest.TestCase):
             with open(path, encoding='utf-8') as file:
                 self.assertIn('after-close', file.read())
 
+    def test_flush_failure_does_not_duplicate_line(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'etlp.log')
+            log = RotatingLogFile(path, max_bytes=1000, max_files=3)
+            try:
+                real_file = log.file
+
+                class FlushFails:
+                    def __init__(self):
+                        self.writes = []
+
+                    def write(self, text):
+                        self.writes.append(text)
+
+                    def flush(self):
+                        raise OSError('disk full')
+
+                    def close(self):
+                        pass
+
+                fake = FlushFails()
+                log.file = fake
+                log.write('only-once\n')
+                self.assertEqual(fake.writes, ['only-once\n'])
+                real_file.close()
+                log.write('next-line\n')  # 失败后重开 append
+            finally:
+                log.close()
+            with open(path, encoding='utf-8') as file:
+                content = file.read()
+            self.assertEqual(content.count('next-line'), 1)
+            self.assertNotIn('only-onceonly-once', content)
+
+    def test_write_after_close_does_not_revive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'etlp.log')
+            log = RotatingLogFile(path, max_bytes=1000, max_files=3)
+            log.write('before-close\n')
+            log.close()
+            log.write('after-close\n')
+            log.flush()
+            with open(path, encoding='utf-8') as file:
+                self.assertEqual(file.read(), 'before-close\n')
+
+    def test_null_byte_path_never_raises(self):
+        log = RotatingLogFile('bad\x00path/etlp.log')
+        log.write('dropped\n')
+        log.flush()
+        log.close()
+        log.write('still-dropped\n')
+
 
 class MaskTest(unittest.TestCase):
     def test_account_names_are_masked(self):
@@ -89,6 +140,43 @@ class MaskTest(unittest.TestCase):
         finally:
             MyLogger.api_key, MyLogger.netloc, configs.raw = old
 
+    def test_short_api_key_is_masked_at_boundaries_only(self):
+        old = (MyLogger.api_key, MyLogger.netloc, MyLogger.netloc_replace,
+               configs.raw)
+        raw = ConfigParser()
+        raw.read_dict({'bangumi': {'username': ''}, 'trakt': {'user_name': ''}})
+        try:
+            MyLogger.api_key = 'ab'
+            MyLogger.netloc = ''
+            configs.raw = raw
+            self.assertEqual(
+                MyLogger.mix_args_str('api_key=ab&x=1 about ab'),
+                ['api_key=_hide_api_key_&x=1 about _hide_api_key_'])
+        finally:
+            (MyLogger.api_key, MyLogger.netloc,
+             MyLogger.netloc_replace, configs.raw) = old
+
+    def test_username_and_netloc_masked_case_insensitively(self):
+        old = (MyLogger.api_key, MyLogger.netloc, MyLogger.netloc_replace,
+               configs.raw)
+        raw = ConfigParser()
+        raw.read_dict({'bangumi': {'username': 'Alice'},
+                       'trakt': {'user_name': ''}})
+        try:
+            MyLogger.api_key = ''
+            MyLogger.netloc = 'Example.COM:8096'
+            MyLogger.netloc_replace = '_mix_netloc_'
+            configs.raw = raw
+            masked = MyLogger.mix_args_str(
+                '/home/alice/x ALICE http://example.com:8096/y')[0]
+            self.assertNotIn('alice', masked.lower())
+            self.assertNotIn('example.com', masked.lower())
+            self.assertIn('_hide_user_', masked)
+            self.assertIn('_mix_netloc_', masked)
+        finally:
+            (MyLogger.api_key, MyLogger.netloc,
+             MyLogger.netloc_replace, configs.raw) = old
+
 
 class TranslatePathTest(unittest.TestCase):
     def setUp(self):
@@ -113,6 +201,25 @@ class TranslatePathTest(unittest.TestCase):
         self._set_rules({'a': '/media'}, {'b': '/mnt'})
         self.assertEqual(tools.translate_path_by_ini('/media/movie.mkv'),
                          '/media/movie.mkv')
+
+    def test_trailing_slash_combinations(self):
+        for src, dst in (('/media', '/mnt'), ('/media/', '/mnt'),
+                         ('/media', '/mnt/'), ('/media/', '/mnt/')):
+            with self.subTest(src=src, dst=dst):
+                self._set_rules({'a': src}, {'a': dst})
+                self.assertEqual(
+                    tools.translate_path_by_ini('/media/movie.mkv'),
+                    '/mnt/movie.mkv')
+                self.assertEqual(
+                    tools.translate_path_by_ini('/media/sub/movie.mkv'),
+                    '/mnt/sub/movie.mkv')
+
+    def test_exact_prefix_and_root_dst(self):
+        self._set_rules({'a': '/media/'}, {'a': '/mnt'})
+        self.assertEqual(tools.translate_path_by_ini('/media'), '/media')
+        self._set_rules({'a': '/media'}, {'a': '/'})
+        self.assertEqual(tools.translate_path_by_ini('/media/movie.mkv'),
+                         '/movie.mkv')
 
 
 class VersionRangeTest(unittest.TestCase):

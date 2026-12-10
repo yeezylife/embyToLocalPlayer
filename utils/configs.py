@@ -41,19 +41,20 @@ class RotatingLogFile:
         self.written = 0
         self.lock = threading.Lock()
         self.file = None
+        self.closed = False
         folder = os.path.dirname(path)
         try:
             if folder:
                 os.makedirs(folder, exist_ok=True)
             self.written = os.path.getsize(path) if os.path.exists(path) else 0
-        except OSError:
-            pass
+        except (OSError, ValueError):
+            pass  # 含空字节等畸形路径也不能让日志构造抛异常
         self._open('a')
 
     def _open(self, mode):
         try:
             self.file = open(self.path, mode, encoding='utf-8', errors='replace')
-        except OSError:
+        except (OSError, ValueError):
             self.file = None
         return self.file is not None
 
@@ -84,25 +85,36 @@ class RotatingLogFile:
 
     def write(self, text):
         with self.lock:
-            for attempt in range(2):  # 失败时重开 append 再试一次
+            if self.closed:
+                return  # close() 后不再复活重开
+            for attempt in range(2):  # write 本身失败时重开 append 再试一次
                 try:
                     if self.written >= self.max_bytes:
                         self._rotate()
                     if self.file is None and not self._open('a'):
                         return
                     self.file.write(text)
-                    self.file.flush()
-                    self.written += len(text.encode('utf-8', errors='replace'))
-                    return
                 except (OSError, ValueError):
                     self._close_file()
+                    continue
+                # write 已接受这条文本：之后 flush 失败也不能整条重写，
+                # 否则同一行会出现两次。关掉文件让下一条重新 append。
+                self.written += len(text.encode('utf-8', errors='replace'))
+                try:
+                    self.file.flush()
+                except (OSError, ValueError):
+                    self._close_file()
+                return
 
     def close(self):
         with self.lock:
+            self.closed = True
             self._close_file()
 
     def flush(self):
         with self.lock:
+            if self.closed:
+                return
             try:
                 if self.file is not None:
                     self.file.flush()
@@ -205,16 +217,33 @@ class MyLogger:
 
     @classmethod
     def mix_args_str(cls, *args):
-        # 空串 replace 会在每个字符间插入占位符；过短的串子串替换会误伤
-        # 正常文本（如用户名 "an"），两者都跳过。
-        secrets = [(cls.api_key, '_hide_api_key_'), (cls.netloc, cls.netloc_replace)]
-        secrets += [(name, '_hide_user_') for name in cls.user_names()]
-        secrets = [(s, r) for s, r in secrets if s and len(str(s)) >= 3]
+        # 空串 replace 会在每个字符间插入占位符，必须跳过。
+        # api_key/netloc 是真凭据，再短也要打码：短于 3 时只替换
+        # 非字母数字边界包围的完整出现（如 api_key=ab&），避免把
+        # about 之类正常词打成占位符汤。用户名过短（如 "an"）子串
+        # 替换误伤面太大，仍跳过；用户名与 netloc 大小写不敏感
+        # （路径/主机名里大小写不一），api_key 本身大小写敏感，按原样。
+        # (secret, replacement, case_insensitive, min_len)
+        secrets = [(cls.api_key, '_hide_api_key_', False, 1),
+                   (cls.netloc, cls.netloc_replace, True, 1)]
+        secrets += [(name, '_hide_user_', True, 3) for name in cls.user_names()]
+        secrets = [(str(s), r, ci) for s, r, ci, min_len in secrets
+                   if s and len(str(s)) >= min_len]
         masked = []
         for value in args:
             value = str(value)
-            for secret, replacement in secrets:
-                value = value.replace(str(secret), replacement)
+            for secret, replacement, case_insensitive in secrets:
+                if len(secret) < 3:
+                    pattern = r'(?<![A-Za-z0-9])' + re.escape(secret) \
+                        + r'(?![A-Za-z0-9])'
+                    flags = re.IGNORECASE if case_insensitive else 0
+                    value = re.sub(pattern, lambda _: replacement, value, flags=flags)
+                elif case_insensitive:
+                    if secret.lower() in value.lower():
+                        value = re.sub(re.escape(secret), lambda _: replacement, value,
+                                       flags=re.IGNORECASE)
+                else:
+                    value = value.replace(secret, replacement)
             masked.append(value)
         return masked
 

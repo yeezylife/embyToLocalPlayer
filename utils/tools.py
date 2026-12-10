@@ -278,7 +278,17 @@ def translate_path_by_ini(file_path, debug=False):
             if dst_prefix is None:
                 _logger.warn(f'translate_path_by_ini: [dst] missing {k!r}, skip rule')
                 continue
-            tmp_path = dst_prefix + suffix
+            # src/dst 带不带尾斜杠的四种组合都要拼对：src=/media/ 时
+            # suffix 不带前导斜杠，dst=/mnt 时要补一个，不能拼成
+            # /mntmovie.mkv；两边都带时去掉一个，避免双斜杠。
+            if suffix and dst_prefix.endswith(('/', '\\')) \
+                    and suffix.startswith(('/', '\\')):
+                tmp_path = dst_prefix + suffix[1:]
+            elif suffix and dst_prefix and not dst_prefix.endswith(('/', '\\')) \
+                    and not suffix.startswith(('/', '\\')):
+                tmp_path = dst_prefix + '/' + suffix
+            else:
+                tmp_path = dst_prefix + suffix
             if not path_check:
                 file_path = os.path.abspath(tmp_path)
                 break

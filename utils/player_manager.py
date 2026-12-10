@@ -30,10 +30,28 @@ def pick_strm_source(sources, media_source_id):
     timed = [s for s in sources if s.get('RunTimeTicks')]
     if not timed:
         return None, False
-    current = next((s for s in sources if media_source_id and s.get('Id') == media_source_id), None)
-    if current in timed:
-        return current, False
-    return timed[0], current is not None
+    # Duplicate Id entries happen: the playing version counts as timed if
+    # *any* entry with its id has a runtime, not just the first one.
+    same_id = [s for s in sources
+               if media_source_id and str(s.get('Id')) == str(media_source_id)]
+    current_timed = next((s for s in same_id if s.get('RunTimeTicks')), None)
+    if current_timed is not None:
+        return current_timed, False
+    return timed[0], bool(same_id)
+
+
+def next_ep_redirect_state(next_ep):
+    """Whether redirect pre-resolution can rewrite ``next_ep``'s loadfile.
+
+    ``'ready'``: it has an ``mpv_cmd``. ``'defer'``: the playlist adding
+    thread may not have loadfile'd it yet -- retry on a later pass instead
+    of giving up permanently. ``'skip'``: adding is finished and it never
+    got a command (e.g. it is the start file), so there is nothing to
+    rewrite.
+    """
+    if next_ep.get('mpv_cmd'):
+        return 'ready'
+    return 'skip' if next_ep.get('_mpv_cmd_final') else 'defer'
 
 
 class BaseInit:
@@ -387,6 +405,11 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                     continue
                 mpv_cmd = next_ep.get('mpv_cmd')
                 if not mpv_cmd:
+                    if next_ep_redirect_state(next_ep) == 'defer':
+                        # adding 线程可能还没 loadfile 到下一集（或刚发出
+                        # 命令、mpv_cmd 尚未赋值），下一轮再试，不要永久放弃。
+                        logger.info('redirect_next_ep: next ep mpv_cmd not ready, defer')
+                        continue
                     # 下一集未被 loadfile（如起播集本身），没有可重写的命令。
                     logger.info('redirect_next_ep: next ep has no mpv_cmd, skip')
                     done_list.append(key)

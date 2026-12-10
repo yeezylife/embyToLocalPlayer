@@ -7,8 +7,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from utils.version_filter import (  # noqa: E402
     build_episode_template_regex,
+    episode_key,
+    extract_filter_tokens,
     filter_by_raw_name,
     find_current,
+    is_dangerous_regex,
+    paths_equal,
     shortest_episode,
     version_filter,
     version_prefer_for_playlist,
@@ -87,7 +91,9 @@ class VersionFilterTest(unittest.TestCase):
                episode('b2', 2, '/m/Show S01E02 - 720p.mkv')]
         result = version_filter(eps, '/m/Show S01E01 - 720p.mkv',
                                 version_filter_re='1080p')
-        self.assertTrue(result)
+        # The configured token is absent from the played file, so the
+        # template derived from it selects the 720p versions.
+        self.assertEqual([e['Id'] for e in result], ['a2', 'b2'])
 
     def test_paths_with_mixed_separators_match(self):
         eps = [episode('a1', 1, 'C:\\Media\\S01E01.mkv'),
@@ -278,6 +284,251 @@ class PreferTest(unittest.TestCase):
 
     def test_disabled_returns_none(self):
         self.assertIsNone(version_prefer_for_playlist([], [], None, '', '', [], False))
+
+
+
+class SecondReviewRegressionTest(unittest.TestCase):
+    """Cases from the second (adversarial) review of f6de150."""
+
+    def ids(self, result):
+        return [e['Id'] for e in result]
+
+    # -- 1. unnumbered specials -------------------------------------------
+    def test_playing_unnumbered_special_still_collapses_numbered(self):
+        eps = [episode('1a', 1, '/m/Show S01E01 - 1080p.mkv'),
+               episode('1b', 1, '/m/Show S01E01 - 720p.mkv'),
+               episode('sp', None, '/m/Special.mkv', parent=None),
+               episode('2a', 2, '/m/Show S01E02 - 1080p.mkv'),
+               episode('2b', 2, '/m/Show S01E02 - 720p.mkv')]
+        result = version_filter(eps, '/m/Special.mkv',
+                                version_prefer=(), version_prefer_enabled=False)
+        self.assertEqual(self.ids(result), ['1a', 'sp', '2a'])
+
+    def test_playing_special_prefer_applies_to_every_numbered_key(self):
+        # No template can be derived from the special; version_prefer is
+        # explicit config and must not be biased by an anchor episode.
+        eps = [episode('1a', 1, '/m/Apple.mkv'),
+               episode('1b', 1, '/m/Banana.mkv'),
+               episode('sp', None, '/m/Special.mkv', parent=None),
+               episode('2a', 2, '/m/Cat.mkv'),
+               episode('2b', 2, '/m/Dog.mkv')]
+        result = version_filter(eps, '/m/Special.mkv',
+                                version_prefer=['banana', 'dog'])
+        self.assertEqual(self.ids(result), ['1b', 'sp', '2b'])
+
+    def test_empty_string_index_specials_are_not_folded_together(self):
+        eps = [episode('1a', 1, '/m/Show S01E01 - 1080p.mkv'),
+               episode('1b', 1, '/m/Show S01E01 - 720p.mkv'),
+               episode('sp1', '', '/m/SP1.mkv', parent=''),
+               episode('sp2', '', '/m/SP2.mkv', parent=''),
+               episode('2a', 2, '/m/Show S01E02 - 1080p.mkv'),
+               episode('2b', 2, '/m/Show S01E02 - 720p.mkv')]
+        result = version_filter(eps, '/m/SP1.mkv',
+                                version_prefer=(), version_prefer_enabled=False)
+        self.assertEqual(self.ids(result), ['1a', 'sp1', 'sp2', '2a'])
+
+    # -- 2. user token outranks filename heuristics ------------------------
+    def _token_vs_template_eps(self):
+        return [episode('1t', 1, '/m/tmpl/Show S01E01 - 1080p.mkv'),
+                episode('1k', 1, '/vcb/Other S01E01 - 1080p.mkv'),
+                episode('2t', 2, '/m/tmpl/Show S01E02 - 1080p.mkv'),
+                episode('2x', 2, '/m/Show S01E02 - 720p.mkv'),
+                episode('3a', 3, '/vcb/Show S01E03 - 1080p.mkv'),
+                episode('4k', 4, '/vcb/Other S01E04 - 1080p.mkv'),
+                episode('4x', 4, '/m/Other S01E04 - 720p.mkv')]
+
+    def test_unambiguous_token_beats_template_partial(self):
+        # Template matches 1t/2t/3a; the configured token uniquely matches
+        # 1k/3a/4k.  Explicit user config wins for E01, the template still
+        # fills E02, and prefer does not override either.
+        result = version_filter(self._token_vs_template_eps(),
+                                '/vcb/Show S01E03 - 1080p.mkv',
+                                version_filter_re='vcb',
+                                version_prefer=['720'])
+        self.assertEqual(self.ids(result), ['1k', '2t', '3a', '4k'])
+
+    def test_unambiguous_token_beats_template_partial_without_prefer(self):
+        result = version_filter(self._token_vs_template_eps(),
+                                '/vcb/Show S01E03 - 1080p.mkv',
+                                version_filter_re='vcb',
+                                version_prefer=(), version_prefer_enabled=False)
+        self.assertEqual(self.ids(result), ['1k', '2t', '3a', '4k'])
+
+    # -- 3. find_current identity rules ------------------------------------
+    def test_find_current_exact_path_beats_conflicting_id(self):
+        eps = [episode('a', 1, '/m/S01E01.mkv'),
+               episode('b', 2, '/m/S01E02.mkv')]
+        self.assertEqual(find_current(eps, '/m/S01E02.mkv', 'src-a')['Id'], 'b')
+
+    def test_find_current_id_disambiguates_shared_path(self):
+        eps = [episode('a', 1, '/m/S01E01.mkv'),
+               episode('b', 1, '/m/S01E01.mkv')]
+        self.assertEqual(find_current(eps, '/m/S01E01.mkv', 'src-b')['Id'], 'b')
+
+    def test_find_current_id_fallback_when_path_translated(self):
+        eps = [episode('a', 1, '/m/S01E01.mkv'),
+               episode('b', 2, '/m/S01E02.mkv')]
+        self.assertEqual(
+            find_current(eps, '/converted/S01E02.mkv', 'src-b')['Id'], 'b')
+
+    def test_find_current_empty_path_never_matches(self):
+        eps = [episode('x', 1, ''), episode('y', 2, '/m/S01E02.mkv')]
+        self.assertIsNone(find_current(eps, '', ''))
+        self.assertEqual(find_current(eps, '', 'src-y')['Id'], 'y')
+        self.assertFalse(paths_equal('', ''))
+        self.assertFalse(paths_equal('/m/a.mkv', ''))
+
+    # -- 5. configured-filter fallback completes the season ----------------
+    def _unrelated_eps(self):
+        return [episode('1a', 1, '/m/Apple.mkv'),
+                episode('1b', 1, '/m/Banana.mkv'),
+                episode('2a', 2, '/m/Cat.mkv'),
+                episode('2b', 2, '/m/Dog.mkv')]
+
+    def test_configured_filter_no_hit_fills_whole_season(self):
+        result = version_filter(self._unrelated_eps(), '/m/Apple.mkv',
+                                version_filter_re='vcb',
+                                version_prefer=(), version_prefer_enabled=False)
+        self.assertEqual(self.ids(result), ['1a', '2a'])
+
+    def test_configured_filter_no_hit_with_special_same_semantics(self):
+        eps = self._unrelated_eps()
+        eps.insert(2, episode('sp', None, '/m/Special.mkv', parent=None))
+        result = version_filter(eps, '/m/Apple.mkv',
+                                version_filter_re='vcb',
+                                version_prefer=(), version_prefer_enabled=False)
+        self.assertEqual(self.ids(result), ['1a', 'sp', '2a'])
+
+    def test_unconfigured_no_heuristic_with_special_leaves_duplicates(self):
+        # Reconstruction must not collapse the untouched numbered list to
+        # first sources (that would swap the playing version for E01).
+        eps = [episode('2a', 2, '/m/Cat.mkv'),
+               episode('1b', 1, '/m/Banana.mkv'),
+               episode('sp', None, '/m/Special.mkv', parent=None),
+               episode('1a', 1, '/m/Apple.mkv'),
+               episode('2b', 2, '/m/Dog.mkv')]
+        result = version_filter(eps, '/m/Apple.mkv',
+                                version_prefer=(), version_prefer_enabled=False)
+        self.assertEqual(self.ids(result), ['2a', '1b', 'sp', '1a', '2b'])
+
+    def test_unconfigured_no_heuristic_leaves_duplicates(self):
+        # Deliberate contrast with the configured case: with no filter, no
+        # prefer and no heuristic hit, do not arbitrarily pick versions.
+        result = version_filter(self._unrelated_eps(), '/m/Apple.mkv',
+                                version_prefer=(), version_prefer_enabled=False)
+        self.assertEqual(self.ids(result), ['1a', '1b', '2a', '2b'])
+
+    # -- 6. episode marker matrix ------------------------------------------
+    def test_episode_marker_matrix(self):
+        def matches(name, index, candidate):
+            pattern = build_episode_template_regex(name, index)
+            return pattern is not None and \
+                re.fullmatch(pattern, candidate, re.I) is not None
+
+        # Glued CamelCase marker.
+        self.assertTrue(matches('ShowE01-1080p', 1, 'ShowE02-1080p'))
+        self.assertFalse(matches('ShowE01-1080p', 1, 'ShowE02-720p'))
+        self.assertTrue(matches('ShowEP01', 1, 'ShowEP02'))
+        # Word-internal digits are not markers.
+        self.assertIsNone(build_episode_template_regex('The100', 100))
+        self.assertTrue(matches('The100 S01E01', 1, 'The100 S01E02'))
+        self.assertFalse(matches('The100 S01E01', 1, 'The999 S01E02'))
+        self.assertTrue(matches('The100E01', 1, 'The100E02'))
+        self.assertFalse(matches('The100E01', 1, 'The999E02'))
+        # Conventional forms keep working.
+        self.assertTrue(matches('Show S01E01', 1, 'Show S01E02'))
+        self.assertTrue(matches('ShowS01E01', 1, 'ShowS01E02'))
+        self.assertTrue(matches('Show E01', 1, 'Show E02'))
+        self.assertTrue(matches('Show EP01', 1, 'Show EP02'))
+        self.assertTrue(matches('Show E100', 100, 'Show E101'))
+        # Documented trade-offs: lowercase glued and 3-digit glued markers
+        # are indistinguishable from word-internal digits.
+        self.assertIsNone(build_episode_template_regex('showe01-1080p', 1))
+        self.assertIsNone(build_episode_template_regex('ShowE100-1080p', 100))
+
+    def test_glued_marker_collapses_versions(self):
+        eps = [episode('1a', 1, '/m/ShowE01-1080p.mkv'),
+               episode('1b', 1, '/m/ShowE01-720p.mkv'),
+               episode('2a', 2, '/m/ShowE02-1080p.mkv'),
+               episode('2b', 2, '/m/ShowE02-720p.mkv')]
+        result = version_filter(eps, '/m/ShowE01-1080p.mkv',
+                                version_prefer=(), version_prefer_enabled=False)
+        self.assertEqual(self.ids(result), ['1a', '2a'])
+
+    # -- 7. full passes never swap the playing version ---------------------
+    def test_token_full_keeps_playing_version(self):
+        eps = [episode('1cur', 1, '/m/S01E01.720.mkv'),
+               episode('1sib', 1, '/vcb/S01E01.1080.mkv'),
+               episode('2a', 2, '/vcb/S01E02.1080.mkv'),
+               episode('2b', 2, '/m/S01E02.720.mkv')]
+        result = version_filter(eps, '/vcb/S01E01.720.mkv',
+                                media_source_id='src-1cur',
+                                version_filter_re='vcb|1080',
+                                version_prefer=(), version_prefer_enabled=False)
+        self.assertEqual(self.ids(result), ['1cur', '2a'])
+
+    def test_builtin_full_keeps_playing_version(self):
+        eps = [episode('1cur', 1, '/m/renamed.mkv'),
+               episode('1sib', 1, '/m/Show S01E01 - 1080p.mkv'),
+               episode('2a', 2, '/m/Other S01E02 - 1080p.mkv'),
+               episode('2b', 2, '/m/Other S01E02 - 720p.mkv')]
+        result = version_filter(eps, '/converted/Show S01E01 - 1080p.mkv',
+                                media_source_id='src-1cur',
+                                version_filter_re='zzz',
+                                version_prefer=(), version_prefer_enabled=False)
+        self.assertEqual(self.ids(result), ['1cur', '2a'])
+
+    # -- 9. dangerous user regexes -----------------------------------------
+    def test_dangerous_regex_detection_matrix(self):
+        for pattern in (r'(a+)+$', r'(a*)*', r'(.*)+', r'([a-z]+)*$',
+                        r'(a|aa)+$', r'(a|a)*', r'((a+))+', r'(a{2,})+',
+                        r'(?P<x>a+)+'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+        for pattern in (r'(?:abc)+', r'(vcb|baha)+', r'(vcb|vba)+',
+                        r'1080|720', r'a+', r'(a+)?', r'\(a\+\)\+',
+                        r'[(+)]+', r'.*remux', r'(?i:vcb|baha)+', ''):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+
+    def test_dangerous_filter_regex_behaves_like_unconfigured(self):
+        self.assertIsNone(extract_filter_tokens(r'(a+)+$', 'a' * 40 + 'b'))
+        eps = [episode('1a', 1, '/m/Show S01E01 - 1080p.mkv'),
+               episode('1b', 1, '/m/Show S01E01 - 720p.mkv'),
+               episode('2a', 2, '/m/Show S01E02 - 1080p.mkv'),
+               episode('2b', 2, '/m/Show S01E02 - 720p.mkv')]
+        result = version_filter(eps, '/m/Show S01E01 - 1080p.mkv',
+                                version_filter_re=r'(a+)+$',
+                                version_prefer=(), version_prefer_enabled=False)
+        self.assertEqual(self.ids(result), ['1a', '2a'])
+
+    def test_dangerous_prefer_rule_skipped_other_rules_apply(self):
+        eps = [episode('a', 2, '/m/S01E02.720.mkv'),
+               episode('b', 2, '/m/S01E02.remux.mkv')]
+        result = version_prefer_for_playlist(
+            ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
+            [r'(a+)+$', 'remux'], True)
+        self.assertEqual(self.ids(result), ['b'])
+
+    # -- 10. episode_key normalization -------------------------------------
+    def test_episode_key_normalization(self):
+        def key(parent, index):
+            return episode_key({'ParentIndexNumber': parent,
+                                'IndexNumber': index})
+
+        self.assertEqual(key(1, 1), '1-1')
+        self.assertEqual(key('01', ' 2 '), '1-2')
+        self.assertEqual(key(0, 1), '0-1')
+        self.assertEqual(key(1, 1.0), '1-1')
+        self.assertEqual(key(1, 1.5), '1-1.5')
+        self.assertNotEqual(key(1, 1.5), key(1, 1))
+        self.assertEqual(key(1, '1_0'), '1-1_0')
+        self.assertNotEqual(key(1, '1_0'), key(1, 10))
+        self.assertIsNone(key(True, 1))
+        self.assertIsNone(key(1, True))
+        self.assertIsNone(key(1, ''))
+        self.assertIsNone(key('', 1))
+        self.assertIsNone(key(1, None))
+        self.assertIsNone(key(None, 1))
+        self.assertIsNone(key(1, float('nan')))
 
 
 if __name__ == '__main__':
