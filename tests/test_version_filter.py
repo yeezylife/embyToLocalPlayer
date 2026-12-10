@@ -606,5 +606,136 @@ class ThirdReviewRegressionTest(unittest.TestCase):
         build_episode_template_regex('Show - 05', 10 ** 5000)
 
 
+class FourthReviewRegressionTest(unittest.TestCase):
+    """Cases from the fourth review of 7adcc06."""
+
+    def ids(self, result):
+        return [e['Id'] for e in result]
+
+    # -- H1: {,n} quantifiers ----------------------------------------------
+    def test_dangerous_regex_omitted_lower_bound_quantifiers(self):
+        for pattern in (r'(a{,})+', r'(a|aa){,}', r'(a|aa){,100}',
+                        r'(a{,1}b|b)+', r'(a{,5})+', r'((a|aa)){,}'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+        # ``{}`` without digits or comma is a literal, not a quantifier.
+        for pattern in (r'a{}', r'(a{})+', r'(?:1080p|720p){,1}'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+
+    # -- L1/L2: pattern caps, fixed counts, classes, atomic/possessive ----
+    def test_dangerous_regex_length_cap_and_deep_nesting(self):
+        self.assertTrue(is_dangerous_regex('a' * 3000))
+        self.assertTrue(is_dangerous_regex('(' * 3000 + 'a' + ')' * 3000))
+        # Deep nesting within the cap must not raise anywhere.
+        deep = '(' * 500 + 'a' + ')' * 500
+        self.assertIsNone(extract_filter_tokens(deep, 'aaa'))
+        eps = [episode('a', 2, '/m/S01E02.720.mkv'),
+               episode('b', 2, '/m/S01E02.remux.mkv')]
+        self.assertIsNone(version_prefer_for_playlist(
+            ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
+            [deep], True))
+
+    def test_dangerous_regex_safe_shapes_not_rejected(self):
+        for pattern in (r'(?:ab{2}c|de)+', r'(?:[0-9]p|720p)+',
+                        r'(?:(1080p)|720p)+', r'(?>a|aa)+', r'(a|aa)++',
+                        r'(a{2})+', r'(?:\d{4}|720p)+'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+        for pattern in (r'(a{1,2})+', r'([a]|aa)+',
+                        '(ſ|ss)+$', '(ς|σσ)+$'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+
+    # -- M2: id identity ----------------------------------------------------
+    def test_find_current_int_source_id_matches_string_query(self):
+        eps = [episode('a', 1, '/m/S01E01.mkv'),
+               episode('b', 1, '/m/S01E01 - 720p.mkv')]
+        eps[0]['MediaSources'][0]['Id'] = 123
+        eps[1]['MediaSources'][0]['Id'] = 456
+        # Path points at the default version; the id names the alternate.
+        self.assertEqual(
+            find_current(eps, '/m/S01E01.mkv', '456')['Id'], 'b')
+        self.assertEqual(
+            find_current(eps, '/converted.mkv', 123)['Id'], 'a')
+
+    def test_find_current_source_without_id_uses_item_id(self):
+        eps = [episode('a', 1, '/m/S01E01.mkv'),
+               episode('b', 1, '/m/S01E01 - 720p.mkv')]
+        del eps[0]['MediaSources'][0]['Id']
+        self.assertEqual(
+            find_current(eps, '/converted.mkv', 'a')['Id'], 'a')
+
+    def test_find_current_shared_id_without_path_match_is_ambiguous(self):
+        eps = [episode('a', 1, '/m/S01E01.mkv'),
+               episode('b', 2, '/m/S01E02.mkv')]
+        eps[1]['MediaSources'][0]['Id'] = eps[0]['MediaSources'][0]['Id']
+        shared = eps[0]['MediaSources'][0]['Id']
+        self.assertIsNone(find_current(eps, '/converted.mkv', shared))
+        # The path still disambiguates a shared id.
+        self.assertEqual(
+            find_current(eps, '/m/S01E02.mkv', shared)['Id'], 'b')
+
+    # -- M3: malformed paths -------------------------------------------------
+    def test_non_string_path_does_not_raise(self):
+        eps = [episode('1a', 1, '/m/Show S01E01 - 1080p.mkv'),
+               episode('1b', 1, None),
+               episode('2a', 2, '/m/Show S01E02 - 1080p.mkv'),
+               episode('2b', 2, 12345)]
+        eps[1]['MediaSources'][0]['Path'] = None
+        eps[3]['MediaSources'][0]['Path'] = 12345
+        result = version_filter(eps, '/m/Show S01E01 - 1080p.mkv',
+                                version_filter_re='1080p',
+                                version_prefer=['720'])
+        self.assertEqual(self.ids(result), ['1a', '2a'])
+
+    # -- M7: specials priority / anchor --------------------------------------
+    def test_playing_special_builtin_beats_prefer_like_numbered(self):
+        eps = [episode('1a', 1, '/m/Apple - 1080p.mkv'),
+               episode('1b', 1, '/m/Banana - 720p.mkv'),
+               episode('sp', None, '/m/Special.mkv', parent=None),
+               episode('2a', 2, '/m/Cat - 1080p.mkv'),
+               episode('2b', 2, '/m/Dog - 720p.mkv')]
+        special = version_filter(eps, '/m/Special.mkv',
+                                 version_filter_re='zzz',
+                                 version_prefer=['720'])
+        numbered = version_filter(eps, '/m/Apple - 1080p.mkv',
+                                  version_filter_re='zzz',
+                                  version_prefer=['720'])
+        self.assertEqual(self.ids(special), ['1a', 'sp', '2a'])
+        self.assertEqual(self.ids(numbered), ['1a', 'sp', '2a'])
+
+    def test_playing_special_anchor_skips_s0(self):
+        eps = [episode('s0', 1, '/m/SP - 720p.mkv', parent=0),
+               episode('1a', 1, '/m/Show S01E01 - 1080p.mkv'),
+               episode('1b', 1, '/m/Show S01E01 - 720p.mkv'),
+               episode('sp', None, '/m/Special.mkv', parent=None),
+               episode('2a', 2, '/m/Show S01E02 - 1080p.mkv'),
+               episode('2b', 2, '/m/Show S01E02 - 720p.mkv')]
+        result = version_filter(eps, '/m/Special.mkv',
+                                version_prefer=['720'])
+        self.assertEqual(self.ids(result), ['s0', '1a', 'sp', '2a'])
+
+    # -- L3/L4: raw master and empty prefer rules ----------------------------
+    def test_pathless_version_is_not_raw_master(self):
+        eps = [episode('a', 1, '/m/S01E01.mkv'),
+               episode('b', 1, ''),
+               episode('c', 1, '/m/S01E01 - VCB.mkv')]
+        chosen, is_raw = shortest_episode(eps)
+        self.assertEqual(chosen['Id'], 'a')
+        self.assertTrue(is_raw)
+        chosen, is_raw = shortest_episode([episode('x', 1, '')])
+        self.assertFalse(is_raw)
+
+    def test_empty_prefer_rules_do_not_collapse(self):
+        eps = [episode('a', 2, '/m/S01E02.720.mkv'),
+               episode('b', 2, '/m/S01E02.remux.mkv')]
+        for rules in ([''], ['|'], ['a*'], ['(?:)']):
+            self.assertIsNone(version_prefer_for_playlist(
+                ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
+                rules, True), rules)
+        # A trailing empty alternative is salvaged, not a free hit.
+        result = version_prefer_for_playlist(
+            ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
+            ['remux|'], True)
+        self.assertEqual(self.ids(result), ['b'])
+
+
 if __name__ == '__main__':
     unittest.main()

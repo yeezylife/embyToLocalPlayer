@@ -75,6 +75,30 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(302, {}, {'Location': '/step301'})
         elif self.path == '/step301':
             self._send(301, {}, {'Location': '/final'})
+        elif self.path == '/chain-301-302':
+            self._hit()
+            self._send(301, {}, {'Location': '/step302'})
+        elif self.path == '/step302':
+            self._hit()
+            self._send(302, {}, {'Location': '/final'})
+        elif self.path == '/redirect-space':
+            self._send(302, {}, {'Location': '/final space?x=a b'})
+        elif self.path.startswith('/final%20space'):
+            self._send(200, {'path': self.path})
+        elif self.path == '/loop-a':
+            self._hit()
+            self._send(302, {}, {'Location': '/loop-b'})
+        elif self.path == '/loop-b':
+            self._hit()
+            self._send(302, {}, {'Location': '/loop-a'})
+        elif self.path == '/redirect-lan-again':
+            port = self.server.server_port
+            self._send(302, {}, {
+                'Location': f'http://localhost:{port}/redirect-to-public'})
+        elif self.path == '/redirect-userinfo':
+            port = self.server.server_port
+            self._send(302, {}, {
+                'Location': f'http://alice:secretpw@127.0.0.1:{port}/json'})
         elif self.path == '/final':
             self._send(200, {'path': self.path})
         elif self.path == '/redirect-big-body':
@@ -148,6 +172,14 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == '/redirect-307-echo':
             self._hit()
             self._send(307, {}, {'Location': '/echo'})
+            return
+        if self.path == '/post-302-flaky':
+            self._hit()
+            self._send(302, {}, {'Location': '/flaky503'})
+            return
+        if self.path == '/post-307-refused':
+            self._hit()
+            self._send(307, {}, {'Location': 'http://127.0.0.1:1/echo'})
             return
         body = json.loads(raw or b'{}')
         if self.path == '/always503':
@@ -1073,6 +1105,356 @@ class PoolReturnTest(unittest.TestCase):
                                               conn, time.monotonic())
         self.assertTrue(conn.closed)
         self.assertEqual(net_tools._http_pool, {})
+
+
+class FourthReviewNetTest(_NetToolsServerBase):
+    """第四轮审查修复的回归测试（旧代码上应失败）。"""
+
+    def test_credential_header_name_variants_are_stripped(self):
+        variants = {
+            'X-accesstoken': 'a', 'x-csrftoken': 'b', 'clientsecret': 'c',
+            'X-ACCESSTOKEN': 'd', 'X-AUTHTOKEN': 'e', 'X-SESSIONID': 'f',
+            'X.Api.Key': 'g', 'X.Access.Token': 'h', 'X-JWT': 'i',
+            'X-Bearer': 'j', 'X-HMAC': 'k', 'X-Sign': 'l',
+            'X-Passphrase': 'm', 'X-OTP': 'n', 'X-Tokens': 'o',
+            'X-Token2': 'p', 'X-Custom': 'keep', 'X-Author': 'someone',
+            'X-Monkey': 'banana', 'X-Keyboard': 'qwerty'}
+        result = net_tools.requests_urllib(
+            f'{self.base}/redirect-cross-host', headers=variants,
+            get_json=True)
+        received = result['headers']
+        for name in variants:
+            if name in ('X-Custom', 'X-Author', 'X-Monkey', 'X-Keyboard'):
+                self.assertIn(name.lower(), received, name)
+            else:
+                self.assertNotIn(name.lower(), received, name)
+
+    def test_masking_covers_bot_plex_and_userinfo_variants(self):
+        cases = [
+            ('https://api.telegram.org/bot123456:AAsecret/sendMessage',
+             'AAsecret'),
+            ('http://plex:32400/:/timeline?X-Plex-Token=plextoken&x=1',
+             'plextoken'),
+            ('http://user:pass@word@example.com/x', 'pass@word'),
+            ('http://user:pa ss@example.com/x', 'pa ss'),
+            ('//user:secretpw@example.com/x', 'secretpw'),
+            ('proxy user:secretpw@proxy.example:8080', 'secretpw'),
+            ('Authorization: Bearer bearertoken', 'bearertoken'),
+            ('ftp://user:secretpw@example.com/x', 'secretpw'),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                self.assertNotIn(secret, net_tools._mask_url_userinfo(text))
+
+    def test_non_http_redirect_message_has_no_password(self):
+        # 池化路径：异常 msg 只写 scheme，不带目标 URL 密码。
+        reply = _FakeReply(status=302, body=b'{}', headers={
+            'Location': 'ftp://user:secretpw@example.com/x'})
+        conn = _FakeConn(reply=reply)
+        with mock.patch.object(net_tools, '_take_http_connection',
+                               return_value=(conn, False, time.monotonic())):
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                net_tools._pooled_request('http://example.com/x', 'GET',
+                                          None, {}, timeout=1, retry=1)
+        self.assertNotIn('secretpw', str(raised.exception))
+        self.assertNotIn('secretpw', raised.exception.msg)
+        raised.exception.close()
+
+    def test_get_redirect_url_301_first_hop_and_cache_modes(self):
+        with net_tools._redirect_cache_lock:
+            net_tools._redirect_cache.clear()
+        url = f'{self.base}/chain-301-302'
+        # skip 先行缓存第一跳，follow 不能命中 skip 的缓存。
+        self.assertEqual(net_tools.get_redirect_url(url),
+                         f'{self.base}/step302')
+        self.assertEqual(
+            net_tools.get_redirect_url(url, follow_redirect=True),
+            f'{self.base}/final')
+        # 反过来 skip 也不能拿到 follow 的最终目标。
+        self.assertEqual(net_tools.get_redirect_url(url),
+                         f'{self.base}/step302')
+
+    def test_redirect_location_with_space_both_paths(self):
+        result = net_tools.requests_urllib(
+            f'{self.base}/redirect-space', get_json=True)
+        self.assertIn('%20', result['path'])
+        response = net_tools.requests_urllib(
+            f'{self.base}/redirect-space', res_only=True)
+        try:
+            result = json.loads(response.read().decode())
+        finally:
+            response.close()
+        self.assertIn('%20', result['path'])
+        self.assertEqual(
+            net_tools.get_redirect_url(f'{self.base}/redirect-space'),
+            f'{self.base}/final%20space?x=a%20b')
+
+    def test_safe_url_quotes_query_and_fragment(self):
+        self.assertEqual(
+            net_tools.safe_url('http://example.com/a b?x=1 2&y=中文#节 1'),
+            'http://example.com/a%20b?x=1%202&y=%E4%B8%AD%E6%96%87'
+            '#%E8%8A%82%201')
+
+    def test_urllib_retry_uses_pending_method_and_url(self):
+        # POST 302 -> GET /flaky503 首次 503：按 GET 幂等重试，
+        # 且只重试 pending 目标，不重放 POST。
+        response = net_tools.requests_urllib(
+            f'{self.base}/post-302-flaky', _json={'a': 1},
+            res_only=True, retry=3)
+        response.close()
+        self.assertEqual(_Handler.hits['/post-302-flaky'], 1)
+        self.assertEqual(_Handler.hits['/flaky503'], 2)
+
+    def test_urllib_307_retry_does_not_replay_origin_post(self):
+        with self.assertRaises(ConnectionError):
+            net_tools.requests_urllib(
+                f'{self.base}/post-307-refused', _json={'a': 1},
+                res_only=True, retry=2, timeout=2)
+        self.assertEqual(_Handler.hits['/post-307-refused'], 1)
+
+    def test_redirect_limit_unified_both_paths(self):
+        for kwargs in ({'get_json': True}, {'res_only': True}):
+            _Handler.hits = {}
+            with self.assertRaises(ConnectionError):
+                net_tools.requests_urllib(f'{self.base}/loop-a',
+                                          retry=1, **kwargs)
+            total = _Handler.hits['/loop-a'] + _Handler.hits['/loop-b']
+            self.assertEqual(total, net_tools._MAX_REDIRECTS + 1, kwargs)
+
+    def test_fallback_redirect_count_not_reset(self):
+        # 池化已跟随 10 跳后回退 urllib：下一跳即超限，不清零重数。
+        with self.assertRaises(ConnectionError):
+            net_tools._urllib_request(
+                f'{self.base}/loop-a', 'GET', None, {}, 2,
+                net_tools._RetryBudget(1, 2), True, '',
+                redirects=net_tools._MAX_REDIRECTS)
+        self.assertEqual(_Handler.hits['/loop-a'], 1)
+
+    def test_transport_failure_backs_off_both_paths(self):
+        born = time.monotonic()
+        takes = [(_FakeConn(error=ConnectionRefusedError('refused')),
+                  False, born), (_FakeConn(), False, born)]
+        with mock.patch.object(net_tools, '_take_http_connection',
+                               side_effect=takes), \
+                mock.patch.object(net_tools.time, 'sleep') as sleep:
+            net_tools._pooled_request('http://example.com/x', 'GET',
+                                      None, {}, timeout=1, retry=2)
+        sleep.assert_called_once_with(0.1)
+        opener = mock.Mock()
+        opener.open.side_effect = [
+            urllib.error.URLError(ConnectionRefusedError('refused')),
+            mock.Mock()]
+        with mock.patch.object(net_tools, '_build_http_opener',
+                               return_value=opener), \
+                mock.patch.object(net_tools.time, 'sleep') as sleep:
+            net_tools._urllib_request('http://example.com/x', 'GET', None,
+                                      {}, 1, net_tools._RetryBudget(2, 1),
+                                      True, '')
+        sleep.assert_called_once_with(0.1)
+
+    def test_take_connection_closes_expired_before_alive(self):
+        net_tools.close_http_pool()
+        key = ('http', 'a.example', 80)
+        alive, expired = _FakeConn(), _FakeConn()
+        alive.sock = mock.Mock()
+        alive.sock.pending.return_value = 0
+        now = time.monotonic()
+        with net_tools._http_pool_lock:
+            # pop 从尾部取：expired 在尾部先被弹出、alive 在其后。
+            net_tools._http_pool[key] = [(alive, now, now),
+                                         (expired, now - 1000, now - 1000)]
+        taken, reused, _ = net_tools._take_http_connection(key, timeout=1)
+        self.assertIs(taken, alive)
+        self.assertTrue(reused)
+        self.assertTrue(expired.closed)
+
+    def test_short_read_connection_not_pooled(self):
+        reply = _FakeReply(status=200, body=b'0123456789')
+        reply.length = 100
+        conn = _FakeConn(reply=reply)
+        with mock.patch.object(net_tools, '_take_http_connection',
+                               return_value=(conn, False, time.monotonic())):
+            net_tools._pooled_request('http://example.com/x', 'GET', None,
+                                      {}, timeout=1, retry=1,
+                                      need_body=False)
+        self.assertTrue(conn.closed)
+        self.assertEqual(net_tools._http_pool, {})
+
+    def test_chunked_truncation_semantics(self):
+        import http.client
+
+        class _TruncatedReply(_FakeReply):
+            def read(self, amt=None):
+                raise http.client.IncompleteRead(b'partial-body')
+
+        # 错误状态：保留 partial 抛带状态码的 HTTPError，不重试整请求。
+        conn = _FakeConn(reply=_TruncatedReply(status=404, body=b''))
+        conn.reply.length = None
+        with mock.patch.object(net_tools, '_take_http_connection',
+                               return_value=(conn, False, time.monotonic())):
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                net_tools._pooled_request('http://example.com/x', 'GET',
+                                          None, {}, timeout=1, retry=3)
+        self.assertEqual(raised.exception.code, 404)
+        self.assertEqual(raised.exception.read(), b'partial-body')
+        raised.exception.close()
+        self.assertTrue(conn.closed)
+        # 2xx 且不需要 body：截断不抛错，连接不回池。
+        conn = _FakeConn(reply=_TruncatedReply(status=200, body=b''))
+        conn.reply.length = 100
+        with mock.patch.object(net_tools, '_take_http_connection',
+                               return_value=(conn, False, time.monotonic())):
+            data = net_tools._pooled_request(
+                'http://example.com/x', 'GET', None, {}, timeout=1,
+                retry=1, need_body=False)
+        self.assertEqual(data, b'partial-body')
+        self.assertTrue(conn.closed)
+        self.assertEqual(net_tools._http_pool, {})
+
+    def test_overread_connection_not_pooled(self):
+        left, right = socket.socketpair()
+        try:
+            right.sendall(b'EXTRA')
+            conn = _FakeConn()
+            conn.sock = left
+            with mock.patch.object(
+                    net_tools, '_take_http_connection',
+                    return_value=(conn, False, time.monotonic())):
+                net_tools._pooled_request('http://example.com/x', 'GET',
+                                          None, {}, timeout=1, retry=1)
+            self.assertTrue(conn.closed)
+            self.assertEqual(net_tools._http_pool, {})
+        finally:
+            left.close()
+            right.close()
+
+    def test_error_body_read_amount_is_capped(self):
+        # 验读取量而非只验结果长度：实现退化为全量 read 时应失败。
+        read_amts = []
+
+        class _FakeError:
+            url, code, msg, headers = 'http://example.com/x', 404, 'nf', {}
+
+            def read(self, amt=None):
+                read_amts.append(amt)
+                return b'x' * (amt or 0)
+
+            def close(self):
+                pass
+
+        capped = net_tools._cap_http_error(_FakeError())
+        self.assertEqual(read_amts, [net_tools._ERROR_BODY_MAX])
+        capped.close()
+        # 重定向 handler 读 fp 同样限量。
+        fp = mock.Mock()
+        fp.read.return_value = b''
+        handler = net_tools._SafeRedirectHandler()
+        req = net_tools._make_request('http://example.com/a', method='GET')
+        new = handler.redirect_request(req, fp, 302, 'found', {},
+                                       'http://example.com/b')
+        self.assertIsNotNone(new)
+        fp.read.assert_called_once_with(net_tools._ERROR_BODY_MAX)
+
+    def test_userinfo_urllib_redirect_ipv6_and_percent(self):
+        import base64
+        expected = 'Basic ' + base64.b64encode(b'alice:secretpw').decode()
+        # urllib 路径初始 userinfo。
+        response = net_tools.requests_urllib(
+            f'http://alice:secretpw@127.0.0.1:{self.server.server_port}'
+            '/json', res_only=True)
+        try:
+            result = json.loads(response.read().decode())
+        finally:
+            response.close()
+        self.assertEqual(result['headers']['authorization'], expected)
+        # 重定向目标自带 userinfo：两条路径都提取为 Authorization。
+        for kwargs in ({'get_json': True}, {'res_only': True}):
+            if kwargs.get('res_only'):
+                response = net_tools.requests_urllib(
+                    f'{self.base}/redirect-userinfo', **kwargs)
+                try:
+                    result = json.loads(response.read().decode())
+                finally:
+                    response.close()
+            else:
+                result = net_tools.requests_urllib(
+                    f'{self.base}/redirect-userinfo', **kwargs)
+            self.assertEqual(result['headers']['authorization'], expected,
+                             kwargs)
+        # IPv6 + 百分号编码凭据。
+        url, headers = net_tools._extract_userinfo(
+            'http://alice%40corp:p%40ss%3Aw@[::1]:8096/x')
+        self.assertEqual(url, 'http://[::1]:8096/x')
+        expected = 'Basic ' + base64.b64encode(
+            b'alice@corp:p@ss:w').decode()
+        self.assertEqual(headers['Authorization'], expected)
+
+    def test_password_not_in_log_output(self):
+        import queue as queue_module
+        from utils.configs import MyLogger
+        old_queue = MyLogger._log_queue
+        MyLogger._log_queue = queue_module.SimpleQueue()
+        try:
+            net_tools.logger.error(
+                'urllib http://plex:32400/:/timeline'
+                '?X-Plex-Token=plextoken failed')
+            text, _ = MyLogger._log_queue.get(timeout=1)
+        finally:
+            MyLogger._log_queue = old_queue
+        self.assertNotIn('plextoken', text)
+
+    def test_proxy_bypass_embedded_ipv4_forms(self):
+        for url in ('http://[64:ff9b::192.168.1.1]/x',      # NAT64
+                    'http://[64:ff9b:1:a00:0:100::]/x',     # 本地 NAT64 10.0.0.1
+                    'http://[2002:c0a8:101::]/x',           # 6to4
+                    'http://[2001:0:0:0:0:0:3f57:fefe]/x',  # Teredo 192.168.1.1
+                    'http://[::192.168.1.1]/x'):            # 兼容形式
+            self.assertTrue(net_tools._is_bypass_host(url), url)
+        self.assertFalse(net_tools._is_bypass_host(
+            'http://[64:ff9b::8.8.8.8]/x'))
+        self.assertFalse(net_tools._is_bypass_host(
+            'http://[2002:808:808::]/x'))
+
+    def test_multi_hop_lan_to_public_uses_proxy(self):
+        proxy = f'127.0.0.1:{self.server.server_port}'
+        result = net_tools.requests_urllib(
+            f'{self.base}/redirect-lan-again', get_json=True,
+            http_proxy=proxy, timeout=3, retry=1)
+        self.assertTrue(any(p.startswith('http://example.com')
+                            for p in _Handler.raw_paths),
+                        _Handler.raw_paths)
+        self.assertEqual(result['path'], '/json')
+
+    def test_case_insensitive_headers_write_and_delete(self):
+        headers = net_tools._CaseInsensitiveHeaders(
+            {'Proxy-Authorization': 'Basic old', 'X-A': '1'})
+        headers['Proxy-authorization'] = 'Basic new'
+        self.assertEqual(list(headers), ['X-A', 'Proxy-authorization'])
+        self.assertEqual(headers.pop('PROXY-AUTHORIZATION'), 'Basic new')
+        headers.setdefault('x-a', '2')
+        self.assertEqual(headers['X-A'], '1')
+        del headers['x-A']
+        self.assertEqual(dict(headers), {})
+
+    def test_ssl_context_follows_config(self):
+        import ssl as ssl_module
+        old_raw = net_tools.configs.raw
+        try:
+            raw = ConfigParser()
+            raw.read_dict({'dev': {'skip_certificate_verify': 'yes'}})
+            net_tools.configs.raw = raw
+            context = net_tools._get_ssl_context()
+            self.assertFalse(context.check_hostname)
+            self.assertEqual(context.verify_mode, ssl_module.CERT_NONE)
+            self.assertGreaterEqual(context.minimum_version,
+                                    ssl_module.TLSVersion.TLSv1_2)
+            raw = ConfigParser()
+            raw.read_dict({'dev': {'skip_certificate_verify': 'no'}})
+            net_tools.configs.raw = raw
+            self.assertIsNone(net_tools._get_ssl_context())
+        finally:
+            net_tools.configs.raw = old_raw
+            net_tools._ssl_context_cache = (None, None)
 
 
 if __name__ == '__main__':

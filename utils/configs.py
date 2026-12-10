@@ -53,7 +53,10 @@ class RotatingLogFile:
 
     def _open(self, mode):
         try:
-            self.file = open(self.path, mode, encoding='utf-8', errors='replace')
+            # newline='' 关闭平台换行翻译（Windows \n -> \r\n），
+            # written 的 utf-8 字节计数才与实际落盘一致，轮转不偏晚。
+            self.file = open(self.path, mode, encoding='utf-8',
+                             errors='replace', newline='')
         except (OSError, ValueError):
             self.file = None
         return self.file is not None
@@ -128,7 +131,49 @@ class RotatingLogFile:
                 self._close_file()
 
 
+# 通用凭据打码：与具体配置名单无关的形态一律遮掉，日志常被贴出来
+# 排查问题，任何一条漏了都是可直接冒用的凭据。
+# - URL userinfo：scheme:// 或协议相对 //，密码可含 @ 与空格，
+#   贪婪匹配到路径（/ ? #）前最后一个 @；
+# - 无 scheme 的 user:pass@host（代理配置剥掉 scheme 后的形态）；
+# - Telegram bot token 在 URL 路径里（/bot<token>/）；
+# - query / key=value 形式的参数值（X-Plex-Token=、api_key= 等）；
+# - Authorization: Bearer/Basic 头值。
+_USERINFO_MASK_RE = re.compile(
+    r'((?:[A-Za-z][A-Za-z0-9+.-]*:)?//)[^/?#\n]{0,2048}@'
+    r'(?=[^\s/?#]+(?:[/?#\s\'"<>]|$))')
+_BARE_USERINFO_MASK_RE = re.compile(
+    r'(?<![\w@:/.-])([^\s/@:]+):([^\s/@]+)@'
+    r'(?=[^\s/@]+(?::\d+)?(?:[/?#\s\'"<>]|$))')
+_BOT_TOKEN_MASK_RE = re.compile(r'(/bot)[^/\s\'"<>]+(?=/)')
+_BOT_TOKEN_VALUE_RE = re.compile(r'\b\d{6,}:[A-Za-z0-9_-]{20,}\b')
+_SECRET_PARAM_MASK_RE = re.compile(
+    r'(?i)\b([\w.-]*(?:token|api[-_]?key|password|passwd|passphrase|'
+    r'secret|credential|auth|session|signature|private[-_]?key|otp)'
+    r'[\w.-]*=)(?!(?:_hide|_mix))[^&#\s\'"<>]*')
+_AUTH_HEADER_MASK_RE = re.compile(
+    r'(?i)\b(authorization\s*[:=]\s*)(?:Bearer|Basic|Token)\s+[^\s\'",;<>]+')
+
+
+def mask_sensitive_text(text):
+    """遮掉文本中所有通用形态的凭据（URL/参数/头），返回新字符串。"""
+    value = str(text)
+    value = _USERINFO_MASK_RE.sub(r'\1_hide_userinfo_@', value)
+    value = _BARE_USERINFO_MASK_RE.sub(r'_hide_userinfo_@', value)
+    value = _BOT_TOKEN_MASK_RE.sub(r'\1_hide_bot_token_', value)
+    value = _BOT_TOKEN_VALUE_RE.sub('_hide_bot_token_', value)
+    value = _SECRET_PARAM_MASK_RE.sub(r'\1_hide_', value)
+    value = _AUTH_HEADER_MASK_RE.sub(r'\1_hide_', value)
+    return value
+
+
 class Stdout:
+    """stdout/stderr 替身：打码后同时写控制台与日志文件。
+
+    print() 会把正文与 end 分两次 write，多线程直接 print 时若不
+    做行缓冲，两条日志会在文件里交错成半行。按线程缓冲到换行再
+    整段落盘；flush() 把当前线程的残余一并刷出。
+    """
 
     def __init__(self):
         self.log_file = mini_conf().get('dev', 'log_file', fallback='')
@@ -137,19 +182,42 @@ class Stdout:
                 cwd = os.path.dirname(os.path.dirname(__file__))
                 self.log_file = os.path.join(cwd, self.log_file.split('./', 1)[1])
             self.log_file = RotatingLogFile(self.log_file)
+        self._lock = threading.Lock()
+        self._buffers = {}
 
-    def write(self, *args, end=''):
-        log = str(*args) + end
+    def _emit(self, log):
         if MyLogger.need_mix:
             log = MyLogger.mix_args_str(log)[0]
-        try:
-            raw_stdout.write(log)
-        except (ValueError, OSError):
-            pass
-        if self.log_file:
-            self.log_file.write(log)
+        with self._lock:
+            try:
+                raw_stdout.write(log)
+            except (ValueError, OSError):
+                pass
+            if self.log_file:
+                self.log_file.write(log)
+
+    def write(self, *args, end=''):
+        text = str(*args) + end
+        ident = threading.get_ident()
+        with self._lock:
+            buffered = self._buffers.get(ident, '') + text
+            if '\n' not in buffered:
+                self._buffers[ident] = buffered
+                return len(text)
+            complete, _, rest = buffered.rpartition('\n')
+            if rest:
+                self._buffers[ident] = rest
+            else:
+                self._buffers.pop(ident, None)
+        self._emit(complete + '\n')
+        return len(text)
 
     def flush(self):
+        ident = threading.get_ident()
+        with self._lock:
+            rest = self._buffers.pop(ident, '')
+        if rest:
+            self._emit(rest)
         try:
             raw_stdout.flush()
         except (ValueError, OSError):
@@ -181,12 +249,20 @@ class MyLogger:
     user_name = getpass.getuser()
     _user_names_cache = (None, ())
     _log_queue = queue.SimpleQueue()
+    _printer_started = False
 
-    def __init__(self):
-        self.level = configs.log_level
+    @property
+    def level(self):
+        # 动态读 configs：update() 改了 log_level 后已创建的 logger
+        # 立即生效，不再固化在实例上。
+        return getattr(globals().get('configs'), 'log_level', LOG_LEVELS['INFO'])
 
     @staticmethod
     def log_printer_thread_start():
+        if MyLogger._printer_started:
+            return
+        MyLogger._printer_started = True
+
         def printer():
             while True:
                 _str, end = MyLogger._log_queue.get()
@@ -196,6 +272,20 @@ class MyLogger:
                     pass  # 打印失败丢一条，不能让线程死掉积压队列
 
         threading.Thread(target=printer, daemon=True).start()
+
+    @staticmethod
+    def _restart_after_fork():
+        # fork 子进程里打印线程不存在、队列锁状态未知：换新队列并
+        # 重启线程，否则日志无界积压。Stdout 的锁/行缓冲同理重置。
+        MyLogger._log_queue = queue.SimpleQueue()
+        MyLogger._printer_started = False
+        MyLogger.log_printer_thread_start()
+        stdout = sys.stdout
+        if isinstance(stdout, Stdout):
+            stdout._lock = threading.Lock()
+            stdout._buffers = {}
+            if stdout.log_file:
+                stdout.log_file.lock = threading.Lock()
 
     @staticmethod
     def mix_host_gen(netloc):
@@ -241,9 +331,10 @@ class MyLogger:
                    if s and len(str(s)) >= min_len]
         masked = []
         for value in args:
-            # URL userinfo（http://user:pass@host）一律打码，与具体
-            # 凭据名单无关。
-            value = re.sub(r'(://)[^/@\s]+@', r'\1_hide_userinfo_@', str(value))
+            value = str(value)
+            # 先按具体名单打码（保留 _hide_api_key_ 等占位符语义），
+            # 再遮通用形态（URL userinfo、bot token、token 参数等）；
+            # 通用打码不会重复遮已生成的 _hide_ 占位符。
             for secret, replacement, case_insensitive, boundary in secrets:
                 if boundary or len(secret) < 3:
                     pattern = r'(?<![A-Za-z0-9])' + re.escape(secret) \
@@ -256,7 +347,7 @@ class MyLogger:
                                        flags=re.IGNORECASE)
                 else:
                     value = value.replace(secret, replacement)
-            masked.append(value)
+            masked.append(mask_sensitive_text(value))
         return masked
 
     @staticmethod
@@ -293,6 +384,8 @@ class MyLogger:
 
 
 MyLogger.log_printer_thread_start()
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=MyLogger._restart_after_fork)
 
 
 class Configs:
@@ -317,8 +410,10 @@ class Configs:
         self.script_proxy = self._get_proxy('script')
         self.player_proxy = self._get_proxy('player')
         if self.log_level < 20:
-            print('dl_proxy:', self.dl_proxy)
-            print('cache_db:', self.cache_db)
+            # dl_proxy 已剥 scheme（user:pass@host 形态），打印前
+            # 必须打码，不能依赖 Stdout 的 mix（无 log_file 时没有）。
+            print('dl_proxy:', mask_sensitive_text(self.dl_proxy))
+            print('cache_db:', MyLogger.mix_args_str(self.cache_db)[0])
         self.listen_port = self.raw.getint('dev', 'listen_port', fallback=58000)
         self.local_uri = f'http://127.0.0.1:{self.listen_port}'
 
@@ -340,7 +435,7 @@ class Configs:
         proxy = urllib.request.getproxies().get('http')
         if not proxy:
             return
-        print(f'system proxy: {proxy}')
+        print(f'system proxy: {mask_sensitive_text(proxy)}')
         proxy = proxy.split('://')
         proxy = proxy[1] if len(proxy) == 2 else proxy[0]
         return proxy
@@ -364,6 +459,9 @@ class Configs:
         config.read(self.path, encoding='utf-8-sig')
         self.raw = config
         self.fullscreen = self.raw.getboolean('emby', 'fullscreen', fallback=True)
+        self.log_level = LOG_LEVELS.get(
+            self.raw.get('dev', 'log_level', fallback='INFO').upper(),
+            LOG_LEVELS['INFO'])
         self.debug_mode = self.raw.getboolean('dev', 'debug', fallback=False)
         self.disable_audio = self.raw.getboolean('dev', 'disable_audio', fallback=False)  # test in vm
         self.gui_is_enable = self.raw.getboolean('gui', 'enable', fallback=False)

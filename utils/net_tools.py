@@ -7,6 +7,7 @@ import json
 import math
 import os.path
 import re
+import select
 import socket
 import ssl
 import threading
@@ -17,9 +18,33 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Union
 
-from utils.configs import configs, MyLogger
+from utils.configs import configs, MyLogger, mask_sensitive_text
 
-ssl_context = ssl.SSLContext() if configs.raw.getboolean('dev', 'skip_certificate_verify', fallback=False) else None
+_ssl_context_cache = (None, None)
+
+
+def _get_ssl_context():
+    """按当前配置取 TLS context；skip_certificate_verify 热更新即生效。
+
+    跳过验证时从 create_default_context 出发只关主机名/证书校验，
+    保留默认协议下限与 cipher 策略，不用裸 SSLContext 放宽一切。
+    正常验证时返回 None，让 http.client/urllib 用各自默认 context。
+    """
+    global _ssl_context_cache
+    skip = configs.raw.getboolean('dev', 'skip_certificate_verify',
+                                  fallback=False)
+    if _ssl_context_cache[0] is not skip:
+        context = None
+        if skip:
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+        _ssl_context_cache = (skip, context)
+    return _ssl_context_cache[1]
+
+
+ssl_context = _get_ssl_context()
 bangumi_api_cache = {'cache_time': time.time(), 'bangumi': None}
 sync_third_party_done_ids = {'trakt': [],
                              'bangumi': [],
@@ -42,27 +67,51 @@ _IDEMPOTENT_METHODS = frozenset(('GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS', 'TRA
 _TRANSIENT_STATUSES = frozenset((429, 502, 503, 504))
 # 错误/重定向响应体只保留这么多：够看错误信息，又不让大 body 占内存。
 _ERROR_BODY_MAX = 64 * 1024
-# 请求头中携带凭据的部分，跨主机/降级重定向时必须剥离。名单之外再按
-# 词段模式匹配：浏览器侧合并进来的任意头（如 X-Session-Id、X-Api-Key）
-# 只要名字里带 token/auth/key 等词段就剥离，名单式枚举天然会漏项。
+# 请求头中携带凭据的部分，跨主机/降级重定向时必须剥离。名单式枚举
+# 天然会漏项，且头名大小写/分隔符都不敏感：X-AccessToken、
+# X-accesstoken、X-ACCESSTOKEN、X.Access.Token 是同一个头。所以先
+# 归一化（去分隔符、小写）再判断：
+# - 强词干（token/secret/password/apikey/bearer/...）只要出现在
+#   归一化名里就剥离，拼接/复数/带数字后缀（X-Tokens、X-Token2）
+#   一并覆盖；误伤面只是名字里恰好含这些词干的头，安全优先；
+# - 弱词干（auth/key/sign/session）按词段判断：先拆 [-_.] 与
+#   camelCase 边界，词段命中才剥离，Author/Monkey/Keyboard 这类
+#   正常头不误伤（X-Session-Count 含 session 词段会被剥离，属
+#   可接受的安全取舍）；
+# - 归一化名以 key 结尾也剥离（X-PrivateKey、clientkey），
+#   monkey/donkey 等白名单除外。
 _SENSITIVE_HEADERS = frozenset((
-    'authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'host',
-    'x-emby-token', 'x-emby-authorization', 'x-plex-token', 'trakt-api-key',
-    'x-api-key', 'api-key', 'apikey', 'x-auth-token', 'x-access-token'))
-_SENSITIVE_HEADER_RE = re.compile(
-    r'(^|[-_])(token|auth|authorization|cookie|secret|password|passwd|'
-    r'credential|credentials|session|signature|apikey|api[-_]?key|key)'
-    r'([-_]|$)', re.IGNORECASE)
-# camelCase 拼接名（X-AccessToken、X-CSRFToken、ClientSecret）先拆词段
-# 再匹配；按词段而非子串判断，Author/Monkey 这类正常头不会被误伤。
+    'authorization', 'proxyauthorization', 'cookie', 'setcookie', 'host'))
+_SENSITIVE_STRONG_STEMS = (
+    'token', 'secret', 'password', 'passwd', 'passphrase', 'credential',
+    'apikey', 'bearer', 'jwt', 'hmac', 'signature', 'cookie', 'otp',
+    'csrf', 'xsrf', 'privatekey', 'session', 'signid', 'keyid')
+# auth 拼接名（X-AUTHID）也要剥，但 author/authority 不是凭据。
+_SENSITIVE_AUTH_RE = re.compile(r'auth(?!or)')
+_SENSITIVE_SEGMENTS = frozenset((
+    'auth', 'authorization', 'key', 'sign', 'session', 'credential',
+    'credentials'))
+_SAFE_HEADER_NAMES = frozenset((
+    'author', 'xauthor', 'monkey', 'xmonkey', 'donkey', 'turkey',
+    'hockey', 'keyboard', 'xkeyboard', 'authority', 'xauthority'))
 _CAMEL_BOUNDARY_RE = re.compile(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])')
 
 
 def _is_sensitive_header(name):
     name = str(name)
-    if name.lower() in _SENSITIVE_HEADERS:
+    normalized = re.sub(r'[^a-z0-9]', '', name.lower())
+    if normalized in _SAFE_HEADER_NAMES:
+        return False
+    if normalized in _SENSITIVE_HEADERS:
         return True
-    return bool(_SENSITIVE_HEADER_RE.search(_CAMEL_BOUNDARY_RE.sub('-', name)))
+    if any(stem in normalized for stem in _SENSITIVE_STRONG_STEMS):
+        return True
+    if _SENSITIVE_AUTH_RE.search(normalized):
+        return True
+    if normalized.endswith('key'):
+        return True
+    segments = re.split(r'[-_.]+', _CAMEL_BOUNDARY_RE.sub('-', name).lower())
+    return any(segment in _SENSITIVE_SEGMENTS for segment in segments)
 
 
 class _RetryBudget:
@@ -90,6 +139,11 @@ class _RetryBudget:
         delay = min(_retry_delay(response_headers, attempt), self.timeout)
         if delay > 0:
             time.sleep(delay)
+
+    def note_transport_failure(self):
+        """传输失败也退避：服务器刚重启时不能瞬间连打 retry 次。"""
+        self.note_failure()
+        self.sleep_before_retry(None, self.failures)
 _HTTP_POOL_LAST_SWEEP = 0.0
 _http_pool = {}
 _http_pool_lock = threading.Lock()
@@ -102,12 +156,17 @@ class _NotPoolable(Exception):
     of replaying the original one (which may be a non-idempotent POST).
     """
 
-    def __init__(self, url, method='GET', body=None, headers=None):
-        super().__init__(url)
+    def __init__(self, url, method='GET', body=None, headers=None,
+                 redirects=0):
+        # 异常信息可能进日志：URL 先打码再交给 Exception。
+        super().__init__(mask_sensitive_text(url))
         self.url = url
         self.method = method
         self.body = body
         self.headers = headers or {}
+        # 已跟随的重定向跳数随回退携带，urllib 路径继续计数，
+        # 总上限与池化路径一致，不因回退清零翻倍。
+        self.redirects = redirects
 
     def as_request(self):
         # A bodyless POST/PUT/PATCH still needs Content-Length: 0 for some
@@ -160,17 +219,22 @@ def tg_notify(msg, silence=False):
 
 
 def safe_url(url):
+    """引用 path/query/fragment 中的空格、控制字符与非 ASCII。
+
+    初始 URL 与重定向目标、池化与 urllib 两条路径统一过这里，
+    否则 Location 含空格/中文时一条路径成功、另一条 InvalidURL。
+    已有的 %XX 保留（safe 含 %），query 的分隔符原样保留。
+    """
     try:
         parts = urllib.parse.urlsplit(url)
     except ValueError:  # 畸形 URL 交给 urllib 路径报错，不在这里崩
         return url
-    quoted_path = urllib.parse.quote(parts.path, safe="/%")
     return urllib.parse.urlunsplit((
         parts.scheme,
         parts.netloc,
-        quoted_path,
-        parts.query,
-        parts.fragment,
+        urllib.parse.quote(parts.path, safe="/%"),
+        urllib.parse.quote(parts.query, safe="/%&=+;:@!$'()*,-._~?"),
+        urllib.parse.quote(parts.fragment, safe="/%&=+;:@!$'()*,-._~?"),
     ))
 
 
@@ -223,11 +287,40 @@ def _parse_inet_aton(host):
     return ipaddress.IPv4Address(addr)
 
 
+_NAT64_NETWORKS = tuple(ipaddress.ip_network(net) for net in (
+    '64:ff9b::/96', '64:ff9b:1::/48'))
+
+
+def _embedded_ipv4(ip):
+    """IPv6 转换地址内嵌的 IPv4：mapped / 6to4 / Teredo / NAT64。
+
+    这些形式路由到的仍是内嵌的 IPv4 目标，内嵌 LAN 地址若送进
+    代理会泄漏内网拓扑且多半连不上，按内嵌地址判 bypass。
+    """
+    if ip.version != 6:
+        return None
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    if ip.sixtofour is not None:
+        return ip.sixtofour
+    if ip.teredo is not None:
+        return ip.teredo[1]  # (server, client)，目标是 client
+    if ip in _NAT64_NETWORKS[0]:  # 64:ff9b::/96，IPv4 在末 32 位
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    if ip in _NAT64_NETWORKS[1]:
+        # 64:ff9b:1::/48（RFC 6052）：IPv4 被 u 字节劈成两半。
+        value = int(ip)
+        return ipaddress.IPv4Address(
+            ((value >> 64) & 0xFFFF) << 16 | (value >> 40) & 0xFFFF)
+    if int(ip) >> 32 == 0 and int(ip) > 1:
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)  # ::a.b.c.d
+    return None
+
+
 def _ip_bypasses_proxy(ip):
-    # IPv4-mapped IPv6（::ffff:192.168.1.1）按内嵌的 IPv4 判断。
-    mapped = getattr(ip, 'ipv4_mapped', None)
-    if mapped is not None:
-        ip = mapped
+    embedded = _embedded_ipv4(ip)
+    if embedded is not None:
+        ip = embedded
     return any(ip.version == net.version and ip in net for net in _BYPASS_NETWORKS)
 
 
@@ -282,7 +375,7 @@ def _pool_key(url):
 def _new_http_connection(key, timeout):
     scheme, host, port = key  # host 已在 _pool_key 里转成 IDNA
     if scheme == 'https':
-        return http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl_context)
+        return http.client.HTTPSConnection(host, port, timeout=timeout, context=_get_ssl_context())
     return http.client.HTTPConnection(host, port, timeout=timeout)
 
 
@@ -294,10 +387,34 @@ def _close_connections(connections):
             pass
 
 
+def _connection_has_unread_data(conn):
+    """空闲连接上有未读字节 = 过读残留/服务器 FIN，绝不能再借出。
+
+    服务器声明 Content-Length: N 却多发字节时，残留会污染下一次
+    响应的解析（desync）；FIN 可读同理是死连接。TLS 已解密缓冲
+    用 pending() 查，底层 socket 用 select 非阻塞查。
+    """
+    sock = getattr(conn, 'sock', None)
+    if sock is None:
+        return False
+    try:
+        pending = sock.pending()
+        if isinstance(pending, int) and pending > 0:
+            return True
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    return bool(readable)
+
+
 def _pool_entry_alive(entry, now):
     conn, stamp, born = entry
     return conn.sock is not None and now - stamp <= _HTTP_POOL_IDLE_SEC \
-        and now - born <= _HTTP_POOL_MAX_LIFE_SEC
+        and now - born <= _HTTP_POOL_MAX_LIFE_SEC \
+        and not _connection_has_unread_data(conn)
 
 
 def _sweep_http_pool(now):
@@ -334,24 +451,27 @@ def _take_http_connection(key, timeout):
     now = time.monotonic()
     _sweep_http_pool(now)
     expired = []
+    chosen = None
     with _http_pool_lock:
         idle = _http_pool.get(key)
         while idle:
             entry = idle.pop()
             if _pool_entry_alive(entry, now):
-                if not idle:
-                    del _http_pool[key]  # 取空不留空桶
-                conn = entry[0]
-                conn.timeout = timeout
-                try:
-                    conn.sock.settimeout(timeout)
-                except OSError:
-                    pass
-                return conn, True, entry[2]
+                chosen = entry
+                break
             expired.append(entry[0])
         if idle is not None and not idle:
             _http_pool.pop(key, None)
+    # 过期连接无论是否找到存活条目都要关，不能随 return 丢弃泄漏。
     _close_connections(expired)
+    if chosen is not None:
+        conn = chosen[0]
+        conn.timeout = timeout
+        try:
+            conn.sock.settimeout(timeout)
+        except OSError:
+            pass
+        return conn, True, chosen[2]
     return _new_http_connection(key, timeout), False, now
 
 
@@ -389,8 +509,10 @@ def close_http_pool():
 def _reset_locks_after_fork():
     """A forked child must not reuse sockets or locks owned by the parent."""
     global _http_pool_lock, _redirect_cache_lock, _HTTP_POOL_LAST_SWEEP
+    global _ssl_context_cache
     _http_pool.clear()
     _redirect_cache.clear()
+    _ssl_context_cache = (None, None)
     _http_pool_lock = threading.Lock()
     _redirect_cache_lock = threading.Lock()
     _HTTP_POOL_LAST_SWEEP = 0.0
@@ -450,12 +572,13 @@ def _origin(url):
         return None
 
 
-_USERINFO_RE = re.compile(r'(://)[^/@\s]+@')
-
-
 def _mask_url_userinfo(url):
-    """日志/异常信息里的 URL 绝不带 userinfo 密码。"""
-    return _USERINFO_RE.sub(r'\1_hide_userinfo_@', str(url))
+    """日志/异常信息里的 URL 绝不带凭据。
+
+    不只 userinfo：bot token 在路径里、Plex token 在 query 里，
+    统一走 configs.mask_sensitive_text 的通用打码。
+    """
+    return mask_sensitive_text(url)
 
 
 def _extract_userinfo(url, headers=None, override=False):
@@ -537,6 +660,10 @@ class _CaseInsensitiveHeaders(dict):
     它会再补一个默认头造成重复。查找不敏感、存储原样，两全。
     """
 
+    def __init__(self, headers=()):
+        super().__init__()
+        self.update(headers)
+
     def _find(self, name):
         lowered = name.lower()
         return next((k for k in self if k.lower() == lowered), None)
@@ -554,6 +681,44 @@ class _CaseInsensitiveHeaders(dict):
             raise KeyError(name)
         return super().__getitem__(key)
 
+    def __setitem__(self, name, value):
+        # 写入也大小写不敏感去重：stdlib ProxyHandler 用
+        # add_header('Proxy-authorization') 写入时，若已有
+        # 'Proxy-Authorization' 必须替换而非双键并存，否则
+        # CONNECT 隧道按确切大小写 pop 时会漏一份发给源站。
+        existing = self._find(name)
+        if existing is not None and existing != name:
+            super().__delitem__(existing)
+        super().__setitem__(name, value)
+
+    def __delitem__(self, name):
+        key = self._find(name)
+        if key is None:
+            raise KeyError(name)
+        super().__delitem__(key)
+
+    def pop(self, name, *default):
+        key = self._find(name)
+        if key is None:
+            if default:
+                return default[0]
+            raise KeyError(name)
+        return super().pop(key)
+
+    def setdefault(self, name, default=None):
+        key = self._find(name)
+        if key is not None:
+            return super().__getitem__(key)
+        super().__setitem__(name, default)
+        return default
+
+    def update(self, headers=(), **kwargs):
+        items = headers.items() if hasattr(headers, 'items') else headers
+        for name, value in items:
+            self[name] = value
+        for name, value in kwargs.items():
+            self[name] = value
+
 
 def _make_request(url, data=None, method=None, headers=None, **kwargs):
     """构造 Request 并保留头名原始大小写。
@@ -568,6 +733,23 @@ def _make_request(url, data=None, method=None, headers=None, **kwargs):
     return req
 
 
+_MAX_REDIRECTS = 10
+
+
+class _RedirectState:
+    """一次逻辑请求的重定向状态：已跟随跳数 + 当前 pending 请求。
+
+    池化回退时跳数随 _NotPoolable 携带进来继续计数；urllib 路径
+    重试时从 pending（重定向后的最终请求）继续，而不是重放整条
+    链——POST 307 的副作用不能执行两次，POST 302 转 GET 后瞬时
+    错误也要按 GET 的幂等性判重试。
+    """
+
+    def __init__(self, redirects=0):
+        self.redirects = redirects
+        self.pending = None  # (url, method, body, headers)
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """urllib 路径的重定向，与池化路径同一套语义。
 
@@ -576,10 +758,35 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     http/https，跨主机/降级剥离凭据头，301/302/303 时 GET/HEAD 保持
     方法、POST 转 GET、其余方法不跟随，307/308 保留方法与 body。
     畸形目标（:0、空格主机等）在预检就抛 ConnectionError，与池化
-    路径一致，不真去 connect 再按预算重试。
+    路径一致，不真去 connect 再按预算重试。跳数上限与池化路径
+    同为 _MAX_REDIRECTS、超限同抛 ConnectionError，不用标准库的
+    max_repeats/max_redirections 双轨计数。
     """
 
+    def __init__(self, state=None):
+        super().__init__()
+        self.state = state or _RedirectState()
+
+    def http_error_301(self, req, fp, code, msg, hdrs):
+        return self._follow_redirect(req, fp, code, msg, hdrs)
+
+    http_error_302 = http_error_303 = http_error_307 = http_error_308 \
+        = http_error_301
+
+    def _follow_redirect(self, req, fp, code, msg, hdrs):
+        location = hdrs.get('Location') or hdrs.get('URI')
+        if not location:
+            return None
+        # 相对/协议相对 Location 按当前 URL 补全，空格/非 ASCII
+        # 与池化路径一样引用后再跟随。
+        newurl = safe_url(urllib.parse.urljoin(req.full_url, location))
+        new = self.redirect_request(req, fp, code, msg, hdrs, newurl)
+        if new is None:
+            return None  # 交给默认错误处理抛 HTTPError
+        return self.parent.open(new, timeout=req.timeout)
+
     def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+        newurl = safe_url(newurl)
         if urllib.parse.urlsplit(newurl).scheme.lower() not in ('http', 'https'):
             return None  # 交给默认错误处理抛 HTTPError，绝不跟随
         _validate_http_url(newurl)
@@ -598,11 +805,16 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             drop = ('content-length',)  # 由 http.client 按 body 重算
         else:
             return None
+        self.state.redirects += 1
+        if self.state.redirects > _MAX_REDIRECTS:
+            raise ConnectionError(
+                f'too many redirects: {_mask_url_userinfo(req.full_url)}')
         headers = {k: v for k, v in req.headers.items()
                    if k.lower() not in drop}
         newurl, userinfo_headers = _extract_userinfo(newurl, override=True)
         headers = _headers_for_redirect(req.full_url, newurl, headers)
         headers.update(userinfo_headers or {})
+        self.state.pending = (newurl, new_method, body, dict(headers))
         new = _make_request(
             newurl, data=body, headers=headers, method=new_method,
             origin_req_host=req.origin_req_host, unverifiable=True)
@@ -645,7 +857,7 @@ def _build_http_opener(proxy='', redirect_handler=None):
             _BypassProxyHandler(proxies),
             urllib.request.UnknownHandler(),
             urllib.request.HTTPHandler(),
-            urllib.request.HTTPSHandler(context=ssl_context),
+            urllib.request.HTTPSHandler(context=_get_ssl_context()),
             urllib.request.HTTPDefaultErrorHandler(),
             redirect_handler or _SafeRedirectHandler(),
             urllib.request.HTTPErrorProcessor()):
@@ -667,18 +879,31 @@ def _read_pooled_body(response, status, need_body):
         return response.read(), True
     if 200 <= status < 300 and not need_body:
         if length is not None and length <= _HTTP_POOL_REUSE_MAX_BODY:
-            data = response.read()
+            try:
+                data = response.read()
+            except http.client.IncompleteRead as e:
+                # body 本就不需要：请求已成功，截断只影响连接复用，
+                # 不能把“发完不管”变成重试/抛错（与 urllib 一致）。
+                return e.partial or b'', False
             # 短读说明连接已断，不能当作读完把死连接回池。
             return data, len(data) == length
         return b'', False
     # 错误/重定向/瞬时：限量保留。length 未知时多读 1 字节判截断。
     # 循环读满目标或 EOF：单次 read 可能只返回一个 chunk，短读
     # （声明长度未到就 EOF）绝不能误判 consumed 把死连接回池。
+    # chunked 中途断开时 read(amt) 抛 IncompleteRead：保留 partial
+    # 按截断处理（错误抛带状态码的 HTTPError、重定向照常跟随），
+    # 与 urllib 路径 _cap_http_error 的语义一致，不当传输失败重试。
     limit = min(length, _ERROR_BODY_MAX) if length is not None \
         else _ERROR_BODY_MAX + 1
     chunks, received = [], 0
     while received < limit:
-        chunk = response.read(limit - received)
+        try:
+            chunk = response.read(limit - received)
+        except http.client.IncompleteRead as e:
+            chunks.append(e.partial or b'')
+            data = b''.join(chunks)[:_ERROR_BODY_MAX]
+            return data, False
         if not chunk:
             break
         chunks.append(chunk)
@@ -734,7 +959,8 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                 data, consumed = _read_pooled_body(response, status, need_body)
                 reusable = consumed and not response.will_close and method != 'HEAD' \
                     and len(data) <= _HTTP_POOL_REUSE_MAX_BODY \
-                    and (length is None or length <= _HTTP_POOL_REUSE_MAX_BODY)
+                    and (length is None or length <= _HTTP_POOL_REUSE_MAX_BODY) \
+                    and not _connection_has_unread_data(conn)
                 if reusable:
                     _return_http_connection(key, conn, born)
                 else:
@@ -745,14 +971,14 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                 logger.error(f'urllib {url}\n{str(e)[:100]}', silence=silence)
                 if not budget.can_retry():
                     raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
-                budget.note_failure()
+                budget.note_transport_failure()
                 continue
             except socket.timeout:
                 _close_connections([conn])
                 logger.error(f'urllib timeout {url=}', silence=silence)
                 if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
                     raise TimeoutError(f'url={_mask_url_userinfo(url)!r}') from None
-                budget.note_failure()
+                budget.note_transport_failure()
                 continue
             except (http.client.RemoteDisconnected, BrokenPipeError) as e:
                 _close_connections([conn])
@@ -766,14 +992,14 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                 logger.error(f'urllib {url}\n{str(e)[:100]}', silence=silence)
                 if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
                     raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
-                budget.note_failure()
+                budget.note_transport_failure()
                 continue
             except (OSError, http.client.HTTPException) as e:
                 _close_connections([conn])
                 logger.error(f'urllib {url}\n{str(e)[:100]}', silence=silence)
                 if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
                     raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
-                budget.note_failure()
+                budget.note_transport_failure()
                 continue
             except (ValueError, UnicodeError) as e:
                 # 畸形头值/主机名编码失败：重试也不会好，统一契约异常。
@@ -795,13 +1021,16 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                     raise urllib.error.HTTPError(url, status, reason, response_headers,
                                                  io.BytesIO(data))
                 redirects += 1
-                if redirects > 10:
+                if redirects > _MAX_REDIRECTS:
                     raise ConnectionError(f'too many redirects: {_mask_url_userinfo(url)}')
                 new_url = safe_url(urllib.parse.urljoin(url, location))
                 if urllib.parse.urlsplit(new_url).scheme.lower() not in ('http', 'https'):
                     # file://、ftp:// 等绝不跟随，也不交给 urllib 回退。
+                    # 异常 msg 只写 scheme，目标 URL 可能带 userinfo 密码。
+                    scheme = urllib.parse.urlsplit(new_url).scheme.lower()
                     raise urllib.error.HTTPError(
-                        url, status, f'redirect to non-http(s) url refused: {new_url}',
+                        url, status,
+                        f'redirect to non-http(s) url refused: {scheme}://...',
                         response_headers, io.BytesIO(data))
                 headers = _headers_for_redirect(url, new_url, headers)
                 url, userinfo_headers = _extract_userinfo(new_url, override=True)
@@ -815,10 +1044,12 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                     # 通道，必须回退 urllib 走代理（预算随 budget 携带），
                     # 不能直连绕过代理策略/泄漏真实 IP。
                     _validate_http_url(url)
-                    raise _NotPoolable(url, method, body, headers)
+                    raise _NotPoolable(url, method, body, headers,
+                                       redirects=redirects)
                 if _pool_key(url) is None:
                     _validate_http_url(url)  # 畸形目标报错，合法才回退 urllib
-                    raise _NotPoolable(url, method, body, headers)
+                    raise _NotPoolable(url, method, body, headers,
+                                       redirects=redirects)
                 continue
 
         # Match urllib: any non-2xx status is an HTTPError, including
@@ -850,16 +1081,27 @@ def _cap_http_error(error):
                                   io.BytesIO(data[:_ERROR_BODY_MAX]))
 
 
-def _urllib_request(url, method, body, headers, timeout, budget, silence, proxy):
+def _urllib_request(url, method, body, headers, timeout, budget, silence,
+                    proxy, redirects=0):
     """urllib 路径的一次逻辑请求，与池化路径同一异常/重试契约。
 
     HTTPError 原样抛出（瞬时状态在预算内重试除外），不再被
     ``except URLError`` 吞掉重试丢状态码；传输失败非幂等方法只在
-    连接被拒/DNS 失败（确证未送达）时重试。每次尝试新建 Request，
-    避免代理/重定向对 Request 的原地修改污染重试。
+    连接被拒/DNS 失败（确证未送达）时重试。重试从重定向后的
+    pending 请求继续（见 _RedirectState），不重放整条链，方法
+    判定也用 pending 的最终方法。每次尝试新建 Request，避免
+    代理/重定向对 Request 的原地修改污染重试。
     """
-    opener = _build_http_opener(proxy)
+    state = _RedirectState(redirects)
+    opener = _build_http_opener(proxy, _SafeRedirectHandler(state))
     url, headers = _extract_userinfo(url, headers)
+
+    def adopt_pending():
+        nonlocal url, method, body, headers
+        if state.pending is not None:
+            url, method, body, headers = state.pending
+            state.pending = None
+
     while True:
         data = body
         if data is None and method in ('POST', 'PUT', 'PATCH'):
@@ -868,6 +1110,7 @@ def _urllib_request(url, method, body, headers, timeout, budget, silence, proxy)
         try:
             return opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
+            adopt_pending()
             if e.code in _TRANSIENT_STATUSES and budget.can_retry() \
                     and (e.code == 429 or method in _IDEMPOTENT_METHODS):
                 logger.error(f'urllib {e.code=} {url=}', silence=silence)
@@ -878,13 +1121,15 @@ def _urllib_request(url, method, body, headers, timeout, budget, silence, proxy)
                 continue
             raise _cap_http_error(e)
         except ConnectionError:
-            raise  # 重定向预检等契约异常，不按传输失败重试
+            raise  # 重定向预检/超限等契约异常，不按传输失败重试
         except (socket.timeout, TimeoutError):
+            adopt_pending()
             logger.error(f'urllib timeout {url=}', silence=silence)
             if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
                 raise TimeoutError(f'url={_mask_url_userinfo(url)!r}') from None
-            budget.note_failure()
+            budget.note_transport_failure()
         except urllib.error.URLError as e:
+            adopt_pending()
             reason = e.reason
             if isinstance(reason, (socket.timeout, TimeoutError)):
                 logger.error(f'urllib timeout {url=}', silence=silence)
@@ -899,17 +1144,19 @@ def _urllib_request(url, method, body, headers, timeout, budget, silence, proxy)
                 logger.error(f'urllib {url}\n{str(e)[:100]}', silence=silence)
                 if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
                     raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
-            budget.note_failure()
+            budget.note_transport_failure()
         except http.client.InvalidURL as e:
+            adopt_pending()
             raise ConnectionError(f'invalid url: {_mask_url_userinfo(url)!r} ({e})') from None
         except (ValueError, UnicodeError) as e:
+            adopt_pending()
             raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
         except (OSError, http.client.HTTPException) as e:
+            adopt_pending()
             logger.error(f'urllib {url}\n{str(e)[:100]}', silence=silence)
             if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
                 raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
-            budget.note_failure()
-
+            budget.note_transport_failure()
 
 def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0, headers=None, req_only=False,
                     http_proxy='', get_json=False, save_path='', retry=5, silence=False, res_only=False,
@@ -947,6 +1194,7 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
 
     request_method = (method or 'GET').upper()
     budget = _RetryBudget(retry, timeout)
+    redirects = 0
 
     # JSON/text requests dominate playback startup and benefit from a warm
     # connection; streaming, downloads and proxied requests keep the
@@ -964,6 +1212,7 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
             logger.info(f'http pool fallback to urllib: {e}')
             host, request_method, _json, request_headers = \
                 e.url, e.method, e.body, e.headers
+            redirects = e.redirects
         else:
             if decode:
                 return data.decode()
@@ -972,7 +1221,8 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
             return None
 
     response = _urllib_request(host, request_method, _json, request_headers,
-                               timeout, budget, silence, http_proxy)
+                               timeout, budget, silence, http_proxy,
+                               redirects=redirects)
     if res_only:
         return response
     if not (decode or get_json or save_path):
@@ -999,14 +1249,19 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
 
 
 class SkipHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, hdrs, newurl):
-        return
+    """不跟随任何重定向：抛 HTTPError，由调用方提取 Location。"""
 
-
-class FollowHTTPRedirectHandler(_SafeRedirectHandler):
     def http_error_301(self, req, fp, code, msg, hdrs):
-        # 避免重复301，原因未知
-        return
+        return None
+
+    http_error_302 = http_error_303 = http_error_307 = http_error_308 \
+        = http_error_301
+
+
+# follow 模式就是安全跟随 handler 本身。旧实现曾在 301 处截断
+# （注释“避免重复301，原因未知”），导致链首 301 时只拿到中间
+# 地址；现在跳数上限 _MAX_REDIRECTS 已防重复/循环 301，正常跟随。
+FollowHTTPRedirectHandler = _SafeRedirectHandler
 
 
 def check_miss_runtime_start_sec(netloc, item_id, basename, start_sec=0, stop_sec=None):
@@ -1050,7 +1305,7 @@ def _redirect_expire_rules():
     return rules
 
 
-def _redirect_cache_get(key):
+def _redirect_cache_get(key, pattern_key=None):
     now = time.time()
     with _redirect_cache_lock:
         entry = _redirect_cache.get(key)
@@ -1058,11 +1313,12 @@ def _redirect_cache_get(key):
             return None
         target, inserted = entry
         for pattern, expire in _redirect_expire_rules():
-            if not pattern.search(key):
+            if not pattern.search(pattern_key or str(key)):
                 continue
             if now - inserted > expire:
                 del _redirect_cache[key]
-                logger.info(f'redirect_cache_expired: {key}')
+                logger.info('redirect_cache_expired: '
+                            f'{_mask_url_userinfo(pattern_key or key)}')
                 return None
             break
         return target
@@ -1078,7 +1334,10 @@ def _redirect_cache_put(key, target):
 def get_redirect_url(url, key_trim='PlaySessionId', follow_redirect=False):
     jump_url = url
     key = url.split(key_trim)[0] if key_trim else url
-    if cache := _redirect_cache_get(key):
+    # skip 模式缓存的是第一跳、follow 模式是最终目标，缓存必须
+    # 按模式隔离，否则互相命中返回错误层级的地址。
+    cache_key = (bool(follow_redirect), key)
+    if cache := _redirect_cache_get(cache_key, pattern_key=key):
         return cache
     start = time.time()
     try:
@@ -1094,9 +1353,12 @@ def get_redirect_url(url, key_trim='PlaySessionId', follow_redirect=False):
         try:
             location = e.headers.get('Location') if e.headers else None
             if e.code in (301, 302, 303, 307, 308) and location:
-                # 相对/协议相对 Location 先按当前 URL 补全再检查；
-                # follow 模式下 e.url 是链中间地址，Location 才是最终目标。
-                jump_url = urllib.parse.urljoin(e.url or url, location)
+                # skip 模式提取第一跳 Location；相对/协议相对先按
+                # 当前 URL 补全、引用空格/非 ASCII 再检查。follow
+                # 模式走到这里只剩不可跟随目标（如 ftp），提取后
+                # 会被下面的校验拒绝并回退原 URL。
+                jump_url = safe_url(
+                    urllib.parse.urljoin(e.url or url, location))
             else:
                 logger.error(f'{e.code=} get_redirect_url: {str(e)[:100]}')
                 jump_url = e.url
@@ -1105,7 +1367,8 @@ def get_redirect_url(url, key_trim='PlaySessionId', follow_redirect=False):
     except Exception as e:
         logger.error(f'disable redirect: code={getattr(e, "code", None)} get_redirect_url: {str(e)[:100]}')
     # 非 http/https 或畸形的跳转目标（如 file://、:0）绝不返回给
-    # 播放器或进缓存。
+    # 播放器或进缓存；目标统一引用空格/非 ASCII 再返回。
+    jump_url = safe_url(jump_url)
     try:
         _validate_http_url(jump_url)
     except ConnectionError:
@@ -1115,7 +1378,7 @@ def get_redirect_url(url, key_trim='PlaySessionId', follow_redirect=False):
     _log = f'get_redirect_url: used time={str(time.time() - start)[:4]}'
     if jump_url != url:
         logger.info(f'{_log} success')
-        _redirect_cache_put(key, jump_url)
+        _redirect_cache_put(cache_key, jump_url)
     else:
         logger.info(f'{_log} fail\nredirect not found, may need to disable it')
     return jump_url

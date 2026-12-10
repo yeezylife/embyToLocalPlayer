@@ -14,8 +14,11 @@ more complete Rust implementation:
   ``version_filter`` token, then filename heuristics (template / raw /
   builtin), then ``version_prefer``, then the first source in server order.
   The same priority applies when the playing episode is an unnumbered
-  special (the heuristic pass is then anchored at the first numbered
-  version instead of the playing file);
+  special (the heuristic/builtin passes are then anchored at the first
+  non-S0 numbered version with a path instead of the playing file; that
+  anchor's naming therefore defines the heuristic template, so an atypical
+  first version can steer the heuristic layer -- the user token still
+  outranks it);
 * with a configured filter the playlist is always completed to one entry
   per episode instead of being truncated; without any config and without a
   heuristic hit the list is left untouched rather than guessed at -- also
@@ -114,8 +117,15 @@ def episode_key(ep):
 # beyond a shared literal prefix and quantified backreferences can still
 # be slow; the rules come from the user's own ini,
 # so the residual risk is a self-inflicted slowdown, bounded by the caps.
+# Branch prefixes are compared case-folded (not just lowercased) so Unicode
+# foldings such as ſ/s and ς/σ cannot hide an ambiguous alternation.
 _MAX_TOKEN_TEXT = 2048
 _MAX_PREFER_NAME = 512
+_MAX_PATTERN_LEN = 2048
+_RE_BRACE_QUANT = re.compile(r'\{(\d*)(?:,(\d*))?\}')
+_RE_OCTAL = re.compile(r'[0-7]{1,3}')
+_RE_GROUP_PREFIX = re.compile(
+    r'\(\?(?:[:=!>]|<[=!]|P<[^>]*>|P=[^)]*\)|#[^)]*\)|[a-zA-Z-]*[:)])')
 _WILD = object()  # alternation branch that can start with (almost) anything
 
 
@@ -137,13 +147,16 @@ def _quantifier_at(pattern, pos):
     if char == '?':
         return pos + 1, False, 0, 1
     if char == '{':
-        match = re.match(r'\{(\d+)(?:,(\d*))?\}', pattern[pos:])
-        if match:
+        match = _RE_BRACE_QUANT.match(pattern, pos)
+        # ``{}`` (no digits, no comma) is a literal, not a quantifier;
+        # ``{,}`` / ``{,n}`` omit the lower bound and mean ``{0,}`` /
+        # ``{0,n}``.
+        if match and (match.group(1) or match.group(2) is not None):
             # Cap absurd counts: only 0 / 1 / many matters here, and a
             # 5000-digit count must not trip the int digit limit.
             def count(digits):
                 return int(digits) if len(digits) <= 9 else 10 ** 9
-            minimum = count(match.group(1))
+            minimum = count(match.group(1)) if match.group(1) else 0
             if match.group(2) is None:
                 maximum = minimum
             elif match.group(2) == '':
@@ -151,8 +164,18 @@ def _quantifier_at(pattern, pos):
             else:
                 maximum = count(match.group(2))
             repeats = maximum is None or maximum > 1
-            return pos + match.end(), repeats, minimum, maximum
+            return match.end(), repeats, minimum, maximum
     return None
+
+
+def _is_variable_repeat(quant):
+    """True when a quantifier can match a varying number of times.
+
+    A fixed count (``{2}``, ``{4}``) cannot repartition the input, so it
+    is not an inner repeat for nesting purposes; ``{,n}`` / ``{2,}`` can.
+    """
+    _end, repeats, minimum, maximum = quant
+    return repeats and minimum != maximum
 
 
 def _branches_overlap(branches):
@@ -160,14 +183,19 @@ def _branches_overlap(branches):
 
     A branch is a set of possible literal prefixes (an optional atom
     forks the set, so ``a?b`` yields ``{'b', 'ab'}``) or ``_WILD``.
+    Prefix indexing keeps this linear in total prefix length even for
+    expanded classes such as ``\\d{4}`` (10000 prefixes).
     """
     for i, left in enumerate(branches):
         for right in branches[i + 1:]:
-            if left is _WILD or right is _WILD:
+            if left is _WILD or right is _WILD or '' in left or '' in right:
                 return True
-            if any(a.startswith(b) or b.startswith(a)
-                   for a in left for b in right):
-                return True
+            right_prefixes = {text[:n] for text in right
+                              for n in range(1, len(text) + 1)}
+            for text in left:
+                if text in right_prefixes or any(
+                        text[:n] in right for n in range(1, len(text))):
+                    return True
     return False
 
 
@@ -189,7 +217,11 @@ def _escape_atom(pattern, pos):
         return _WILD, pos + 1
     if nxt in 'bBAZz':  # zero-width escapes start nothing
         return None, pos + 2
-    if nxt in 'dDwWsS':
+    if nxt == 'd':
+        return frozenset('0123456789'), pos + 2
+    if nxt == 's':
+        return frozenset(' \t\n\r\f\v'), pos + 2
+    if nxt in 'DwWS':
         return _WILD, pos + 2
     if nxt in 'xuU':
         width = {'x': 2, 'u': 4, 'U': 8}[nxt]
@@ -197,7 +229,7 @@ def _escape_atom(pattern, pos):
         if len(digits) == width and all(c in '0123456789abcdefABCDEF'
                                         for c in digits):
             try:
-                return chr(int(digits, 16)).lower(), pos + 2 + width
+                return chr(int(digits, 16)).casefold(), pos + 2 + width
             except ValueError:
                 pass
         return _WILD, pos + 2  # malformed; re.compile will reject it
@@ -206,15 +238,15 @@ def _escape_atom(pattern, pos):
         return _WILD, close + 1 if pattern[pos + 2:pos + 3] == '{' \
             and close != -1 else pos + 2
     if nxt.isdigit():
-        octal = re.match(r'[0-7]{1,3}', pattern[pos + 1:])
+        octal = _RE_OCTAL.match(pattern, pos + 1)
         # Three octal digits (or a leading zero) are a character escape;
         # anything else is a backreference, which can match almost
         # anything the group captured.
         if nxt == '0' or (octal and len(octal.group(0)) == 3):
-            return chr(int(octal.group(0), 8)).lower(), \
+            return chr(int(octal.group(0), 8)).casefold(), \
                 pos + 1 + len(octal.group(0))
         return _WILD, pos + 2
-    return _ESCAPE_CHARS.get(nxt, nxt).lower(), pos + 2
+    return _ESCAPE_CHARS.get(nxt, nxt).casefold(), pos + 2
 
 
 def _note_atom(stack, atom, quant=None):
@@ -243,15 +275,29 @@ def _note_atom(stack, atom, quant=None):
     minimum, maximum = quant or (1, 1)
     if maximum == 0:
         return  # atom matches empty only; prefixes unchanged
+    # ``atom`` is one literal string or a set of them (a character class
+    # or a merged group); each repetition cross-multiplies the prefixes.
+    atoms = atom if isinstance(atom, (set, frozenset)) else {atom}
     base = minimum if minimum > 0 else 1
-    variants = {prefix + atom * min(base, 128) for prefix in current}
+    reps = {''}
+    for _ in range(min(base, 4)):
+        if len(reps) * len(atoms) > 10000:
+            # Too many prefix combinations to enumerate; degrade to the
+            # same conservative _WILD a negated class would produce.
+            _note_atom(stack, _WILD)
+            return
+        reps = {rep + one for rep in reps for one in atoms}
+    if len(current) * len(reps) > 20000:
+        _note_atom(stack, _WILD)
+        return
+    variants = {prefix + rep for prefix in current for rep in reps}
     if minimum == 0:
         variants |= current
-    if maximum is None or maximum > base:
-        variants |= {prefix + atom * min(base + 1, 128)
-                     for prefix in current}
+    if (maximum is None or maximum > base) and len(variants) * len(atoms) <= 20000:
+        variants |= {prefix + rep + one for prefix in current
+                     for rep in reps for one in atoms}
     variants = {prefix[:128] for prefix in variants}
-    frame[2] = variants if len(variants) <= 32 else _WILD
+    frame[2] = variants if len(variants) <= 10000 else _WILD
 
 
 def _note_atom_at(stack, pattern, atom, end):
@@ -260,20 +306,64 @@ def _note_atom_at(stack, pattern, atom, end):
     _note_atom(stack, atom, quant[2:] if quant else None)
 
 
+def _class_atom(pattern, pos):
+    """``(atom, end)`` for the character class at ``pos`` (a ``[``).
+
+    Small positive classes expand to their case-folded character set, so
+    ``[0-9]p`` and ``720p`` are seen as the disjoint prefixes they are;
+    negated, huge or escape-bearing classes stay ``_WILD``.
+    """
+    end = pos + 1
+    negated = pattern[end:end + 1] == '^'
+    if negated:
+        end += 1
+    if pattern[end:end + 1] == ']':
+        end += 1
+    start = end
+    while end < len(pattern) and pattern[end] != ']':
+        end += 2 if pattern[end] == '\\' else 1
+    body = pattern[start:end]
+    end = min(end + 1, len(pattern))
+    if negated or '\\' in body or '[:' in body:
+        return _WILD, end
+    chars = set()
+    i = 0
+    while i < len(body):
+        if i + 2 < len(body) and body[i + 1] == '-':
+            lo, hi = ord(body[i]), ord(body[i + 2])
+            if hi - lo > 64:
+                return _WILD, end
+            chars.update(chr(code).casefold()
+                         for code in range(lo, hi + 1))
+            i += 3
+        else:
+            chars.add(body[i].casefold())
+            i += 1
+        if len(chars) > 64:
+            return _WILD, end
+    return (frozenset(chars) if chars else _WILD), end
+
+
 def is_dangerous_regex(pattern):
     """Heuristic catastrophic-backtracking check for user regexes.
 
-    Returns True for quantified groups containing a quantifier or
-    overlapping alternation branches.  Ambiguity propagates outward
-    through nesting, so ``((a|aa))+$`` is caught just like ``(a|aa)+$``.
+    Returns True for quantified groups containing a variable quantifier
+    or overlapping alternation branches, and for patterns over the length
+    cap (which also keeps ``re.compile`` away from deep-nesting recursion
+    in most cases).  Ambiguity propagates outward through nesting, so
+    ``((a|aa))+$`` is caught just like ``(a|aa)+$``.  Atomic groups and
+    possessive quantifiers commit their match, so they are not flagged.
     Conservative: a few safe patterns (e.g. ``(ab|a)+``) are rejected too,
     which the caller logs.
     """
     if not pattern:
         return False
+    if not isinstance(pattern, str) or len(pattern) > _MAX_PATTERN_LEN:
+        return True
     # Each frame: [has_inner_repeat, branch_prefixes, current_prefixes,
-    #              has_ambiguous_alternation, prefix_frozen]
-    # A branch's prefixes are a set of literal strings or _WILD.
+    #              has_ambiguous_alternation, prefix_frozen, kind]
+    # kind is '', 'atomic' or 'lookaround'.  A branch's prefixes are a
+    # set of literal strings or _WILD.
     stack = []
     pos, end = 0, len(pattern)
     while pos < end:
@@ -284,48 +374,64 @@ def is_dangerous_regex(pattern):
                 _note_atom_at(stack, pattern, atom, pos)
             continue
         if char == '[':
-            pos += 1
-            if pattern[pos:pos + 1] == '^':
-                pos += 1
-            if pattern[pos:pos + 1] == ']':
-                pos += 1
-            while pos < end and pattern[pos] != ']':
-                pos += 2 if pattern[pos] == '\\' else 1
-            pos += 1
-            _note_atom_at(stack, pattern, _WILD, pos)
+            atom, pos = _class_atom(pattern, pos)
+            _note_atom_at(stack, pattern, atom, pos)
             continue
         if char == '(':
-            prefix = re.match(r'\(\?(?:[:=!<]|P<[^>]*>|P=[^)]*\)|#[^)]*\)|[a-zA-Z-]*[:)])',
-                              pattern[pos:])
+            prefix = _RE_GROUP_PREFIX.match(pattern, pos)
             if prefix and prefix.group(0).endswith(')'):
-                pos += prefix.end()  # flag group / comment / backreference
+                pos = prefix.end()  # flag group / comment / backreference
                 continue
-            _note_atom(stack, _WILD)
-            stack.append([False, [], {''}, False, False])
-            pos += prefix.end() if prefix else 1
+            head = prefix.group(0) if prefix else '('
+            kind = 'atomic' if head == '(?>' else \
+                'lookaround' if head in ('(?=', '(?!', '(?<=', '(?<!') else ''
+            stack.append([False, [], {''}, False, False, kind])
+            pos = prefix.end() if prefix else pos + 1
             continue
         if char == ')':
             if not stack:
                 return False  # unbalanced; re.compile will reject it anyway
-            inner_repeat, branches, current, ambiguous, _frozen = stack.pop()
+            inner_repeat, branches, current, ambiguous, _frozen, kind = \
+                stack.pop()
             branches.append(current)
             # Ambiguity inside this group makes every enclosing group
             # ambiguous too, quantified or not: ((a|aa))+$ must not slip
-            # past by hiding the alternation one level down.
+            # past by hiding the alternation one level down.  An atomic
+            # group commits to its first match, so neither its ambiguity
+            # nor its inner repeats can be repartitioned from outside.
             ambiguous = ambiguous or _branches_overlap(branches)
+            if kind == 'atomic':
+                inner_repeat = ambiguous = False
             pos += 1
             quant = _quantifier_at(pattern, pos)
+            possessive = False
             if quant:
                 pos = quant[0]
-                if pattern[pos:pos + 1] == '?':  # lazy suffix
+                suffix = pattern[pos:pos + 1]
+                if suffix == '?':  # lazy suffix: still backtracks
                     pos += 1
-                if quant[1] and (inner_repeat or ambiguous):
+                elif suffix == '+':  # possessive: commits, cannot repartition
+                    possessive = True
+                    pos += 1
+                if quant[1] and not possessive \
+                        and (inner_repeat or ambiguous):
                     return True
             if stack:
-                if inner_repeat or (quant and quant[1]):
+                if not possessive and (inner_repeat
+                                       or (quant and _is_variable_repeat(quant))):
                     stack[-1][0] = True
-                if ambiguous:
+                if ambiguous and not possessive:
                     stack[-1][3] = True
+                # Merge the group's possible prefixes into the enclosing
+                # branch, so a group-led branch is not just _WILD.
+                if kind == 'lookaround':
+                    _note_atom(stack, _WILD)
+                elif any(branch is _WILD for branch in branches):
+                    _note_atom(stack, _WILD, quant[2:] if quant else None)
+                else:
+                    group_prefixes = set().union(*branches)
+                    _note_atom(stack, group_prefixes,
+                               quant[2:] if quant else None)
             continue
         if char == '|':
             if stack:
@@ -337,23 +443,29 @@ def is_dangerous_regex(pattern):
             continue
         quant = _quantifier_at(pattern, pos)
         if quant:
-            if quant[1] and stack:
+            if _is_variable_repeat(quant) and stack:
                 stack[-1][0] = True
             pos = quant[0]
-            if pattern[pos:pos + 1] == '?':
+            if pattern[pos:pos + 1] in ('?', '+'):  # lazy / possessive
                 pos += 1
             continue
         if char in '^$':
             pos += 1
             continue
         _note_atom_at(stack, pattern,
-                      _WILD if char == '.' else char.lower(), pos + 1)
+                      _WILD if char == '.' else char.casefold(), pos + 1)
         pos += 1
     return False
 
+def _path(ep):
+    """Episode Path as a string; malformed non-str values count as absent."""
+    path = ep.get('Path') if isinstance(ep, dict) else None
+    return path if isinstance(path, str) else ''
+
 
 def basename(path):
-    path = path or ''
+    if not isinstance(path, str):
+        return ''
     cut = max(path.rfind('/'), path.rfind('\\'))
     return path[cut + 1:]
 
@@ -370,7 +482,8 @@ def paths_equal(left, right):
     Empty paths never match: a missing path is absence of evidence, not
     evidence that two entries are the same file.
     """
-    left, right = left or '', right or ''
+    left = left if isinstance(left, str) else ''
+    right = right if isinstance(right, str) else ''
     if not left or not right:
         return False
     if left == right:
@@ -379,18 +492,51 @@ def paths_equal(left, right):
 
 
 def _media_sources(ep):
-    return [so for so in ep.get('MediaSources') or []
-            if isinstance(so, dict)]
+    sources = ep.get('MediaSources') if isinstance(ep, dict) else None
+    if not isinstance(sources, (list, tuple)):
+        return []
+    return [so for so in sources if isinstance(so, dict)]
+
+
+def normalize_id(value):
+    """Canonical string form of a scalar id, or ``None`` when absent.
+
+    Server JSON may carry ids as numbers while the playback query carries
+    them as strings (``123`` vs ``'123'``); identity comparisons must not
+    depend on that accident.  Bools and non-scalars are not ids.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value) if abs(value) <= 10 ** 18 else f'big:{value:x}'
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() \
+            and abs(value) <= 10 ** 18 else None
+    if isinstance(value, str):
+        return value.strip() or None
+    return None
 
 
 def _has_source_id(ep, media_source_id):
-    return bool(media_source_id) and any(
-        so.get('Id') == media_source_id for so in _media_sources(ep))
+    target = normalize_id(media_source_id)
+    if target is None:
+        return False
+    for so in _media_sources(ep):
+        source_id = normalize_id(so.get('Id'))
+        if source_id is not None:
+            if source_id == target:
+                return True
+        elif normalize_id(ep.get('Id')) == target:
+            # A source without its own Id is identified by its item id
+            # (the same fallback parse_item uses for the stream URL), so
+            # the filter and the parser agree on who is playing.
+            return True
+    return False
 
 
 def _path_matches(ep, file_path):
-    return paths_equal(ep.get('Path') or '', file_path) or any(
-        paths_equal(so.get('Path') or '', file_path)
+    return paths_equal(_path(ep), file_path) or any(
+        paths_equal(so.get('Path'), file_path)
         for so in _media_sources(ep))
 
 
@@ -402,29 +548,41 @@ def find_current(episodes, file_path, media_source_id):
     the default version (strm multi-version) or have been rewritten by a
     mount/path translation.  The exact path is the fallback when no id
     matches, and disambiguates when several entries share one source id.
+    A shared id with no path match is ambiguous -- guessing the first
+    entry could swap in a sibling version or another episode entirely,
+    so it counts as not found and the caller leaves the list untouched.
     """
     by_id = [ep for ep in episodes if _has_source_id(ep, media_source_id)]
     if by_id:
-        return next((ep for ep in by_id if _path_matches(ep, file_path)),
-                    by_id[0])
+        matched = next((ep for ep in by_id
+                        if _path_matches(ep, file_path)), None)
+        if matched is not None:
+            return matched
+        return by_id[0] if len(by_id) == 1 else None
     return next((ep for ep in episodes if _path_matches(ep, file_path)),
                 None)
-
 
 def dedup_keys(keys):
     return list(dict.fromkeys(keys))
 
 
 def shortest_episode(same_episode):
-    """Return ``(shortest_item, is_real_raw)`` for one episode's versions."""
+    """Return ``(shortest_item, is_real_raw)`` for one episode's versions.
+
+    Versions without a path are ignored: an empty basename is the
+    shortest possible name and its empty stem is a prefix of everything,
+    which would otherwise crown a pathless alternate as the raw master.
+    """
     if not same_episode:
         return None
-    shortest = min(same_episode, key=lambda ep: len(basename(ep.get('Path', ''))))
-    shortest_stem = stem(shortest.get('Path', ''))
-    is_real_raw = all(basename(ep.get('Path', '')).startswith(shortest_stem)
-                      for ep in same_episode)
+    named = [ep for ep in same_episode if basename(_path(ep))]
+    if not named:
+        return same_episode[0], False
+    shortest = min(named, key=lambda ep: len(basename(_path(ep))))
+    shortest_stem = stem(_path(shortest))
+    is_real_raw = bool(shortest_stem) and all(
+        basename(_path(ep)).startswith(shortest_stem) for ep in named)
     return shortest, is_real_raw
-
 
 def filter_by_raw_name(episodes):
     """Keep one file per episode by the shortest-stem rule.
@@ -498,7 +656,7 @@ def template_match(episodes, ep_current, seq_keys, file_path):
         return None
     try:
         template = re.compile(pattern, re.I)
-    except re.error:
+    except (re.error, RecursionError, OverflowError):
         return None
     if not template.fullmatch(current_stem):
         return None
@@ -510,11 +668,11 @@ def template_match(episodes, ep_current, seq_keys, file_path):
     matched = []
     for key in seq_keys:
         candidates = [ep for ep in groups.get(key, ())
-                      if template.fullmatch(stem(ep.get('Path', '')))]
+                      if template.fullmatch(stem(_path(ep)))]
         if len(candidates) == 1:
             matched.append(candidates[0])
 
-    if not any(paths_equal(ep.get('Path', ''), file_path) or ep == ep_current
+    if not any(paths_equal(_path(ep), file_path) or ep == ep_current
                for ep in matched):
         return None
     if len(matched) == len(seq_keys):
@@ -574,7 +732,7 @@ def _builtin_pass(episodes, eps_after, ep_current, seq_keys, cut_keys, rules):
         for rule in (official, clean):
             if not rule:
                 continue
-            matched = [ep for ep in data if rule in ep.get('Path', '')]
+            matched = [ep for ep in data if rule in _path(ep)]
             if len(keys) > 1 and _one_per_key(matched, keys):
                 return 'full', _in_key_order(matched, keys)
             seq = sequence_from_current(matched, ep_current, cut_keys)
@@ -596,10 +754,13 @@ def extract_filter_tokens(pattern, text):
         return None
     try:
         regex = re.compile(pattern, re.I)
-    except re.error:
+    except (re.error, RecursionError, OverflowError):
         return None
-    text = (text or '')[:_MAX_TOKEN_TEXT]
-    return dedup_keys(match.group(0).lower() for match in regex.finditer(text))
+    text = text[:_MAX_TOKEN_TEXT] if isinstance(text, str) else ''
+    # An empty alternative (``a||b``) matches everywhere and would make
+    # every version a token hit; empty matches carry no signal.
+    return dedup_keys(match.group(0).lower()
+                      for match in regex.finditer(text) if match.group(0))
 
 
 def _unambiguous(ep_data):
@@ -665,12 +826,22 @@ def version_prefer_for_playlist(cur_list, eps_data, ep_success_map=None, current
         success_map.setdefault(key, ep)
     patterns = []
     for rule in rules:
-        if is_dangerous_regex(rule):
+        if not isinstance(rule, str):
+            continue
+        rule = rule.strip().strip('|').strip()
+        if not rule or is_dangerous_regex(rule):
             continue
         try:
-            patterns.append(re.compile(rule, re.I))
-        except re.error:
+            compiled = re.compile(rule, re.I)
+        except (re.error, RecursionError, OverflowError):
             continue
+        if compiled.search(''):
+            # A rule that matches the empty string (``a|`` after the
+            # strip above is salvaged, but ``a*`` / ``(?:)`` are not)
+            # hits every name and would arbitrarily collapse each
+            # episode to its first version.
+            continue
+        patterns.append(compiled)
     if not patterns:
         # Every rule was dangerous/invalid: behave as unconfigured
         # instead of arbitrarily collapsing to first sources.
@@ -699,7 +870,7 @@ def version_prefer_for_playlist(cur_list, eps_data, ep_success_map=None, current
         # onto the first source through a joined string.
         picked = next((ep for pattern in patterns for ep in sources
                        if pattern.search(
-                           basename(ep.get('Path', ''))[:_MAX_PREFER_NAME].lower())),
+                           basename(_path(ep))[:_MAX_PREFER_NAME].lower())),
                       sources[0])
         result.append(picked)
     return result
@@ -721,7 +892,7 @@ def _heuristic_partial(episodes, keys, seq_keys, ep_anchor, file_path,
     if keys.count(anchor_key) > 1:
         group = [ep for ep, key in zip(episodes, keys) if key == anchor_key]
         found = shortest_episode(group)
-        if found and found[1] and paths_equal(found[0].get('Path', ''),
+        if found and found[1] and paths_equal(_path(found[0]),
                                               file_path):
             raw_partial = filter_by_raw_name(episodes)
     template = template_match(episodes, ep_anchor, seq_keys, file_path)
@@ -743,8 +914,9 @@ def version_filter(episodes, file_path, media_source_id='', playlist=False,
     """
     if playlist:
         return list(episodes)
-    file_path = file_path or ''
-    version_filter_re = version_filter_re or ''
+    file_path = file_path if isinstance(file_path, str) else ''
+    version_filter_re = version_filter_re \
+        if isinstance(version_filter_re, str) else ''
 
     keys = [episode_key(ep) for ep in episodes]
     if any(key is None for key in keys):
@@ -808,7 +980,7 @@ def version_filter(episodes, file_path, media_source_id='', playlist=False,
     # playlist to the current episode -- or doing so only when no special
     # happens to be present -- is never the useful degradation.
     ep_data = [ep for ep in episodes
-               if tokens and all(token in ep.get('Path', '').lower()
+               if tokens and all(token in _path(ep).lower()
                                  for token in tokens)]
     token_hits = _unambiguous(ep_data)
 
@@ -856,25 +1028,51 @@ def _filter_with_specials(episodes, keys, file_path, media_source_id,
         # The playing episode is itself an unnumbered special, so there is
         # no playing numbered version to anchor on.  The priority is the
         # same as numbered playback -- user token extracted from the
-        # special's path, then filename heuristics anchored at the first
-        # numbered version, then version_prefer -- and so is the
-        # no-signal rule: without a configured filter, a token hit, a
-        # heuristic hit or a usable prefer rule, the duplicates are left
-        # untouched rather than arbitrarily collapsed.  A dangerous or
-        # invalid filter regex counts as unconfigured.
+        # special's path, then filename heuristics (template/raw and,
+        # with a configured filter, builtin) anchored at the first
+        # non-S0 numbered version with a path, then version_prefer --
+        # and so is the no-signal rule: without a configured filter, a
+        # token hit, a heuristic hit or a usable prefer rule, the
+        # duplicates are left untouched rather than arbitrarily
+        # collapsed.  A dangerous or invalid filter regex counts as
+        # unconfigured.  The anchor is a naming sample, not a playing
+        # version: if the first version happens to be atypical (say the
+        # 720p file listed first), the heuristic layer follows it and
+        # still outranks version_prefer, exactly as the playing file's
+        # naming does for numbered playback.
         keyed_keys = [episode_key(ep) for ep in keyed]
         seq_keys = dedup_keys(keyed_keys)
-        ver_re = (version_filter_re or '').strip().strip('|')
+        ver_re = version_filter_re.strip().strip('|') \
+            if isinstance(version_filter_re, str) else ''
         tokens = extract_filter_tokens(ver_re, file_path) if ver_re else []
         if tokens is None:
             ver_re, tokens = '', []
         ep_data = [ep for ep in keyed
-                   if tokens and all(token in ep.get('Path', '').lower()
+                   if tokens and all(token in _path(ep).lower()
                                      for token in tokens)]
         token_hits = _unambiguous(ep_data)
-        anchor = next((ep for ep in keyed if ep.get('Path')), keyed[0])
+
+        def is_regular(ep):
+            parent = _key_part(ep.get('ParentIndexNumber'))
+            return isinstance(parent, int) and parent > 0
+
+        anchor = next((ep for ep in keyed if _path(ep) and is_regular(ep)),
+                      next((ep for ep in keyed if _path(ep)), keyed[0]))
+        anchor_path = _path(anchor)
         heuristic = _heuristic_partial(
-            keyed, keyed_keys, seq_keys, anchor, anchor.get('Path', ''))
+            keyed, keyed_keys, seq_keys, anchor, anchor_path)
+        builtin_res = []
+        if ver_re:
+            # Mirror numbered playback: the builtin pass only runs with
+            # a configured filter, and the stronger heuristic (more keys
+            # covered) ranks first.
+            _, builtin_res = _builtin_pass(
+                keyed, keyed, anchor, seq_keys, seq_keys,
+                _name_rules(anchor_path))
+        if len(heuristic) >= len(builtin_res):
+            primary, secondary = heuristic, builtin_res
+        else:
+            primary, secondary = builtin_res, heuristic
         prefer = version_prefer_for_playlist(
             keyed_keys, keyed, _success_map(token_hits, heuristic), '',
             file_path, version_prefer, version_prefer_enabled)
@@ -883,7 +1081,7 @@ def _filter_with_specials(episodes, keys, file_path, media_source_id,
         # No numbered episode is "current" here, so no key is forced to
         # the anchor version when token/prefer picked a sibling.
         filtered = _assemble(seq_keys, keyed, None,
-                             token_hits, heuristic, prefer)
+                             token_hits, primary, secondary, prefer)
 
     selected = {}
     for ep in filtered:

@@ -346,6 +346,106 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             time.sleep(interval)
         self.data['realtime_feedback'] = 'end'
 
+    def _apply_redirect(self, mpv, ep, next_ep, ne_url, ne_re_url, cu_re_url):
+        """Rewrite mpv's next entry to the resolved redirect URL.
+
+        Returns 'done', 'stale' (playlist changed under us; abandon this
+        pass), 'failed' (loadfile never landed; caller may retry a
+        bounded number of times), 'failed_after_load' (the redirect copy
+        was appended but could not be moved into place; retrying would
+        append duplicates, so the caller must not retry) or 'exit'
+        (mpv is gone).
+
+        The playlist snapshot that located the current episode is stale
+        by the time get_redirect_url returns (a network request): the
+        user may have skipped, the episode may have ended, or the
+        adding thread may have appended. So the current/next entries
+        are re-validated immediately before loadfile, the appended
+        redirect entry is located by filename afterwards instead of
+        trusting a remembered length, and ``next_ep['mpv_cmd']`` is only
+        rewritten after every step succeeded -- previously it was
+        mutated up front, so one failed move left every later pass
+        comparing against the redirect URL and retrying a dead end
+        every 5 seconds forever.
+        """
+        def snapshot():
+            playlist = mpv.command('get_property', 'playlist')
+            if not isinstance(playlist, list):
+                return None, None
+            cu_index = next(
+                (i for i, item in enumerate(playlist)
+                 if isinstance(item, dict) and item.get('playing')
+                 and item.get('filename') in (ep['stream_url'], cu_re_url)), None)
+            if cu_index is None or cu_index + 1 >= len(playlist):
+                return None, None
+            next_item = playlist[cu_index + 1]
+            if not isinstance(next_item, dict) or next_item.get('filename') != ne_url:
+                return None, None
+            return playlist, cu_index
+
+        try:
+            _playlist, cu_index = snapshot()
+        except OSError:
+            return 'exit'
+        except Exception:
+            return 'failed'
+        if cu_index is None:
+            return 'stale'
+
+        new_cmd = list(next_ep['mpv_cmd'])
+        new_cmd[1] = ne_re_url
+        try:
+            mpv.command(*new_cmd)
+        except OSError:
+            return 'exit'
+        except Exception:
+            return 'failed'
+
+        # The redirect copy is appended somewhere after the old next
+        # entry; find it by filename in a fresh snapshot and confirm the
+        # current/next pair is still the one we validated.
+        try:
+            playlist, cu_index = snapshot()
+        except OSError:
+            return 'exit'
+        except Exception:
+            playlist, cu_index = None, None
+        appended = None
+        if playlist is not None:
+            appended = next(
+                (i for i in range(len(playlist) - 1, cu_index + 1, -1)
+                 if isinstance(playlist[i], dict)
+                 and playlist[i].get('filename') == ne_re_url), None)
+        if appended is None:
+            # Either the pair changed under us or the appended entry
+            # cannot be identified; try to remove a stray redirect copy
+            # rather than leaving a duplicate to play later.
+            try:
+                current = mpv.command('get_property', 'playlist')
+            except Exception:
+                current = None
+            if isinstance(current, list):
+                stray = next(
+                    (i for i in range(len(current) - 1, -1, -1)
+                     if isinstance(current[i], dict)
+                     and current[i].get('filename') == ne_re_url
+                     and not current[i].get('playing')), None)
+                if stray is not None:
+                    try:
+                        mpv.command('playlist-remove', stray)
+                    except Exception:
+                        pass
+            return 'failed_after_load'
+        try:
+            mpv.command('playlist-move', appended, cu_index + 1)
+            mpv.command('playlist-remove', cu_index + 2)
+        except OSError:
+            return 'exit'
+        except Exception:
+            return 'failed_after_load'
+        next_ep['mpv_cmd'] = new_cmd
+        return 'done'
+
     def redirect_next_ep_loop(self):
         mpv = self.player_kwargs.get('mpv')
         stream_netloc = urllib.parse.urlparse(self.data['stream_url']).netloc
@@ -355,6 +455,9 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             return
 
         done_list = []
+        # Bounded retries for transient redirect failures; a failure
+        # after loadfile landed is never retried (see _apply_redirect).
+        redirect_attempts = {}
         stop_sec_dict = prefetch_data['stop_sec_dict']
         prefetch_data['on'] = True
         while prefetch_data['on']:
@@ -394,8 +497,10 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 cu_url = ep['stream_url']
                 cu_re_url = self.data['stream_url'] if ep['file_path'] == self.data['file_path'] \
                     else ep.get('redirect_url', '')
-                cu_mpv_list = [i for i in playlist if i.get('playing')
-                               and i['filename'] in (cu_url, cu_re_url)]
+                if not isinstance(playlist, list):
+                    continue
+                cu_mpv_list = [i for i in playlist if isinstance(i, dict) and i.get('playing')
+                               and i.get('filename') in (cu_url, cu_re_url)]
                 if not cu_mpv_list:
                     logger.info('redirect_next_ep: mpv cur playing filename not match playlist_data, may need check')
                     # 可能是起播时，集进度超50，在未获取重定向就进入下一集了。导致 stop_sec_dict 有未完成的条目，未进入 done_list。
@@ -404,7 +509,8 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 cu_mpv_index = playlist.index(cu_mpv_list[0])
                 if cu_mpv_index == (len(playlist) - 1):
                     return
-                if playlist[cu_mpv_index + 1]['filename'] != ne_url:
+                next_item = playlist[cu_mpv_index + 1]
+                if not isinstance(next_item, dict) or next_item.get('filename') != ne_url:
                     logger.info('redirect_next_ep: mpv next filename not match playlist_data, may need check')
                     continue
                 mpv_cmd = next_ep.get('mpv_cmd')
@@ -418,23 +524,41 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                     logger.info('redirect_next_ep: next ep has no mpv_cmd, skip')
                     done_list.append(key)
                     continue
-                if configs.check_str_match(self.data['netloc'], 'dev', 'stream_prefix', log=False):
-                    stream_prefix = configs.ini_str_split('dev', 'stream_prefix')[0].strip('/')
-                    ne_re_url = get_redirect_url(ne_url.replace(stream_prefix, ''), follow_redirect=True)
-                    ne_re_url = f'{stream_prefix}{ne_re_url}'
-                else:
-                    ne_re_url = get_redirect_url(ne_url, follow_redirect=True)
-                mpv_cmd[1] = ne_re_url
                 try:
-                    mpv.command(*mpv_cmd)
-                    mpv.command('playlist-move', len(playlist), cu_mpv_index + 1)
-                    mpv.command('playlist-remove', cu_mpv_index + 2)
-                except Exception:
+                    if configs.check_str_match(self.data['netloc'], 'dev', 'stream_prefix', log=False):
+                        stream_prefix = configs.ini_str_split('dev', 'stream_prefix')[0].strip('/')
+                        ne_re_url = get_redirect_url(ne_url.replace(stream_prefix, ''), follow_redirect=True)
+                        ne_re_url = f'{stream_prefix}{ne_re_url}'
+                    else:
+                        ne_re_url = get_redirect_url(ne_url, follow_redirect=True)
+                except Exception as e:
+                    redirect_attempts[key] = redirect_attempts.get(key, 0) + 1
+                    logger.info(f'redirect_next_ep: resolve failed ({e!r}), '
+                                f"attempt {redirect_attempts[key]}")
+                    if redirect_attempts[key] >= 3:
+                        done_list.append(key)
+                    continue
+                result = self._apply_redirect(mpv, ep, next_ep, ne_url, ne_re_url, cu_re_url)
+                if result == 'exit':
                     logger.info('redirect_next_ep: mpv exception found, exit')
                     return
-                self.playlist_data[next_ep_key]['redirect_url'] = ne_re_url
-                # logger.info(f'redirect_next_ep: {next_ep_index=} {next_ep_key=}')
-                logger.info(f'redirect_next_ep: {mpv_cmd}')
+                if result == 'stale':
+                    # Playlist changed during resolution; next pass
+                    # re-evaluates from fresh state instead of acting
+                    # on stale indices.
+                    logger.info('redirect_next_ep: playlist changed during resolve, defer')
+                    continue
+                if result == 'failed':
+                    redirect_attempts[key] = redirect_attempts.get(key, 0) + 1
+                    logger.info(f"redirect_next_ep: apply failed, attempt {redirect_attempts[key]}")
+                    if redirect_attempts[key] >= 3:
+                        done_list.append(key)
+                    continue
+                if result == 'done':
+                    self.playlist_data[next_ep_key]['redirect_url'] = ne_re_url
+                    logger.info(f"redirect_next_ep: {next_ep['mpv_cmd']}")
+                else:  # failed_after_load: never retry, would duplicate
+                    logger.info('redirect_next_ep: apply failed after loadfile, giving up this ep')
                 done_list.append(key)
                 # pprint.pprint(mpv.command('get_property', 'playlist'))
             time.sleep(5)

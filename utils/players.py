@@ -71,8 +71,13 @@ def get_pipe_or_port_str(get_pipe=False):
 #   单次可达约 9s），剩余预算够跑完一次上界尝试才重试。
 # - 总耗时上界 = timeout + attempt_budget（一次在 deadline 前开始的尝试
 #   最多再跑 attempt_budget）；慢失败后的重试则保证在 deadline 内结束。
-#   已知上界：MPV 约 9s（pipe 5s + property/command 各 2s）、MPC 约 5.5s、
-#   VLC 约 1s，由各调用点传入。
+#   已知上界：MPV 约 9s（pipe 轮询约 5s + property 2s + 清理 join 2s，
+#   仅限 start_mpv=False 且无 log_handler 的 app 路径；log_handler 多
+#   一段 2s 命令、start_mpv=True 多至多 3 次 10s 进程启动，调用方须
+#   自行计入）、MPC 约 5.5s、VLC 约 1s，由各调用点传入。
+# - attempt_budget=None 时没有已知上界：用上次时长的 1.5 倍作保守估算
+#   门控重试，但尝试时长可任意变化，这不构成保证；需要硬上界的调用
+#   点必须传 attempt_budget（内部调用点都传了）。
 _PLAYER_INIT_DELAYS = (0.05, 0.1, 0.15, 0.3, 0.5, 1.0, 1.0, 1.0, 1.0)
 _PLAYER_INIT_TIMEOUT = 12.0
 _PLAYER_INIT_SLOW_ATTEMPT = 1.0
@@ -117,7 +122,8 @@ def init_player_instance(function, timeout=_PLAYER_INIT_TIMEOUT, attempt_budget=
             # Gate on the known single-attempt upper bound, not the last
             # duration: attempt durations vary, and a retry estimated from
             # a short attempt can overshoot the budget badly.
-            bound = attempt_budget if attempt_budget is not None else duration
+            bound = attempt_budget if attempt_budget is not None else max(
+                duration * 1.5, _PLAYER_INIT_SLOW_ATTEMPT)
             if duration > _PLAYER_INIT_SLOW_ATTEMPT and remaining < bound + next_delay():
                 return None
 
@@ -408,87 +414,117 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
 
     gui_without_confirm = data.get('gui_without_confirm')
 
+    def make_chapters(ep, basename):
+        """Intro chapters file for one episode, '' when unavailable.
+
+        Writing the file is optional garnish: a failure (permissions,
+        disk full) must degrade to playing without chapters, not kill
+        the adding thread and drop every remaining episode.
+        """
+        try:
+            return mpv_intro_chapters_maker(
+                start=ep['intro_start'], end=ep['intro_end'], file_name=basename)
+        except Exception as e:
+            logger.error(f'playlist intro chapters failed, play without: {basename=} {e}')
+            return ''
+
+    def add_episode(ep, insert=False):
+        """Add one episode; returns 'ok' or 'break' (insert unsupported).
+
+        Raises on failure -- loop_episodes decides per episode whether
+        to skip it or stop altogether.
+        """
+        basename = ep['basename']
+        media_title = ep['media_title']
+        # 用定位阶段写入的标记，而不是 basename：多版本时 basename 可能不同。
+        if ep.get('is_start_file'):
+            if ep.get('intro_end'):
+                chap_path = make_chapters(ep, basename)
+                if chap_path:
+                    mpv.command('set_property', 'chapters-file', chap_path)
+            return 'ok'
+        if is_iina:
+            return 'ok'
+
+        sub_file = ep['sub_file']
+        main_ep_sub = data.get('sub_file', '')
+        rotate_sub = bool(sub_file and main_ep_sub and not getattr(mpv, 'is_mpvnet'))
+        chap_path = make_chapters(ep, basename) if ep.get('intro_end') else ''
+
+        # 新版 loadfile 接受字典形式的 options，标题里有逗号/引号也不会被拆坏。
+        # sub-files-append 需要重复键，字典无法表达，退回字符串。
+        if new_loadfile_cmd and not rotate_sub:
+            options = {'force-media-title': media_title,
+                       'osd-playing-msg': media_title,
+                       'start': '0'}
+            if sub_file:
+                options['sub-file'] = sub_file
+            if chap_path:
+                options['chapters-file'] = chap_path
+            if sub_inner_idx := ep.get('sub_inner_idx'):
+                options['sid'] = str(sub_inner_idx)
+        else:
+            # 字符串 options 里每个值都加引号并转义反斜杠/引号：
+            # 消歧后缀来自父目录名，目录名含 "（Linux/macOS 合法）或
+            # 标题/路径含逗号时，未转义会把选项串拆坏、标题错位。
+            def _q(value):
+                # Control characters (a newline in a title/path) have no
+                # known-safe spelling in mpv's string options parser --
+                # unverified against a real old mpv -- so flatten them
+                # to spaces instead of emitting a bare newline that
+                # could split the option string.
+                text = ''.join(ch if ch >= ' ' and ch != '\x7f' else ' '
+                               for ch in str(value))
+                return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+            if rotate_sub:
+                sub_cmd = f',sub-files-remove={_q(main_ep_sub)}' \
+                          f',sub-files-append={_q(main_ep_sub)}' \
+                          f',sub-files-append={_q(sub_file)}'
+            else:
+                sub_cmd = f',sub-file={_q(sub_file)}' if sub_file else ''
+            chap_cmd = f',chapters-file={_q(chap_path)}' if chap_path else ''
+            options = (f'force-media-title={_q(media_title)}'
+                       f',osd-playing-msg={_q(media_title)},start=0{sub_cmd}{chap_cmd}')
+            if sub_inner_idx := ep.get('sub_inner_idx'):
+                options += f',sid={sub_inner_idx}'
+
+        if insert:
+            mpv_cmd = ['loadfile', ep['media_path'], 'insert-at', '0', options]
+        else:
+            mpv_cmd = ['loadfile', ep['media_path'], 'append', '-1', options]
+            if gui_without_confirm:
+                mpv_cmd[1] = os.path.join(configs.cache_path, ep['fake_name'])
+        logger.debug(options)
+        if not new_loadfile_cmd:
+            del mpv_cmd[-2]
+            if insert:
+                logger.info('playlist insert disabled, require mpv version >= 0.38')
+                return 'break'
+        mpv.command(*mpv_cmd)
+        ep['mpv_cmd'] = mpv_cmd
+        return 'ok'
+
+
     def loop_episodes(eps, insert=False):
         for ep in eps:
-            basename = ep['basename']
-            media_title = ep['media_title']
-            # 用定位阶段写入的标记，而不是 basename：多版本时 basename 可能不同。
-            if ep.get('is_start_file'):
-                if intro_end := ep.get('intro_end'):
-                    chap_path = mpv_intro_chapters_maker(start=ep['intro_start'], end=intro_end, file_name=basename)
-                    mpv.command('set_property', 'chapters-file', chap_path)
-                continue
-            if is_iina:
-                continue
-
-            sub_file = ep['sub_file']
-            main_ep_sub = data.get('sub_file', '')
-            rotate_sub = bool(sub_file and main_ep_sub and not getattr(mpv, 'is_mpvnet'))
-            chap_path = ''
-            if intro_end := ep.get('intro_end'):
-                chap_path = mpv_intro_chapters_maker(start=ep['intro_start'], end=intro_end, file_name=basename)
-
-            # 新版 loadfile 接受字典形式的 options，标题里有逗号/引号也不会被拆坏。
-            # sub-files-append 需要重复键，字典无法表达，退回字符串。
-            if new_loadfile_cmd and not rotate_sub:
-                options = {'force-media-title': media_title,
-                           'osd-playing-msg': media_title,
-                           'start': '0'}
-                if sub_file:
-                    options['sub-file'] = sub_file
-                if chap_path:
-                    options['chapters-file'] = chap_path
-                if sub_inner_idx := ep.get('sub_inner_idx'):
-                    options['sid'] = str(sub_inner_idx)
-            else:
-                # 字符串 options 里每个值都加引号并转义反斜杠/引号：
-                # 消歧后缀来自父目录名，目录名含 "（Linux/macOS 合法）或
-                # 标题/路径含逗号时，未转义会把选项串拆坏、标题错位。
-                def _q(value):
-                    # Control characters (a newline in a title/path) have no
-                    # known-safe spelling in mpv's string options parser --
-                    # unverified against a real old mpv -- so flatten them
-                    # to spaces instead of emitting a bare newline that
-                    # could split the option string.
-                    text = ''.join(ch if ch >= ' ' and ch != '\x7f' else ' '
-                                   for ch in str(value))
-                    return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
-
-                if rotate_sub:
-                    sub_cmd = f',sub-files-remove={_q(main_ep_sub)}' \
-                              f',sub-files-append={_q(main_ep_sub)}' \
-                              f',sub-files-append={_q(sub_file)}'
-                else:
-                    sub_cmd = f',sub-file={_q(sub_file)}' if sub_file else ''
-                chap_cmd = f',chapters-file={_q(chap_path)}' if chap_path else ''
-                options = (f'force-media-title={_q(media_title)}'
-                           f',osd-playing-msg={_q(media_title)},start=0{sub_cmd}{chap_cmd}')
-                if sub_inner_idx := ep.get('sub_inner_idx'):
-                    options += f',sid={sub_inner_idx}'
-
             try:
-                if insert:
-                    mpv_cmd = ['loadfile', ep['media_path'], 'insert-at', '0', options]
-                else:
-                    mpv_cmd = ['loadfile', ep['media_path'], 'append', '-1', options]
-                    if gui_without_confirm:
-                        mpv_cmd[1] = os.path.join(configs.cache_path, ep['fake_name'])
-                logger.debug(options)
-                if not new_loadfile_cmd:
-                    del mpv_cmd[-2]
-                    if insert:
-                        logger.info('playlist insert disabled, require mpv version >= 0.38')
-                        break
-                mpv.command(*mpv_cmd)
-                ep['mpv_cmd'] = mpv_cmd
-            except MPVError as e:
-                # One rejected loadfile (e.g. old mpv refusing the string
-                # options) must not silently drop every remaining episode.
-                logger.error(f'playlist loadfile rejected, skip episode: {basename=} {e}')
-                continue
+                if add_episode(ep, insert) == 'break':
+                    break
             except OSError:
+                # mpv is gone; every further episode would fail the same
+                # way. (BrokenPipeError from a dead connection included.)
                 logger.error('mpv exit: by playlist_add_mpv: except OSError')
                 return {}
+            except Exception as e:
+                # One bad episode -- a rejected loadfile (old mpv refusing
+                # the string options), a rejected chapters-file, malformed
+                # episode data -- must not silently drop the rest of the
+                # playlist. Previously only the loadfile command itself
+                # was guarded; everything around it killed the thread.
+                logger.error(f'playlist add episode failed, skip episode: '
+                             f"{ep.get('basename')!r} {e!r}")
+                continue
 
     # 多版本时 basename 可能与起播版本不同，先按 media_source_id/路径/item_id
     # 定位，再退回 index/basename。定位失败时不要猜第一集：标记错集会把真正
@@ -511,6 +547,13 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
     # 并覆盖起播版的真实进度——那是串版本，不是跳过。所以 IINA 同名冲突
     # 时 plain 键整体废弃、冲突组全部加后缀：两版进度都跳过，真正 safe
     # degrade。不要为了让键能命中而给任何一版保留 plain 键。
+    # 消歧后缀键还必须避开所有集的 base key：后缀键 "T [x]" 若恰等于
+    # 另一集的 plain 标题，那集在 IINA 播时回报 plain "T [x]" 就会命中
+    # 兄弟版的后缀键，照样串版本。所以 IINA 时全部 base key 预占，
+    # 后缀只能落在没人会回报的名字上。非 IINA 靠 force-media-title
+    # 同步改名，后缀键就是回报键，无此问题。
+    # 局限（未真机验证）：同名判定是精确字符串相等；若 IINA 回报标题
+    # 时做大小写/空白归一化，仅差大小写/空白的标题仍可能相撞。
     for _ep in episodes:
         _ep.pop('is_start_file', None)
         _ep.pop('mpv_cmd', None)
@@ -538,6 +581,7 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
                     'plain key abolished, progress of all versions will be skipped, not misattributed')
     _unique_keys = {}
     _used_keys = set()
+    _reserved_base_keys = set(_base_counts) if is_iina else set()
     _assign_order = sorted(range(len(episodes)), key=lambda i: i != start_index)
     for _index in _assign_order:
         _ep = episodes[_index]
@@ -545,7 +589,7 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
         if _key in _used_keys or _key in _iina_colliding:
             _candidate = f'{_key} [{_version_suffix(_ep)}]'
             _n = 2
-            while _candidate in _used_keys:
+            while _candidate in _used_keys or _candidate in _reserved_base_keys:
                 _candidate = f'{_key} [{_version_suffix(_ep)} #{_n}]'
                 _n += 1
             logger.warn(f'playlist: duplicate title disambiguated: {_key!r} -> {_candidate!r}')
@@ -568,14 +612,25 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
     def adding_thread():
         try:
             if configs.raw.getboolean('dev', 'mpv_ipc_playlist_data', fallback=False):
-                mpv.command('script-message', 'etlp-playlist-data', json.dumps(playlist_data, ensure_ascii=False))
+                try:
+                    mpv.command('script-message', 'etlp-playlist-data',
+                                json.dumps(playlist_data, ensure_ascii=False))
+                except Exception as e:
+                    # Optional lua payload: unserializable episode data
+                    # (TypeError) or a rejected script-message must not
+                    # abort adding the playlist itself.
+                    logger.error(f'playlist: etlp-playlist-data failed, adding anyway: {e!r}')
             try:
                 # 太早添加可能会导致播放第一个文件，而不是命令行指定文件。#193
                 # 但暂停起播时 time-pos 可能长时间不变：超时后照样添加
                 # （文件早已加载），而不是让 adding 线程和 redirect 无限等。
+                # bind 阶段的 MPVError（observe 被拒）同等降级；OSError
+                # 说明 mpv 已退出，继续添加无意义，交给外层退出。
                 mpv.wait_for_property('time-pos', timeout=30)
             except TimeoutError:
                 logger.warn('playlist: time-pos did not change in 30s (paused?), adding anyway')
+            except MPVError as e:
+                logger.warn(f'playlist: wait time-pos failed ({e}), adding anyway')
             suf_thread = threading.Thread(target=loop_episodes, args=(suf_list,))
             pre_thread = threading.Thread(target=loop_episodes, args=(reversed(pre_list), True))
             _ = [suf_thread.start(), pre_thread.start()]

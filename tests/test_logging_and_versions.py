@@ -301,5 +301,169 @@ class VersionRangeTest(unittest.TestCase):
         self.assertFalse(match_version_range('4.7.14.1-beta', '4.6.7.0-4.7.14.0'))
 
 
+class FourthReviewLoggingTest(unittest.TestCase):
+    """第四轮审查修复的回归测试（旧代码上应失败）。"""
+
+    def test_masking_bot_plex_userinfo_variants(self):
+        cases = [
+            ('GET https://api.telegram.org/bot123456:AAsecret/sendMessage',
+             'AAsecret'),
+            ('http://plex:32400/:/timeline?X-Plex-Token=plextoken&x=1',
+             'plextoken'),
+            ('http://user:pass@word@example.com/x', 'pass@word'),
+            ('http://user:pa ss@example.com/x', 'pa ss'),
+            ('//user:secretpw@example.com/x', 'secretpw'),
+            ('dl_proxy: user:secretpw@proxy.example:8080', 'secretpw'),
+            ('Authorization: Bearer bearertoken', 'bearertoken'),
+            ('api_key=embykey&x=1', 'embykey'),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                masked = MyLogger.mix_args_str(text)[0]
+                self.assertNotIn(secret, masked)
+
+    def test_stdout_line_buffering_prevents_interleave(self):
+        import io
+        import threading
+        from utils import configs as configs_module
+        stdout = configs_module.Stdout.__new__(configs_module.Stdout)
+        captured = []
+
+        class _LogFile:
+            def write(self, text):
+                captured.append(text)
+
+            def flush(self):
+                pass
+
+        stdout.log_file = _LogFile()
+        stdout._lock = threading.Lock()
+        stdout._buffers = {}
+        old_raw = configs_module.raw_stdout
+        configs_module.raw_stdout = io.StringIO()
+        try:
+            # A 线程先写半行，B 线程写整行，A 再补完：落盘必须
+            # 是两条完整行，不能交错成 AAA BBB。
+            done = threading.Event()
+
+            def writer_a():
+                stdout.write('AAA')
+                done.wait(2)
+                stdout.write('\n')
+
+            thread = threading.Thread(target=writer_a)
+            thread.start()
+            # 等 A 的半行进缓冲（旧实现则已直接落盘）。
+            for _ in range(100):
+                if captured or stdout._buffers:
+                    break
+                threading.Event().wait(0.01)
+            stdout.write('BBB\n')
+            done.set()
+            thread.join(2)
+        finally:
+            configs_module.raw_stdout = old_raw
+        self.assertEqual(captured, ['BBB\n', 'AAA\n'])
+
+    def test_rotating_log_newline_bytes_exact(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'etlp.log')
+            log = RotatingLogFile(path, max_bytes=1000, max_files=3)
+            try:
+                log.write('a\nb\n')
+                self.assertEqual(log.written, 4)
+            finally:
+                log.close()
+            with open(path, 'rb') as file:
+                self.assertEqual(file.read(), b'a\nb\n')
+
+    def test_real_file_close_flushes_without_duplicate(self):
+        # wrapper 的 close 真关真实文件（flush 残余缓冲），验证
+        # flush 失败后不整条重写、真实 close 语义下也不重复。
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'etlp.log')
+            log = RotatingLogFile(path, max_bytes=1000, max_files=3)
+            try:
+                real_file = log.file
+
+                class FlushFailsRealClose:
+                    def __init__(self, real):
+                        self.real = real
+                        self.closed = False
+
+                    def write(self, text):
+                        return self.real.write(text)  # 只进缓冲
+
+                    def flush(self):
+                        raise OSError('disk full')
+
+                    def close(self):
+                        self.closed = True
+                        self.real.close()  # 真实 close 会 flush 残余
+
+                log.file = FlushFailsRealClose(real_file)
+                log.write('only-once\n')
+                log.write('next-line\n')
+            finally:
+                log.close()
+            with open(path, encoding='utf-8') as file:
+                content = file.read()
+            self.assertEqual(content.count('only-once'), 1)
+            self.assertEqual(content.count('next-line'), 1)
+
+    def test_logger_level_follows_configs_update(self):
+        from utils.configs import LOG_LEVELS
+        logger = MyLogger()
+        old_level = configs.log_level
+        try:
+            configs.log_level = LOG_LEVELS['ERROR']
+            self.assertEqual(logger.level, LOG_LEVELS['ERROR'])
+            configs.log_level = LOG_LEVELS['DEBUG']
+            self.assertEqual(logger.level, LOG_LEVELS['DEBUG'])
+        finally:
+            configs.log_level = old_level
+
+    def test_configs_update_refreshes_log_level(self):
+        from utils.configs import LOG_LEVELS
+        old = (configs.path, configs.raw, configs.log_level,
+               configs.sys_proxy, configs.dl_proxy, configs.script_proxy,
+               configs.player_proxy)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'test.ini')
+            with open(path, 'w', encoding='utf-8') as file:
+                file.write('[dev]\nlog_level = DEBUG\n'
+                           'use_system_proxy = no\n')
+            try:
+                configs.path = path
+                configs.update()
+                self.assertEqual(configs.log_level, LOG_LEVELS['DEBUG'])
+            finally:
+                (configs.path, configs.raw, configs.log_level,
+                 configs.sys_proxy, configs.dl_proxy,
+                 configs.script_proxy, configs.player_proxy) = old
+
+    def test_system_proxy_print_is_masked(self):
+        import io
+        from contextlib import redirect_stdout
+        from utils.configs import Configs
+        fake = object.__new__(Configs)
+        raw = ConfigParser()
+        raw.read_dict({'dev': {'use_system_proxy': 'yes'}})
+        fake.raw = raw
+        output = io.StringIO()
+        with mock.patch('urllib.request.getproxies', return_value={
+                'http': 'http://user:secretpw@proxy.example:8080'}), \
+                redirect_stdout(output):
+            proxy = fake._get_sys_proxy()
+        self.assertEqual(proxy, 'user:secretpw@proxy.example:8080')
+        self.assertNotIn('secretpw', output.getvalue())
+
+    def test_fork_restart_replaces_log_queue(self):
+        old_queue = MyLogger._log_queue
+        MyLogger._restart_after_fork()
+        self.assertIsNot(MyLogger._log_queue, old_queue)
+        self.assertTrue(MyLogger._printer_started)
+
+
 if __name__ == '__main__':
     unittest.main()
