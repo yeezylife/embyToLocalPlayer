@@ -252,6 +252,18 @@ def locate_current_index(episodes, data):
                  if ep.get('basename') == data.get('basename')), None)
 
 
+def is_pre_start_episode(episodes, ep_index):
+    """Whether the episode at ``ep_index`` was inserted before the start file.
+
+    ``playlist_add_mpv`` inserts the episodes before the start file at the head
+    of the mpv playlist, so their successor in ``episodes`` is not the next item
+    mpv will play. When the playing episode was not located there is no marker:
+    the playlist is appended from its first entry, so nothing precedes the start.
+    """
+    start_index = next((i for i, ep in enumerate(episodes) if ep.get('is_start_file')), None)
+    return start_index is not None and ep_index < start_index
+
+
 def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
     playlist_data = {}
     if not mpv:

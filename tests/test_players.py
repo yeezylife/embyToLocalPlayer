@@ -6,7 +6,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from utils.players import init_player_instance, locate_current_index, playlist_add_mpv  # noqa: E402
+from utils.players import (  # noqa: E402
+    init_player_instance, is_pre_start_episode, locate_current_index, playlist_add_mpv)
 
 
 def episode(item_id, basename, index=None, path='', parent=None):
@@ -20,7 +21,9 @@ class LocateCurrentTest(unittest.TestCase):
         episodes = [episode('100', 'S01E01.VCB.mkv', 1),
                     episode('101', 'S01E02.VCB.mkv', 2),
                     episode('102', 'S01E03.VCB.mkv', 3)]
-        current = episode('101', 'S01E02.Baha.mkv', 2)
+        # No index to fall back on: only the item id can locate the playing
+        # episode when its version-specific name differs.
+        current = episode('101', 'S01E02.Baha.mkv')
         for ep in episodes + [current]:
             ep.pop('media_source_id')
         self.assertEqual(locate_current_index(episodes, current), 1)
@@ -39,7 +42,9 @@ class LocateCurrentTest(unittest.TestCase):
         episodes = [episode('205', 'S02E05.mkv', 5, parent=2),
                     episode('105', 'S01E05.mkv', 5, parent=1),
                     episode('103', 'S01E03.mkv', 3, parent=1)]
-        current = episode('105', 'S01E05.mkv', 5, parent=1)
+        # Index 5 is ambiguous and the playing name differs, so only item_id
+        # can pick the right season.
+        current = episode('105', 'S01E05.Baha.mkv', 5, parent=1)
         for ep in episodes + [current]:
             ep.pop('media_source_id')
         self.assertEqual(locate_current_index(episodes, current), 1)
@@ -73,15 +78,39 @@ class LocateCurrentTest(unittest.TestCase):
                    'file_path': '/m/S01E01.720p.mkv'}
         self.assertEqual(locate_current_index(episodes, current), 1)
 
-    def test_file_path_wins_when_media_source_id_missing(self):
-        # Without a media source id, the path is the next key that can tell
-        # two siblings sharing the episode id apart.
+    def test_version_priority_is_media_source_then_path_then_item_id(self):
+        # Both siblings share the episode id; in each case a lower-priority
+        # hint would select the 1080p version, while the expected match is 720p.
         episodes = [episode('100', 'S01E01.1080p.mkv', 1, '/m/S01E01.1080p.mkv', parent=1),
                     episode('100', 'S01E01.720p.mkv', 1, '/m/S01E01.720p.mkv', parent=1)]
-        for ep in episodes:
-            ep.pop('media_source_id')
-        current = {'item_id': '100', 'file_path': '/m/S01E01.720p.mkv'}
-        self.assertEqual(locate_current_index(episodes, current), 1)
+        episodes[1]['media_source_id'] = 'src-720'
+        cases = (
+            # The playing media source wins over a stale path to its sibling.
+            ({'item_id': '100', 'media_source_id': 'src-720',
+              'file_path': '/m/S01E01.1080p.mkv'}, 1),
+            # Without a media source id, the path is the next discriminator.
+            ({'item_id': '100', 'file_path': '/m/S01E01.720p.mkv'}, 1),
+        )
+        for data, expected in cases:
+            with self.subTest(data=data):
+                self.assertEqual(locate_current_index(episodes, data), expected)
+
+
+class PreStartEpisodeTest(unittest.TestCase):
+    def test_missing_start_marker_has_no_pre_start_episodes(self):
+        # Locating failed: playlist_add_mpv appends the list from its first
+        # episode, so nothing can precede the start file.
+        episodes = [{'basename': 'S01E01.mkv'}, {'basename': 'S01E02.mkv'}]
+        self.assertFalse(is_pre_start_episode(episodes, 1))
+
+    def test_only_episodes_inserted_before_the_start_file_match(self):
+        episodes = [{'basename': 'S01E01.mkv'}, {'basename': 'S01E02.mkv'},
+                    {'basename': 'S01E03.mkv', 'is_start_file': True},
+                    {'basename': 'S01E04.mkv'}]
+        self.assertTrue(is_pre_start_episode(episodes, 0))
+        self.assertTrue(is_pre_start_episode(episodes, 1))
+        self.assertFalse(is_pre_start_episode(episodes, 2))
+        self.assertFalse(is_pre_start_episode(episodes, 3))
 
 
 class _FakeMpv:

@@ -136,8 +136,9 @@ class NetToolsTest(unittest.TestCase):
                 pass
 
         for status, method, body, keeps_content_type in (
-                (302, 'GET', None, False), (303, 'GET', None, False),
-                (307, 'POST', payload, True), (308, 'POST', payload, True)):
+                (301, 'GET', None, False), (302, 'GET', None, False),
+                (303, 'GET', None, False), (307, 'POST', payload, True),
+                (308, 'POST', payload, True)):
             with self.subTest(status=status):
                 with mock.patch.object(net_tools, '_take_http_connection',
                                        return_value=_Conn(status)):

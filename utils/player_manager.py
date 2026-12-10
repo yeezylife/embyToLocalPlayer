@@ -9,7 +9,8 @@ from utils.downloader import Downloader
 from utils.emby_api_thin import EmbyApiThin, LocalTalk
 from utils.net_tools import (get_redirect_url, update_server_playback_progress, sync_third_party_for_eps,
                              check_miss_runtime_start_sec)
-from utils.players import start_player_func_dict, playlist_func_dict, stop_sec_func_dict, prefetch_data
+from utils.players import (start_player_func_dict, playlist_func_dict, stop_sec_func_dict, prefetch_data,
+                           is_pre_start_episode)
 from utils.tools import activate_window_by_pid
 
 logger = MyLogger()
@@ -317,8 +318,6 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             # 字典目前保持插入顺序
             # playlist_data 条目数量可能大于实际数量。(目前 mpv 不会)
             list_playlist_data = list(self.playlist_data.values())
-            start_file_index = next(
-                (i for i, e in enumerate(list_playlist_data) if e.get('is_start_file')), None)
             for key, stop_sec in stop_sec_dict.copy().items():
                 ep = self.playlist_data.get(key)
                 if not ep:
@@ -331,12 +330,12 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                     continue
                 if ep == list_playlist_data[-1]:
                     break
-                next_ep_index = list_playlist_data.index(ep) + 1
-                # 无起播标记（定位失败）时列表从头播放，不存在起播前追加的集。
-                if start_file_index is not None and next_ep_index <= start_file_index:
-                    logger.info(f'redirect_next_ep: not support pre ep, skip {next_ep_index}')
+                ep_index = list_playlist_data.index(ep)
+                if is_pre_start_episode(list_playlist_data, ep_index):
+                    logger.info(f'redirect_next_ep: not support pre ep, skip {ep_index + 1}')
                     done_list.append(key)
                     continue
+                next_ep_index = ep_index + 1
                 next_ep_key = list(self.playlist_data.keys())[next_ep_index]
                 next_ep = list_playlist_data[next_ep_index]
                 try:
