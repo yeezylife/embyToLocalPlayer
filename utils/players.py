@@ -1,5 +1,7 @@
 import base64
+import hashlib
 import json
+import math
 import os.path
 import platform
 import re
@@ -19,6 +21,7 @@ from utils.version_filter import paths_equal
 logger = MyLogger()
 prefetch_data = dict(on=True, stop_sec_dict={}, done_list=[])
 pipe_port_stack = list(reversed(range(25)))
+_pipe_port_lock = threading.Lock()
 
 
 class MpvPersonal:
@@ -54,10 +57,38 @@ class MpvPersonal:
 
 def get_pipe_or_port_str(get_pipe=False):
     pipe_port = 'pipe_name' if get_pipe else 58423
-    num = pipe_port_stack.pop()
-    pipe_port_stack.insert(0, num)
+    # Player starts can race on threads; pop/insert is not atomic
+    # and two starts could draw the same pipe/port.
+    with _pipe_port_lock:
+        num = pipe_port_stack.pop()
+        pipe_port_stack.insert(0, num)
     pipe_port = pipe_port + num if isinstance(pipe_port, int) else pipe_port + chr(65 + num)
     return str(pipe_port)
+
+
+def _safe_activate_window(pid, **kwargs):
+    """Window activation is garnish: its failure must not lose a
+    player that already started (handle, playlist, progress)."""
+    try:
+        activate_window_by_pid(pid, **kwargs)
+    except Exception as e:
+        logger.error(f'activate window failed, continuing: {pid=} {e!r}')
+
+
+def _safe_on_event(mpv, event_name, func):
+    """Register an event handler, degrading like other garnish.
+
+    A bind failure after the player started used to propagate and
+    lose the mpv handle entirely (no playlist/progress); the
+    handler is optional, playback tracking is not.
+    """
+    try:
+        mpv.on_event(event_name)(func)
+        return True
+    except Exception as e:
+        logger.error(f'mpv on_event {event_name!r} failed, continuing '
+                     f'without it: {e!r}')
+        return False
 
 
 # 起播时尽快连上播放器，失败再退避重试。语义（deadline 为总预算，默认 12s）：
@@ -97,7 +128,27 @@ _MPV_INIT_ATTEMPT_BUDGET = 14.0
 _MPV_INIT_TIMEOUT = 2 * _MPV_INIT_ATTEMPT_BUDGET + 1.0
 
 
+def _validate_init_budget(value, name):
+    """Numeric budget or a clean error; inf stays indefinite.
+
+    timeout=nan used to make every deadline comparison False and
+    retry forever; a huge int overflowed monotonic arithmetic.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f'{name} must be a number, not {type(value).__name__}')
+    try:
+        value = float(value)
+    except OverflowError:
+        return math.inf
+    if math.isnan(value):
+        raise ValueError(f'{name} must not be nan')
+    return value
+
+
 def init_player_instance(function, timeout=_PLAYER_INIT_TIMEOUT, attempt_budget=None, **kwargs):
+    timeout = _validate_init_budget(timeout, 'timeout')
+    if attempt_budget is not None:
+        attempt_budget = _validate_init_budget(attempt_budget, 'attempt_budget')
     if attempt_budget is not None and timeout < 2 * attempt_budget + 0.15:
         # Misconfiguration: a worst-case slow first attempt (bound)
         # plus the initial delay leaves less than bound+delay, so the
@@ -179,7 +230,18 @@ def _init_mpv_checked(**kwargs):
                 mpv.command('get_property', 'mpv-version', timeout=1)
             except TimeoutError:
                 alive = mpv.is_alive()
-    except Exception as e:
+    except BaseException as e:
+        if not isinstance(e, Exception):
+            # Ctrl-C/SystemExit from the probe: terminate must still
+            # run (nobody else owns this handle), then the original
+            # BaseException propagates -- it is not a retryable
+            # connection failure.
+            try:
+                mpv.terminate()
+            except BaseException as terminate_error:
+                logger.error('mpv terminate after interrupted init check '
+                             f'raised: {terminate_error!r}')
+            raise
         alive = False
         probe_error = e
     else:
@@ -236,7 +298,8 @@ def _parse_intro_start(raw):
         return None
     try:
         seconds = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # float(10**10000) raises OverflowError, not ValueError.
         return None
     return seconds if 0 < seconds < 86400 else None
 
@@ -302,7 +365,7 @@ def mpv_player_start(cmd, start_sec=None, sub_file=None, media_title=None, get_s
     cmd = ['--mpv-' + i.replace('--', '', 1) if is_darwin and is_iina and i.startswith('--') else i for i in cmd]
     logger.info(f'{cmd[:2]}\nargs={cmd[2:]}')
     player = subprocess.Popen(cmd, env=os.environ)
-    activate_window_by_pid(player.pid)
+    _safe_activate_window(player.pid)
 
     mpv = init_player_instance(_init_mpv_checked, timeout=_MPV_INIT_TIMEOUT,
                                attempt_budget=_MPV_INIT_ATTEMPT_BUDGET,
@@ -322,7 +385,6 @@ def mpv_player_start(cmd, start_sec=None, sub_file=None, media_title=None, get_s
         event_name = 'file-loaded'
         _mpv_optional_command(mpv, 'set_property', 'chapter-list', chapter_list)  # 'file-loaded' 事件在起播快时会失效，此时本行则生效。
 
-        @mpv.on_event(event_name)
         def fist_ep_intro_adder(_event_data):
             try:
                 has_chapters = mpv.command('get_property', 'chapter-list', timeout=5)
@@ -337,7 +399,8 @@ def mpv_player_start(cmd, start_sec=None, sub_file=None, media_title=None, get_s
             except Exception as e:
                 logger.error(f'add opening scene chapters failed: {e!r}')
 
-    @mpv.on_event('client-message')
+        _safe_on_event(mpv, event_name, fist_ep_intro_adder)
+
     def cache_intro_start(msg):
         # Same hardening as fist_ep_intro_adder: a malformed
         # client-message (missing args, non-numeric/overflow value
@@ -357,6 +420,7 @@ def mpv_player_start(cmd, start_sec=None, sub_file=None, media_title=None, get_s
         except Exception as e:
             logger.error(f'cache_intro_start failed: {e!r}')
 
+    _safe_on_event(mpv, 'client-message', cache_intro_start)
     if intro_cached:
         _mpv_optional_command(mpv, 'script-message', 'etlp-intro-cached', intro_cached)
     if not get_stop_sec:
@@ -381,7 +445,8 @@ END=9999
 title=Main
 '''
     _tmp = os.path.join(configs.cwd, '.tmp')
-    chap_path = os.path.join(_tmp, f'{file_name}-chapters.txt')
+    safe_name = str(file_name).replace('/', '_').replace('\\', '_')
+    chap_path = os.path.join(_tmp, f'{safe_name}-chapters.txt')
     if not os.path.exists(_tmp):
         os.mkdir(_tmp)
     with open(chap_path, 'w', encoding='utf-8') as f:
@@ -404,6 +469,10 @@ def identity_key(value):
     if isinstance(value, int):
         return ('num', value)
     if isinstance(value, float):
+        if not math.isfinite(value):
+            # nan/inf are "no id": repr-keying them made
+            # identity_key(nan) == identity_key('nan') (same inf).
+            return None
         return ('num', int(value)) if value.is_integer() else ('str', repr(value))
     if not isinstance(value, str):
         return None  # list/dict/etc. are "no id", not str(value)
@@ -451,6 +520,15 @@ def locate_current_index(episodes, data):
     different representations (drive letter vs mount path), so a path
     mismatch is not positive evidence. Partial data -- the playing entry
     missing a field its siblings have -- must not seal it off either.
+
+    A strong field matching several entries (two versions sharing an
+    ``item_id``, or a duplicated ``media_source_id``) is ambiguous, not
+    a first-match win: the matched subset is narrowed by basename /
+    path / parent-directory / the other id fields, and only a unique
+    survivor is returned. Still ambiguous returns ``None`` -- the
+    safe degrade (no episode marked as start file, progress not
+    swapped between versions), consistent with the ambiguous
+    basename fallback below.
     """
     def matches(field, ep_value, wanted):
         if field == 'file_path':
@@ -472,21 +550,82 @@ def locate_current_index(episodes, data):
 
     if not isinstance(data, dict) or not isinstance(episodes, (list, tuple)):
         return None
+
+    def _path_parts(value):
+        if not isinstance(value, str) or not value.strip():
+            return '', ''
+        parts = [part for part in value.replace('\\', '/').split('/')
+                 if part not in ('', '.')]
+        if not parts:
+            return '', ''
+        return parts[-1], parts[-2] if len(parts) > 1 else ''
+
+    def disambiguate(indices):
+        """Unique survivor of an ambiguous strong match, or None."""
+        wanted_base = data.get('basename')
+        if not (isinstance(wanted_base, str) and wanted_base.strip()):
+            wanted_base = _path_parts(data.get('file_path'))[0] or \
+                _path_parts(data.get('media_path'))[0]
+        wanted_parent = _path_parts(data.get('file_path'))[1] or \
+            _path_parts(data.get('media_path'))[1]
+        discriminators = []
+        if wanted_base:
+            discriminators.append(lambda ep: wanted_base in (
+                field_of(ep, 'basename'),
+                _path_parts(field_of(ep, 'file_path'))[0],
+                _path_parts(field_of(ep, 'media_path'))[0]))
+        for field in ('file_path', 'media_path'):
+            if present(data.get(field), field):
+                discriminators.append(
+                    lambda ep, f=field: paths_equal(field_of(ep, f),
+                                                    data.get(field)))
+        if wanted_parent:
+            discriminators.append(lambda ep: wanted_parent in (
+                _path_parts(field_of(ep, 'file_path'))[1],
+                _path_parts(field_of(ep, 'media_path'))[1]))
+        for field in ('media_source_id', 'item_id'):
+            if present(data.get(field), field):
+                discriminators.append(
+                    lambda ep, f=field: matches(f, field_of(ep, f),
+                                                data.get(field)))
+        for discriminator in discriminators:
+            found = [i for i in indices if discriminator(episodes[i])]
+            if len(found) == 1:
+                return found[0]
+            if found:
+                indices = found
+        return None
+
     conclusively_absent = False
+    ambiguous = None
     for field in ('media_source_id', 'file_path', 'item_id'):
         wanted = data.get(field)
         if not present(wanted, field):
             continue
         present_everywhere = bool(episodes)
+        found = []
         for i, ep in enumerate(episodes):
             value = field_of(ep, field)
             if not present(value, field):
                 present_everywhere = False
                 continue
             if matches(field, value, wanted):
-                return i
-        if field != 'file_path':
-            conclusively_absent = conclusively_absent or present_everywhere
+                found.append(i)
+        if len(found) == 1:
+            return found[0]
+        if len(found) > 1:
+            survivor = disambiguate(found)
+            if survivor is not None:
+                return survivor
+            ambiguous = found
+            continue
+        if field != 'file_path' and present_everywhere:
+            conclusively_absent = True
+    if ambiguous is not None:
+        # Strong identity matched several versions and no
+        # discriminator separated them; a weak index/basename
+        # candidate outside the subset must not override that.
+        return None
     if conclusively_absent:
         return None
 
@@ -550,6 +689,127 @@ def is_pre_start_episode(episodes, ep_index):
     return start_index is not None and ep_index < start_index
 
 
+def _normalize_limit(limit, default=10):
+    """Episode-count limit: malformed -> default, negative -> 0.
+
+    int(inf) raises OverflowError (uncaught before); a huge int is
+    capped so slicing/arithmetic stay sane.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError, OverflowError):
+            logger.error(f'playlist: bad limit {limit!r}, using {default}')
+            limit = default
+    return min(max(limit, 0), 100000)
+
+
+def _materialize_episodes(raw_episodes):
+    """List from any iterable, keeping episodes yielded before a failure.
+
+    A str/bytes/dict is one malformed value, not a list of episodes.
+    A BaseException (Ctrl-C) midway keeps the yielded episodes like
+    an ordinary failure does, instead of losing them; with nothing
+    yielded it propagates, so an interrupt is never swallowed whole.
+    """
+    if isinstance(raw_episodes, (str, bytes, dict)):
+        logger.error(f'playlist: episodes not a list {type(raw_episodes).__name__}')
+        return []
+    materialized = []
+    try:
+        for _ep in raw_episodes:
+            materialized.append(_ep)
+    except BaseException as e:
+        if not materialized and not isinstance(e, Exception):
+            raise
+        logger.error(f'playlist: episodes iterable failed after '
+                     f'{len(materialized)} items: {e!r}')
+    return materialized
+
+
+def _version_suffix(ep):
+    raw_path = ep.get('file_path') or ep.get('media_path') \
+        if isinstance(ep, dict) else None
+    path = raw_path.replace('\\', '/').rstrip('/') \
+        if isinstance(raw_path, str) else ''
+    parent = path.rsplit('/', 2)[-2] if '/' in path else ''
+    if parent:
+        return parent
+    source = ep.get('media_source_id') if isinstance(ep, dict) else None
+    return str(source or 'alt')[-6:]
+
+
+def _disambiguated_keys(episodes, base_keys):
+    """Playlist keys with duplicate base keys abolished, IINA-style.
+
+    Players that report only a basename/title cannot tell same-name
+    versions apart: keeping the plain key for one version would
+    attribute the other's progress to it. Duplicate groups all get
+    suffixed keys (which the player never reports, so progress is
+    skipped, not swapped); suffixes also avoid every base key, so a
+    plain report cannot hit a sibling's suffixed key either.
+    """
+    counts = {}
+    for key in base_keys:
+        counts[key] = counts.get(key, 0) + 1
+    colliding = {key for key, count in counts.items() if count > 1}
+    if colliding:
+        logger.warn(f'playlist: duplicate keys {colliding!r}: plain key '
+                    'abolished, progress of all versions will be '
+                    'skipped, not misattributed')
+    reserved = set(counts)
+    used = set()
+    keys = []
+    for ep, base in zip(episodes, base_keys):
+        key = base
+        if key in used or key in colliding:
+            candidate = f'{base} [{_version_suffix(ep)}]'
+            n = 2
+            while candidate in used or candidate in reserved:
+                candidate = f'{base} [{_version_suffix(ep)} #{n}]'
+                n += 1
+            key = candidate
+        used.add(key)
+        keys.append(key)
+    return keys
+
+
+def _locate_for_sibling_playlist(episodes, data):
+    """Current-episode index for vlc/mpc/pot, or None.
+
+    Exact media_path first (the stream URL the player was started
+    with), then the shared identity locate (which disambiguates
+    same-basename versions instead of skipping every one of them).
+    """
+    media_path = data.get('media_path') if isinstance(data, dict) else None
+    if isinstance(media_path, str) and media_path:
+        found = [i for i, ep in enumerate(episodes)
+                 if isinstance(ep, dict) and ep.get('media_path') == media_path]
+        if len(found) == 1:
+            return found[0]
+    return locate_current_index(episodes, data)
+
+
+def _sibling_append_flags(episodes, data, fallback_indices):
+    """Which episodes to append after the playing one (vlc/mpc/pot).
+
+    Located current episode: append everything after it, including
+    a same-basename sibling version (previously every same-basename
+    episode was skipped as "current"). Not located: keep the old
+    basename fallback -- append after the first basename match,
+    skipping the other matches, since which of them is playing is
+    unknown and appending it would duplicate the current episode.
+    """
+    cur_index = _locate_for_sibling_playlist(episodes, data)
+    if cur_index is not None:
+        return [i > cur_index for i in range(len(episodes))]
+    if not fallback_indices:
+        return [False] * len(episodes)
+    first = min(fallback_indices)
+    return [i > first and i not in fallback_indices
+            for i in range(len(episodes))]
+
+
 def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
     playlist_data = {}
     if not mpv:
@@ -563,31 +823,12 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
     mount_disk_mode = data['mount_disk_mode']
     # Limit is a count of episodes each side; normalize malformed
     # values instead of slicing with them (limit=-1 used to load all
-    # but the last, None/2.5/'2' crashed synchronously).
-    if isinstance(limit, bool) or not isinstance(limit, int):
-        try:
-            limit = int(limit)
-        except (TypeError, ValueError):
-            logger.error(f'playlist: bad limit {limit!r}, using 10')
-            limit = 10
-    limit = max(limit, 0)
+    # but the last, None/2.5/'2' crashed synchronously, inf raised
+    # OverflowError).
+    limit = _normalize_limit(limit)
     # Materialize any iterable (a generator used to fail the
     # list/tuple isinstance check and silently drop the whole list).
-    # Keep episodes already yielded if the iterable fails midway,
-    # whatever the exception type; a str/bytes/dict is one malformed
-    # value, not a list of episodes.
-    if isinstance(raw_episodes, (str, bytes, dict)):
-        logger.error(f'playlist: episodes not a list {type(raw_episodes).__name__}')
-        raw_episodes = []
-    else:
-        materialized = []
-        try:
-            for _ep in raw_episodes:
-                materialized.append(_ep)
-        except Exception as e:
-            logger.error(f'playlist: episodes iterable failed after '
-                         f'{len(materialized)} items: {e!r}')
-        raw_episodes = materialized
+    raw_episodes = _materialize_episodes(raw_episodes)
     # Locate on the raw list first: if the playing episode itself is
     # the malformed one sanitize drops, locating only the survivors
     # would mis-mark the next episode as the start file (never
@@ -646,23 +887,41 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
     # https://github.com/mpv-player/mpv/commit/c678033
     new_loadfile_cmd = False
     if not is_iina:
+        # Unknown capability assumes new, like the deliberate
+        # timeout case: assuming old silently drops every pre
+        # episode (insert unsupported). Only positive evidence of
+        # old mpv keeps the old path: command-list unavailable
+        # (property unavailable -> None) or a well-formed list whose
+        # loadfile has no index arg. An MPVError/malformed reply is
+        # not that evidence -- mpv >= 0.38 (2024) supports insert-at,
+        # and a genuinely old mpv rejecting new-style loadfile does
+        # so per-episode with a logged error, not a silent drop.
         try:
-            for c in mpv.command('get_property', 'command-list', timeout=5) or []:
-                if isinstance(c, dict) and c.get('name') == 'loadfile':
-                    for a in c.get('args') or []:
-                        if isinstance(a, dict) and a.get('name') == 'index':
-                            new_loadfile_cmd = True
-        except TimeoutError:
-            # Busy-but-alive mpv: assuming old loadfile silently drops
-            # every pre episode (insert unsupported) while appends go
-            # old-style. mpv >= 0.38 (2024) supports insert-at; assume
-            # new and let a genuinely old mpv reject per-episode with
-            # a logged error instead of a silent drop.
-            logger.warn('playlist: command-list timed out, assuming '
+            command_list = mpv.command('get_property', 'command-list', timeout=5)
+        except Exception as e:
+            logger.warn(f'playlist: command-list failed ({e!r}), assuming '
                         'new loadfile command')
             new_loadfile_cmd = True
-        except Exception:
-            pass
+        else:
+            if command_list is None:
+                pass  # property unavailable: genuinely old mpv
+            elif not isinstance(command_list, (list, tuple)):
+                logger.warn('playlist: command-list malformed, assuming '
+                            'new loadfile command')
+                new_loadfile_cmd = True
+            else:
+                loadfile = next((c for c in command_list
+                                 if isinstance(c, dict)
+                                 and c.get('name') == 'loadfile'), None)
+                if loadfile is None or not isinstance(loadfile.get('args'),
+                                                      (list, tuple)):
+                    logger.warn('playlist: command-list has no usable '
+                                'loadfile entry, assuming new loadfile')
+                    new_loadfile_cmd = True
+                else:
+                    new_loadfile_cmd = any(
+                        isinstance(a, dict) and a.get('name') == 'index'
+                        for a in loadfile['args'])
 
     gui_without_confirm = data.get('gui_without_confirm')
 
@@ -674,8 +933,15 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
         the adding thread and drop every remaining episode.
         """
         try:
+            # Same-basename versions must not overwrite each other's
+            # chapters file before playback reaches them.
+            identity = '|'.join(str(ep.get(field) or '') for field in
+                                ('file_path', 'media_path',
+                                 'media_source_id', 'item_id'))
+            suffix = hashlib.sha1(identity.encode('utf-8')).hexdigest()[:8]
             return mpv_intro_chapters_maker(
-                start=ep['intro_start'], end=ep['intro_end'], file_name=basename)
+                start=ep['intro_start'], end=ep['intro_end'],
+                file_name=f'{basename}-{suffix}')
         except Exception as e:
             logger.error(f'playlist intro chapters failed, play without: {basename=} {e}')
             return ''
@@ -700,7 +966,7 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
 
         sub_file = ep.get('sub_file')
         main_ep_sub = data.get('sub_file', '')
-        rotate_sub = bool(sub_file and main_ep_sub and not getattr(mpv, 'is_mpvnet'))
+        rotate_sub = bool(sub_file and main_ep_sub and not getattr(mpv, 'is_mpvnet', False))
         chap_path = make_chapters(ep, basename) if ep.get('intro_end') else ''
 
         # 新版 loadfile 接受字典形式的 options，标题里有逗号/引号也不会被拆坏。
@@ -919,10 +1185,43 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
                 logger.warn('playlist: time-pos did not change in 30s (paused?), adding anyway')
             except MPVError as e:
                 logger.warn(f'playlist: wait time-pos failed ({e}), adding anyway')
-            suf_thread = threading.Thread(target=loop_episodes, args=(suf_list,))
-            pre_thread = threading.Thread(target=loop_episodes, args=(reversed(pre_list), True))
-            _ = [suf_thread.start(), pre_thread.start()]
-            _ = [suf_thread.join(), pre_thread.join()]
+            # Thread construction/start can fail under resource
+            # pressure. Run that side synchronously instead: exiting
+            # here would set _mpv_cmd_final on every episode while
+            # the other side is still loadfile-ing, etlp-playlist-done
+            # would never be sent, and redirect would permanently
+            # skip not-yet-added episodes. adding_thread only exits
+            # (and sets final flags) after both sides really finish.
+            started = []
+
+            def run_side(eps, insert=False):
+                try:
+                    thread = threading.Thread(
+                        target=loop_episodes, args=(eps, insert))
+                    thread.start()
+                except Exception as e:
+                    logger.error(f'playlist: adding thread failed to '
+                                 f'start ({e!r}), adding synchronously')
+                    loop_episodes(eps, insert)
+                else:
+                    started.append(thread)
+
+            pending = None
+            for _eps, _insert in ((suf_list, False),
+                                  (reversed(pre_list), True)):
+                try:
+                    run_side(_eps, _insert)
+                except BaseException as e:
+                    if pending is None:
+                        pending = e
+            for thread in started:
+                try:
+                    thread.join()
+                except BaseException as e:
+                    if pending is None:
+                        pending = e
+            if pending is not None:
+                raise pending
             mpv.command('script-message', 'etlp-playlist-done', timeout=5)
         except (OSError, MPVError):
             logger.info('mpv adding_thread OSError/MPVError found, exit')
@@ -932,7 +1231,19 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
             for _ep in episodes:
                 _ep['_mpv_cmd_final'] = True
 
-    threading.Thread(target=adding_thread, daemon=True).start()
+    try:
+        threading.Thread(target=adding_thread, daemon=True).start()
+    except Exception as e:
+        # Same sync fallback as the inner sides: playlist_data must
+        # still be returned and _mpv_cmd_final must still be set
+        # (adding_thread's finally), not lost with the RuntimeError.
+        logger.error(f'playlist: adding thread failed to start ({e!r}), '
+                     'adding synchronously')
+        try:
+            adding_thread()
+        except Exception as sync_error:
+            logger.error(f'playlist: synchronous adding failed: '
+                         f'{sync_error!r}')
     # loop_episodes -> ep['mpv_cmd'] = mpv_cmd 貌似没被多线程运行影响
     return playlist_data
 
@@ -949,75 +1260,186 @@ def stop_sec_mpv(mpv: MPV, stop_sec_only=True, **_):
     chapter_skipped = []
     intro_settings = configs.ini_str_split('dev', 'skip_intro', fallback='') or [None] * 6
     dura_start, dura_end, jitter_sec, limit_start, limit_end, *intro_titles = intro_settings
+    # Parse the skip-intro settings once: malformed values disable
+    # chapter skipping instead of ending progress tracking on the
+    # first poll that reaches the conversion.
+    intro_conf = None
+    if dura_start:
+        try:
+            intro_conf = (int(dura_start), int(dura_end), int(jitter_sec),
+                          int(limit_start) / 100, int(limit_end) / 100,
+                          [str(_).lower() for _ in intro_titles if _])
+        except (TypeError, ValueError, OverflowError) as e:
+            logger.error(f'skip_intro settings malformed, chapter skip '
+                         f'disabled: {e!r}')
 
-    @mpv.on_event('file-loaded')
+    def _valid_sec(value):
+        return (isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value) and value >= 0)
+
     def chapters_info_gen(_event_data):
-        chapters_dict.clear()
-        # 顺便获取判断 strm 是否播放完成所需的 total_sec 数据。
-        # 若视频秒加载，会没这个事件，导致首集数据获取失败，不过 strm 一般没这么快加载，先不管。
-        if total_sec := mpv.command('get_property', 'duration', timeout=5):
+        # Guarded: a timeout/MPVError here used to raise into the
+        # event handler, and a None media-title lost total_sec (and
+        # raised TypeError on the .strm check).
+        try:
+            chapters_dict.clear()
+            # 顺便获取判断 strm 是否播放完成所需的 total_sec 数据。
+            # 若视频秒加载，会没这个事件，导致首集数据获取失败，不过 strm 一般没这么快加载，先不管。
+            total_sec = mpv.command('get_property', 'duration', timeout=5)
+            if not _valid_sec(total_sec) or not total_sec:
+                return
             _t = mpv.command('get_property', 'media-title', timeout=5)
+            if not isinstance(_t, str) or not _t:
+                logger.error(f'chapters_info_gen: bad media-title {_t!r}, '
+                             'total_sec not recorded')
+                return
             name_total_sec_dict[_t] = total_sec
             if '.strm' in _t:
                 logger.info(f'mpv: get strm file {total_sec=}')
+        except Exception as e:
+            logger.error(f'chapters_info_gen failed, continuing: {e!r}')
 
+    _safe_on_event(mpv, 'file-loaded', chapters_info_gen)
+
+    def _player_dead():
+        is_alive = getattr(mpv, 'is_alive', None)
+        if not callable(is_alive):
+            return False
+        try:
+            return not is_alive()
+        except Exception:
+            return False
+
+    def _finish():
+        result = int(stop_sec) if _valid_sec(stop_sec) and stop_sec else None
+        logger.info(f'mpv exit, return stop sec, stop_sec={result}')
+        return result if stop_sec_only else (name_stop_sec_dict,
+                                              name_total_sec_dict)
+
+    # A bounded timeout / transient MPVError is not player death:
+    # one 10s time-pos timeout on a busy mpv used to end tracking
+    # (and prefetch) permanently. Retry a bounded number of
+    # consecutive core-poll failures; real death (connection
+    # closed/BrokenPipe/EOF/quit -> OSError, or is_alive() False)
+    # still exits immediately.
+    transient_failures = 0
+    max_transient_failures = 10
     while True:
         try:
             media_title = mpv.command('get_property', 'media-title', timeout=10)
             tmp_sec = mpv.command('get_property', 'time-pos', timeout=10)
-
-            chapters_raw = mpv.command('get_property', 'chapter-list', timeout=10) if dura_start else None
-            chapter_index = mpv.command('get_property', 'chapter', timeout=10) if dura_start else None
-            chapter_unique = f'{media_title}-{chapter_index}' if dura_start else None
-            if not tmp_sec:
-                print('.', end='')
-            else:
-                stop_sec = tmp_sec
-                if not stop_sec_only:
-                    name_stop_sec_dict[media_title] = tmp_sec
-                    prefetch_data['stop_sec_dict'][media_title] = tmp_sec
-
-                if not chapters_dict and dura_start and chapters_raw:
-                    dura_start, dura_end, jitter_sec = int(dura_start), int(dura_end), int(jitter_sec)
-                    limit_start, limit_end = int(limit_start) / 100, int(limit_end) / 100
-                    intro_titles = [_.lower() for _ in intro_titles if _]
-                    hint_only = 'hint_only' in intro_titles
-                    duration = mpv.command('get_property', 'duration', timeout=10) or 36000
-                    for i, c in enumerate(chapters_raw):
-                        key = f'{media_title}-{i}'
-                        if i == len(chapters_raw) - 1:
-                            c['end'] = duration
-                        else:
-                            n_c = chapters_raw[i + 1]
-                            c['end'] = n_c['time']
-                        c_start_pos, c_end_pos = c['time'], c['end']
-                        if (limit_start < c_end_pos < 0.5) or (0.5 < c_start_pos and c_end_pos < limit_end):
-                            continue
-                        dura_sec = dura_start if c_start_pos < 0.5 else dura_end
-                        c['hint_only'] = hint_only
-                        if abs(c['end'] - c['time'] - dura_sec) < jitter_sec:
-                            chapters_dict[key] = c
-                        if c['title'].lower() in intro_titles:
-                            chapters_dict[key] = c
-                    if int(duration) > 3600:
-                        chapters_dict = {'_is_movie': False}
-                if chapter_unique in chapters_dict and chapter_unique not in chapter_skipped:
-                    msg_style = r'${osd-ass-cc/0}{\an3}${osd-ass-cc/1}'
-                    title_log = f'chapter={chapters_dict[chapter_unique]["title"]}, {media_title=}'
-                    if chapters_dict[chapter_unique].get('hint_only'):
-                        mpv.command('expand-properties', 'show-text', msg_style + 'Intro Chapter Found', 1500, timeout=5)
-                        logger.info(f'intro found, show hint message, {title_log}')
-                    else:
-                        mpv.command('expand-properties', 'show-text', msg_style +
-                                    'Skip Intro: Jumped to next chapter', 1500, timeout=5)
-                        mpv.command('add', 'chapter', 1, timeout=5)
-                        logger.info(f'intro found, go to next chapter, {title_log}')
-                    chapter_skipped.append(chapter_unique)
+            # Re-check the title: an episode switch between the two
+            # reads would attribute the old episode's time-pos to
+            # the new title (or vice versa).
+            title_again = mpv.command('get_property', 'media-title', timeout=10)
+        except (TimeoutError, MPVError) as e:
+            transient_failures += 1
+            if _player_dead() or transient_failures > max_transient_failures:
+                logger.info(f'mpv poll failed {transient_failures}x '
+                            f'({e!r}), giving up tracking')
+                return _finish()
+            logger.info(f'mpv poll transient failure '
+                        f'{transient_failures}/{max_transient_failures} '
+                        f'({e!r}), retrying')
             time.sleep(0.5)
-        except Exception:
-            stop_sec = stop_sec and int(stop_sec)
-            logger.info(f'mpv exit, return stop sec, {stop_sec=}')
-            return stop_sec if stop_sec_only else (name_stop_sec_dict, name_total_sec_dict)
+            continue
+        except Exception as e:
+            # OSError family (BrokenPipe/ConnectionReset/EOF) and
+            # anything unexpected: the player is gone or tracking
+            # cannot continue safely.
+            logger.info(f'mpv poll ended: {e!r}')
+            return _finish()
+        transient_failures = 0
+        if title_again != media_title:
+            time.sleep(0.5)
+            continue
+        if not isinstance(media_title, str) or not media_title:
+            time.sleep(0.5)
+            continue
+        if not _valid_sec(tmp_sec) or not tmp_sec:
+            # None/0: not started yet. nan/inf/negative/non-numeric:
+            # malformed -- never recorded, so int(stop_sec) at exit
+            # cannot raise and lose the last good progress.
+            if tmp_sec:
+                logger.error(f'mpv poll: bad time-pos {tmp_sec!r}, ignored')
+            print('.', end='')
+            time.sleep(0.5)
+            continue
+        stop_sec = tmp_sec
+        if not stop_sec_only:
+            name_stop_sec_dict[media_title] = tmp_sec
+            prefetch_data['stop_sec_dict'][media_title] = tmp_sec
+        if intro_conf is not None:
+            # Chapter garnish is isolated: its timeout/MPVError/
+            # malformed data degrades this poll's skipping, never
+            # the progress tracking above.
+            try:
+                _skip_intro_chapter(mpv, media_title, intro_conf,
+                                    chapters_dict, chapter_skipped)
+            except Exception as e:
+                logger.error(f'skip intro chapter failed, continuing: {e!r}')
+        time.sleep(0.5)
+
+
+def _skip_intro_chapter(mpv, media_title, intro_conf, chapters_dict,
+                        chapter_skipped):
+    dura_start, dura_end, jitter_sec, limit_start, limit_end, intro_titles = intro_conf
+    chapters_raw = mpv.command('get_property', 'chapter-list', timeout=10)
+    chapter_index = mpv.command('get_property', 'chapter', timeout=10)
+    chapter_unique = f'{media_title}-{chapter_index}'
+    if not chapters_dict and isinstance(chapters_raw, (list, tuple)) and chapters_raw:
+        hint_only = 'hint_only' in intro_titles
+        duration = mpv.command('get_property', 'duration', timeout=10)
+        if not (isinstance(duration, (int, float))
+                and not isinstance(duration, bool)
+                and math.isfinite(duration) and duration > 0):
+            duration = 36000
+        built = {}
+        for i, c in enumerate(chapters_raw):
+            if not isinstance(c, dict):
+                continue
+            start = c.get('time')
+            if not (isinstance(start, (int, float))
+                    and not isinstance(start, bool)
+                    and math.isfinite(start)):
+                continue
+            if i == len(chapters_raw) - 1:
+                end = duration
+            else:
+                next_chapter = chapters_raw[i + 1]
+                end = next_chapter.get('time') \
+                    if isinstance(next_chapter, dict) else None
+                if not (isinstance(end, (int, float))
+                        and not isinstance(end, bool)
+                        and math.isfinite(end)):
+                    continue
+            c = dict(c, end=end, hint_only=hint_only)
+            if (limit_start < end < 0.5) or (0.5 < start and end < limit_end):
+                continue
+            dura_sec = dura_start if start < 0.5 else dura_end
+            title = c.get('title')
+            if abs(end - start - dura_sec) < jitter_sec or (
+                    isinstance(title, str) and title.lower() in intro_titles):
+                built[f'{media_title}-{i}'] = c
+        if int(duration) > 3600:
+            built = {'_is_movie': False}
+        chapters_dict.update(built)
+    if chapter_unique in chapters_dict and chapter_unique not in chapter_skipped:
+        msg_style = r'${osd-ass-cc/0}{\an3}${osd-ass-cc/1}'
+        title_log = f'chapter={chapters_dict[chapter_unique].get("title")}, {media_title=}'
+        if chapters_dict[chapter_unique].get('hint_only'):
+            chapter_skipped.append(chapter_unique)
+            mpv.command('expand-properties', 'show-text', msg_style + 'Intro Chapter Found', 1500, timeout=5)
+            logger.info(f'intro found, show hint message, {title_log}')
+        else:
+            mpv.command('expand-properties', 'show-text', msg_style +
+                        'Skip Intro: Jumped to next chapter', 1500, timeout=5)
+            # Mark before 'add chapter': if it times out but landed,
+            # retrying next poll would skip another chapter.
+            chapter_skipped.append(chapter_unique)
+            mpv.command('add', 'chapter', 1, timeout=5)
+            logger.info(f'intro found, go to next chapter, {title_log}')
 
 
 def vlc_player_start(cmd: list, start_sec=None, sub_file=None, get_stop_sec=True, mount_disk_mode=None, **_):
@@ -1054,7 +1476,7 @@ def vlc_player_start(cmd: list, start_sec=None, sub_file=None, get_stop_sec=True
     cmd = cmd if is_nt else [i for i in cmd if i not in ('-I', 'qt', '--rc-quiet')]
     logger.info(cmd)
     player = subprocess.Popen(cmd, env=os.environ)
-    activate_window_by_pid(player.pid)
+    _safe_activate_window(player.pid)
     if not get_stop_sec:
         return
 
@@ -1094,20 +1516,26 @@ def playlist_add_vlc(vlc: VLCHttpApi, data, eps_data=None, limit=5, **_):
     if not vlc:
         logger.error('vlc not found skip playlist_add')
         return {}
-    episodes = eps_data or list_episodes(data)
-    append = False
-    data_path = data['media_path']
+    # Only None means "fetch": explicit [] must not refetch.
+    episodes = _materialize_episodes(
+        list_episodes(data) if eps_data is None else eps_data)
+    episodes = [ep for ep in episodes if isinstance(ep, dict)]
+    data_path = data.get('media_path') or ''
     mount_disk_mode = data['mount_disk_mode']
+    limit = _normalize_limit(limit, default=5)
     limit = 10 if limit == 5 and mount_disk_mode else limit
-    for ep in episodes:
-        media_path = ep['media_path']
-        key = os.path.basename(media_path)
+    base_keys = [os.path.basename(ep.get('media_path') or '')
+                 or ep.get('basename') or '' for ep in episodes]
+    keys = _disambiguated_keys(episodes, base_keys)
+    fallback = {i for i, key in enumerate(base_keys)
+                if key and key in data_path}
+    append_flags = _sibling_append_flags(episodes, data, fallback)
+    for ep, key, append in zip(episodes, keys, append_flags):
         playlist_data[key] = ep
-        # stream.mkv...
-        if key in data_path:
-            append = True
-            continue
         if not append or limit <= 0:
+            continue
+        media_path = ep.get('media_path')
+        if not media_path:
             continue
         limit -= 1
         sub_file = ep.get('sub_file')
@@ -1176,7 +1604,7 @@ def mpc_player_start(cmd, start_sec=None, sub_file=None, media_title=None, get_s
     cmd += ['/webport', port]
     logger.info(cmd)
     player = subprocess.Popen(cmd)
-    activate_window_by_pid(player.pid)
+    _safe_activate_window(player.pid)
     if not get_stop_sec:
         return
 
@@ -1263,18 +1691,25 @@ def playlist_add_mpc(mpc_path, data, eps_data=None, limit=4, **_):
     if not mpc_path:
         logger.error('mpc_path not found skip playlist_add_mpv')
         return {}
-    episodes = eps_data or list_episodes(data)
-    append = False
+    # Only None means "fetch": explicit [] must not refetch.
+    episodes = _materialize_episodes(
+        list_episodes(data) if eps_data is None else eps_data)
+    episodes = [ep for ep in episodes if isinstance(ep, dict)]
     eps_list = []
     mount_disk_mode = data['mount_disk_mode']
+    limit = _normalize_limit(limit, default=4)
     limit = 10 if limit == 4 and mount_disk_mode else limit
-    for ep in episodes:
-        basename = ep['basename']
-        playlist_data[os.path.basename(ep['media_path'])] = ep
-        if basename == data['basename']:
-            append = True
-            continue
+    base_keys = [os.path.basename(ep.get('media_path') or '')
+                 or ep.get('basename') or '' for ep in episodes]
+    keys = _disambiguated_keys(episodes, base_keys)
+    fallback = {i for i, ep in enumerate(episodes)
+                if ep.get('basename') and ep.get('basename') == data.get('basename')}
+    append_flags = _sibling_append_flags(episodes, data, fallback)
+    for ep, key, append in zip(episodes, keys, append_flags):
+        playlist_data[key] = ep
         if not append or limit <= 0:
+            continue
+        if not ep.get('media_path'):
             continue
         limit -= 1
         sub_file = ep.get('sub_file')
@@ -1349,7 +1784,7 @@ def pot_player_start(cmd: list, start_sec=None, sub_file=None, media_title=None,
 
     logger.info(cmd)
     player = subprocess.Popen(cmd)
-    activate_window_by_pid(player.pid, sleep=0)
+    _safe_activate_window(player.pid, sleep=0)
     if not get_stop_sec:
         return
 
@@ -1358,41 +1793,56 @@ def pot_player_start(cmd: list, start_sec=None, sub_file=None, media_title=None,
 
 def playlist_add_pot(pid, player_path, data, eps_data=None, limit=5, **_):
     mix_s0 = configs.raw.getboolean('playlist', 'mix_s0', fallback=False)
-    from utils.windows_tool import process_is_running_by_pid_window_exist
     playlist_data = {}
     if not player_path:
         logger.error('player_path not found skip playlist_add_pot')
         return {}
-    episodes = eps_data or list_episodes(data)
-    append = False
+    # Only None means "fetch": explicit [] must not refetch.
+    episodes = _materialize_episodes(
+        list_episodes(data) if eps_data is None else eps_data)
+    episodes = [ep for ep in episodes if isinstance(ep, dict)]
     mount_disk_mode = data['mount_disk_mode']
+    limit = _normalize_limit(limit, default=5)
     limit = 12 if limit == 5 and mount_disk_mode and mix_s0 else limit
     is_http_sub = bool(data.get('sub_file'))
     is_http_sub and logger.info('disable playlist cuz is_http_sub')
-    if not mount_disk_mode:
+    if not mount_disk_mode and episodes:
+        from utils.windows_tool import process_is_running_by_pid_window_exist
         while True:
             if stop_sec_pot(pid=pid, check_only=True):
                 break
             if not process_is_running_by_pid_window_exist(pid):
                 break
             time.sleep(1)
-    pot_cmds = []
+    # Title and basename keys share one namespace: disambiguate
+    # across both so duplicate/cross-colliding keys are abolished
+    # instead of overwriting (progress skipped, not swapped).
+    entries = []
     for ep in episodes:
-        basename = ep['basename']
-        media_title = ep['media_title']
-        playlist_data[media_title] = ep
-        playlist_data[basename] = ep
-        if basename == data['basename']:
-            append = True
-            continue
+        for base in (ep.get('media_title'), ep.get('basename')):
+            if base and (ep, base) not in entries:
+                entries.append((ep, base))
+    entry_keys = _disambiguated_keys([ep for ep, _ in entries],
+                                     [base for _, base in entries])
+    for (ep, _base), key in zip(entries, entry_keys):
+        playlist_data[key] = ep
+    fallback = {i for i, ep in enumerate(episodes)
+                if ep.get('basename') and ep.get('basename') == data.get('basename')}
+    append_flags = _sibling_append_flags(episodes, data, fallback)
+    pot_cmds = []
+    for ep, append in zip(episodes, append_flags):
         if not append or (mount_disk_mode and not mix_s0) or limit <= 0 or is_http_sub:
+            continue
+        if not ep.get('media_path'):
             continue
         limit -= 1
         # f'/sub={ep["sub_file"]}' pot 下一集会丢失字幕
         # /add /title 不能复用，会丢失 /title，选项要放后面，否则会有奇怪的问题。
-        pot_cmds.append([player_path, ep['media_path'], '/add', f'/title={media_title}'])
+        pot_cmds.append([player_path, ep['media_path'], '/add',
+                         f"/title={ep.get('media_title') or ''}"])
     if pot_cmds:
         def add_thread():
+            from utils.windows_tool import process_is_running_by_pid_window_exist
             sleep_sec = 1 if mount_disk_mode else 5
             for cmd in pot_cmds:
                 if not process_is_running_by_pid_window_exist(pid):
@@ -1400,7 +1850,12 @@ def playlist_add_pot(pid, player_path, data, eps_data=None, limit=5, **_):
                 subprocess.run(cmd)
                 time.sleep(sleep_sec)
 
-        threading.Thread(target=add_thread, daemon=True).start()
+        try:
+            threading.Thread(target=add_thread, daemon=True).start()
+        except Exception as e:
+            # Degrade: playlist_data/progress tracking survive even
+            # if the adding thread cannot start.
+            logger.error(f'pot playlist adding thread failed to start: {e!r}')
     return playlist_data
 
 
@@ -1478,10 +1933,10 @@ def dandan_player_start(cmd: list, start_sec=None, sub_file=None, media_title=No
         is_http = True
         from utils.windows_tool import find_pid_by_process_name
         time.sleep(1)
-        activate_window_by_pid(find_pid_by_process_name('dandanplay.exe'))
+        _safe_activate_window(find_pid_by_process_name('dandanplay.exe'))
     else:
         player = subprocess.Popen(cmd)
-        activate_window_by_pid(player.pid)
+        _safe_activate_window(player.pid)
         is_http = False
     logger.info(cmd)
 
@@ -1493,10 +1948,16 @@ def dandan_player_start(cmd: list, start_sec=None, sub_file=None, media_title=No
 
 def playlist_add_dandan(data, eps_data=None, **_):
     playlist_data = {}
-    episodes = eps_data or list_episodes(data)
-    for ep in episodes:
-        size = ep['size']
-        playlist_data[size] = ep
+    # Only None means "fetch": explicit [] must not refetch.
+    episodes = _materialize_episodes(
+        list_episodes(data) if eps_data is None else eps_data)
+    episodes = [ep for ep in episodes if isinstance(ep, dict)
+                and ep.get('size') is not None]
+    # Duplicate sizes cannot be told apart by the reported size:
+    # abolish the plain key for the group instead of overwriting.
+    keys = _disambiguated_keys(episodes, [ep['size'] for ep in episodes])
+    for ep, key in zip(episodes, keys):
+        playlist_data[key] = ep
     return playlist_data
 
 

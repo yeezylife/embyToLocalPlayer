@@ -493,17 +493,17 @@ class SecondReviewRegressionTest(unittest.TestCase):
                         # nesting, optional atoms and decoded escapes.
                         r'((a|aa))+$', r'(?:(a|aa))+$', r'((a|aa)b)+',
                         r'(a?b|b)+$', r'(a?|b)+', r'(\x61|aa)+$',
-                        r'(\141|aa)+$', r'([a]|aa)+',
-                        # An optional atom inside a quantified group
-                        # varies the iteration length; rejected
-                        # conservatively even when branches are disjoint.
-                        r'(1080p?|720p)+', r'(a?b|c)+'):
+                        r'(\141|aa)+$', r'([a]|aa)+'):
             self.assertTrue(is_dangerous_regex(pattern), pattern)
         for pattern in (r'(?:abc)+', r'(vcb|baha)+', r'(vcb|vba)+',
                         r'1080|720', r'a+', r'(a+)?', r'\(a\+\)\+',
                         r'[(+)]+', r'.*remux', r'(?i:vcb|baha)+', '',
                         r'((vcb|baha))+', r'(?:1080p|720p)+',
                         r'(\x76cb|baha)+',
+                        # An optional atom anchored by disjoint
+                        # neighbours cannot repartition across
+                        # iterations (eighth review).
+                        r'(1080p?|720p)+', r'(a?b|c)+',
                         r'vcb|baha', r'1080p|720p', r'remux'):
             self.assertFalse(is_dangerous_regex(pattern), pattern)
 
@@ -773,13 +773,16 @@ class FifthReviewRegressionTest(unittest.TestCase):
     # -- H1/H2: optional atoms and fold/verbose bypasses -------------------
     def test_optional_atom_in_quantified_group_is_dangerous(self):
         for pattern in (r'(aa?)+$', r'(a?a)+$', r'((a)?a)+$',
-                        r'(a{,1}a)+$', r'(aa??)+$', r'((aa?))+$',
-                        r'(ab?c)+', r'((?>a)?a)+'):
+                        r'(a{,1}a)+$', r'(aa??)+$', r'((aa?))+$'):
             self.assertTrue(is_dangerous_regex(pattern), pattern)
-        # Common safe rules stay allowed.
+        # Common safe rules stay allowed.  An optional atom anchored
+        # by disjoint neighbours (ab?c) and an optional atomic group
+        # (which commits) cannot repartition across iterations
+        # (eighth review).
         for pattern in (r'(720p|1080p)+', r'(?:1080p|720p)+',
                         r'(a{2})+', r'(?:ab{2}c|de)+', r'1080p?',
-                        r'(?:1080p|720p){,1}'):
+                        r'(?:1080p|720p){,1}', r'(ab?c)+',
+                        r'((?>a)?a)+'):
             self.assertFalse(is_dangerous_regex(pattern), pattern)
 
     def test_verbose_mode_cannot_hide_ambiguity(self):
@@ -1261,6 +1264,149 @@ class SeventhReviewRegressionTest(unittest.TestCase):
         # Opaque wrapped ids keep their exact spelling.
         self.assertEqual(id_key('{abc}'), '{abc}')
 
+
+
+class EighthReviewRegressionTest(unittest.TestCase):
+    """Cases from the eighth review of bcefc04."""
+
+    def ids(self, result):
+        return [e['Id'] for e in result]
+
+    # -- H1: sequential overlapping quantifiers ---------------------------
+    def test_sequential_ambiguity_is_dangerous(self):
+        for pattern in ('a*' * 12 + 'b', 'a*' * 8 + 'b',
+                        '.*' * 6 + 'remux', '.*' * 8 + 'remux',
+                        '(a|aa)?' * 16 + 'b', '(a+)' * 10 + 'b',
+                        '([ab]*)' * 8 + 'c',
+                        # Three overlapping unbounded elements are
+                        # already cubic at the 512-char prefer cap.
+                        r'a*a*a*b', r'.*.*.*remux', r'\d+\d+\d+z',
+                        r'.*remux.*720p.*', r'\d+.*720p.*',
+                        # The same run inside a group, a lookahead, an
+                        # alternation branch, or across group boundaries.
+                        r'(a*a*a*b)', r'(?=a*a*a*b)x', r'a*a*|a*a*a*b',
+                        r'(a*a*)(a*)b', r'a*(a*a*)b',
+                        r'((a*))((a*))((a*))b', r'(a*a*|bb)(a*)b',
+                        # Lazy, class-chain, anchor and optional-
+                        # separator spellings do not break the run.
+                        r'a*?a*?a*?b', r'[ab]*[bc]*[cd]*e',
+                        r'a*^a*a*b', r'a*a*(?:b)?a*b',
+                        r'(?x)a * a * a * b',
+                        # Bounded choices add up too.
+                        'a?' * 16 + 'b', '(a|aa)?' * 10 + 'b',
+                        '(?:a|aa|aaa)?' * 8 + 'b', 'a{0,100}' * 3 + 'b'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+
+    def test_sequential_legit_rules_stay_allowed(self):
+        for pattern in (r'.*remux.*', r'\d+.*720p', r'.*720p.*',
+                        r'[a-z]+.*x264', r'(1080p|720p)+', r's\d+e\d+',
+                        r'.*S\d+E\d+.*', r'.*remux', r'a*a*b',
+                        r'.*.*remux', r'\d+\d+z', r'[a-z]+[0-9]+[a-z]+',
+                        r'\w+\s+\w+\s+\w+', r'(?:19|20)\d\d.*remux.*',
+                        # Anchoring separators and disjoint alphabets
+                        # break runs; possessive/atomic elements are
+                        # barriers.
+                        r'a*ba*ba*b', r'[^a]*a*[^a]*b', r'a*+a*a*b',
+                        r'(?>a*)a*a*b', r'(?=a*a*)a*a*b',
+                        'a?' * 12 + 'b', '(a|aa)?' * 8 + 'b'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+
+    def test_sequential_dangerous_rule_is_disabled_not_run(self):
+        # extract_filter_tokens must reject the rule instead of
+        # hanging on a 28-character input.
+        start = time.perf_counter()
+        self.assertIsNone(extract_filter_tokens('a*' * 12 + 'b', 'a' * 28))
+        self.assertLess(time.perf_counter() - start, 0.5)
+        eps = [episode('a', 2, '/m/S01E02.720.mkv'),
+               episode('b', 2, '/m/S01E02.remux.mkv')]
+        result = version_prefer_for_playlist(
+            ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
+            ['.*' * 6 + 'remux', 'remux'], True)
+        self.assertEqual(self.ids(result), ['b'])
+
+    # -- M1: the guard itself has a global work budget ---------------------
+    def test_guard_global_budget_stops_repeated_groups(self):
+        from utils.version_filter import _is_dangerous_regex_cached
+        patterns = ['([ab]{10}x|y)+' * 130,
+                    '([abcd]{5}x|y)+' * 120,
+                    '(' + '|'.join('[abcd]{5}' + str(i % 10)
+                                   for i in range(150)) + ')+']
+        for pattern in patterns:
+            _is_dangerous_regex_cached.cache_clear()
+            start = time.perf_counter()
+            # Past the global budget the verdict is conservatively
+            # dangerous instead of a ~1.4s stall.
+            self.assertTrue(is_dangerous_regex(pattern), pattern[:40])
+            self.assertLess(time.perf_counter() - start, 0.5,
+                            pattern[:40])
+        # One such group on its own is judged on its merits.
+        self.assertFalse(is_dangerous_regex('([ab]{10}x|y)+'))
+
+    # -- L6: false positives fixed where provably safe ---------------------
+    def test_fixed_count_quantifier_is_copies_not_repeat(self):
+        for pattern in (r'(a|aa){2}$', r'(a+){2}$', r'(a*){2}$',
+                        r'(aa?){2}$', r'(a|aa){8}$', r'((a|aa)b){4}$'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+        # Three copies of an unbounded element are a sequential run
+        # of three, exactly like a+a+a+.
+        for pattern in (r'(a+){3}$', r'(a*){3}$', r'(a|aa){16}$',
+                        r'((a|aa)+){2}$'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+
+    def test_atomic_branch_commit_prunes_unreachable_prefixes(self):
+        for pattern in (r'((?>a|aa)b|aab)+', r'((?>a|aa|aaa)b|aaab)+',
+                        r'((?>[ab]|aa)c|aac)+', r'((?>a?|aa)b|aab)+'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+        # The longer-first spelling really can match both branches,
+        # and an open-ended atomic branch covers nothing.
+        for pattern in (r'((?>aa|a)b|aab)+', r'((?>a*+b|aaab)c|aaabc)+',
+                        r'(a++b|aaab)+'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+
+    def test_empty_branch_is_not_ambiguous(self):
+        for pattern in (r'((?=a)|b)+', r'(a{0}|b)+', r'(a{0}|aa)+',
+                        r'((?=a)|aa)+'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+        # Consuming prefixes still overlap.
+        for pattern in (r'(a?b|b)+', r'((?=a)b|b)+'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+
+    def test_negated_and_escaped_classes_are_exact(self):
+        for pattern in (r'([^0-9]x|720p)+', r'([^a]x|ax)+',
+                        r'([^\d]x|5x)+', r'([^0-9]x|(?a:\d)x)+',
+                        r'([^\s]x| x)+', r'([\x61]x|bx)+',
+                        r'([\x61-\x63]x|dx)+', r'(\Dx|5x)+',
+                        r'(\Sx| x)+', r'([\w]x| x)+',
+                        r'(a{100}|a{99}b)+'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+        for pattern in (r'([^a]x|bx)+', r'([^\d]x|ax)+',
+                        r'([^0-9]x|\dx)+', r'([\x62]x|bx)+',
+                        r'([\141]x|ax)+', r'(\Dx|ax)+', r'(\w|x)+'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+
+    def test_anchored_repeat_cannot_repartition(self):
+        for pattern in (r'(s\d+e\d+|special)+', r'(a?b|c)+',
+                        r'(1080p?|720p)+', r'(ab?c)+', r'(a+b+)+',
+                        r'([ab]+c|d)+', r'(a?b?c)+', r'((?>a)?a)+'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+        # Unanchored or choice-multiplying repeats stay dangerous.
+        # ([a-z]+|[0-9]+)+ is genuinely exponential -- a letter run
+        # splits across iterations -- despite its disjoint branches.
+        for pattern in (r'([a-z]+|[0-9]+)+', r'(a+ba+)+',
+                        r'(a*a*b|c)+', r'(a?a?c)+', r'(aa?)+',
+                        r'(\ba|aa)+'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+
+    # -- find_current: source id still wins over item+path agreement -------
+    def test_find_current_unique_source_id_beats_item_and_path(self):
+        # Strm multi-version: the path and item id can both point at
+        # the default version while the source id names the alternate
+        # actually playing, so the unique source id keeps winning.
+        eps = [episode('default', 1, '/m/S01E01.mkv'),
+               episode('alternate', 1, '/m/S01E01 - 720p.mkv')]
+        self.assertEqual(find_current(
+            eps, '/m/S01E01.mkv', 'src-alternate',
+            item_id='default')['Id'], 'alternate')
 
 
 if __name__ == '__main__':

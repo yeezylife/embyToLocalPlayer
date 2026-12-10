@@ -71,6 +71,28 @@ _IDEMPOTENT_METHODS = frozenset(('GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS', 'TRA
 _TRANSIENT_STATUSES = frozenset((429, 502, 503, 504))
 # 错误/重定向响应体只保留这么多：够看错误信息，又不让大 body 占内存。
 _ERROR_BODY_MAX = 64 * 1024
+# Interim (1xx) responses are skipped, but a peer must not be able to
+# keep a request busy forever with an endless stream of them: cap both
+# the count and the aggregate header size before the final response.
+_MAX_INTERIM_RESPONSES = 16
+_MAX_INTERIM_HEADER_BYTES = 64 * 1024
+# Timeout contract for this module: a finite, positive number of
+# seconds, at most a day.  ``inf``/``nan``/``None``/non-positive values
+# are caller bugs and raise ValueError before any pool/network state
+# is touched (players.py's timeout=inf=indefinite convention is a
+# different module's contract and does not apply here).
+_MAX_TIMEOUT_SEC = 86400.0
+
+
+def _validate_timeout(timeout):
+    if isinstance(timeout, bool) \
+            or not isinstance(timeout, (int, float)) \
+            or not math.isfinite(timeout) \
+            or not 0 < timeout <= _MAX_TIMEOUT_SEC:
+        raise ValueError(f'invalid timeout: {str(timeout)[:50]!r}')
+    return float(timeout)
+
+
 # 请求头中携带凭据的部分，跨主机/降级重定向时必须剥离。判断逻辑
 # 与日志打码共用 configs.is_sensitive_header_name（归一化强/弱词干，
 # 见 configs 注释），避免两处名单漂移、一处修了另一处漏。
@@ -87,8 +109,14 @@ class _RetryBudget:
     """
 
     def __init__(self, retry, timeout):
-        self.retry = max(1, int(retry)) if retry else 1
-        self.timeout = timeout if timeout and math.isfinite(timeout) and timeout > 0 else 5.0
+        try:
+            self.retry = max(1, int(retry)) if retry else 1
+        except (TypeError, ValueError, OverflowError):
+            self.retry = 1  # garbage retry must not crash the request
+        try:
+            self.timeout = _validate_timeout(timeout)
+        except ValueError:
+            self.timeout = 5.0  # only caps backoff sleep; callers validate
         self.failures = 0
         self.stale_retry_used = False
 
@@ -108,7 +136,31 @@ class _RetryBudget:
         self.note_failure()
         self.sleep_before_retry(None, self.failures)
 _HTTP_POOL_LAST_SWEEP = 0.0
+# Pool epoch, bumped by close_http_pool(): a connection born in an
+# earlier epoch was in flight (or idle) when the pool was closed
+# and must not repopulate the pool when its request returns it.
+_HTTP_POOL_EPOCH = 0
 _http_pool = {}
+
+
+class _BornAt(float):
+    """Connection birth time carrying the pool epoch at creation.
+
+    A float subclass so existing born arithmetic/comparisons keep
+    working; plain floats (direct callers/tests) carry no epoch and
+    are not epoch-checked on return.
+    """
+
+    def __new__(cls, value, epoch):
+        obj = super().__new__(cls, value)
+        obj.epoch = epoch
+        return obj
+
+
+def _born_now():
+    return _BornAt(time.monotonic(), _HTTP_POOL_EPOCH)
+
+
 _http_pool_lock = threading.Lock()
 
 
@@ -340,11 +392,239 @@ def _pool_key(url):
     return scheme, host, port
 
 
+_TE_TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9a-z]+$")
+_CL_VALUE_RE = re.compile(r'[0-9]+$')
+
+
+def _header_values(headers, name):
+    get_all = getattr(headers, 'get_all', None)
+    if callable(get_all):
+        return get_all(name) or []
+    value = headers.get(name)
+    return [] if value is None else [value]
+
+
+def _parse_transfer_encoding(headers):
+    """TE token list, or ``None`` when the header is absent.
+
+    http.client only recognises the exact string ``chunked``, so
+    ``chunked `` (trailing space), ``gzip, chunked`` and duplicated
+    TE headers all fell back to close-delimited reading: on a
+    keep-alive connection that stalls to the full timeout and returns
+    raw chunk framing as the body.  Parse the token list properly;
+    a present-but-empty/garbage TE is a framing error, never a
+    silent close-delimited guess.
+    """
+    values = _header_values(headers, 'transfer-encoding')
+    if not values:
+        return None
+    tokens = []
+    for value in values:
+        for part in str(value).split(','):
+            token = part.split(';', 1)[0].strip().lower()
+            if not _TE_TOKEN_RE.match(token):
+                raise http.client.HTTPException(
+                    f'invalid transfer-encoding: {str(value)[:50]!r}')
+            tokens.append(token)
+    if not tokens:
+        raise http.client.HTTPException('empty transfer-encoding')
+    return tokens
+
+
+def _parse_content_length(headers):
+    """Validated Content-Length, or ``None`` when absent.
+
+    Duplicates (separate headers or comma-joined) must all agree;
+    invalid, negative or conflicting values are a framing error.
+    http.client silently took the first/invalid-as-None, which could
+    discard a real body and pool a desynchronised connection, or
+    stall reading a close-delimited body on a keep-alive socket.
+    """
+    values = _header_values(headers, 'content-length')
+    if not values:
+        return None
+    lengths = set()
+    for value in values:
+        for part in str(value).split(','):
+            part = part.strip()
+            if not _CL_VALUE_RE.match(part) or len(part) > 18:
+                raise http.client.HTTPException(
+                    f'invalid content-length: {str(value)[:50]!r}')
+            lengths.add(int(part))
+    if len(lengths) != 1:
+        raise http.client.HTTPException(
+            f'conflicting content-length: {sorted(lengths)}')
+    return lengths.pop()
+
+
+class _HTTPResponse(http.client.HTTPResponse):
+    """Response parsing shared by the pooled and urllib paths.
+
+    Two root-cause fixes over http.client.begin():
+
+    * Interim 1xx responses (102/103/199/...; http.client skips only
+      100) are consumed and discarded until the final response, so
+      the final response is never misattributed to the next request
+      on a pooled connection.  101 is final (protocol switch) and
+      is preserved.  Count/header-size caps bound abuse.
+    * Body framing is determined from the parsed TE token list and
+      validated Content-Length (see helpers above).  No-body
+      statuses (101/204/304/HEAD, CONNECT 2xx tunnel) never yield a
+      body; a TE header on them means any bytes that follow cannot
+      be trusted as the next response, so the connection is marked
+      will_close instead of being pooled.
+    """
+
+    def begin(self):
+        if self.headers is not None:
+            return
+        interim = 0
+        interim_bytes = 0
+        while True:
+            version, status, reason = self._read_status()
+            if not 100 <= status <= 599:
+                raise http.client.HTTPException(
+                    f'invalid status code: {status}')
+            if status == 101 or not 100 <= status < 200:
+                break
+            interim += 1
+            if interim > _MAX_INTERIM_RESPONSES:
+                raise http.client.HTTPException(
+                    'too many interim responses')
+            headers = http.client.parse_headers(self.fp)
+            interim_bytes += sum(len(name) + len(value) + 4
+                                 for name, value in headers.items())
+            if interim_bytes > _MAX_INTERIM_HEADER_BYTES:
+                raise http.client.HTTPException(
+                    'interim response headers too large')
+        self.code = self.status = status
+        self.reason = reason.strip()
+        if version in ('HTTP/1.0', 'HTTP/0.9'):
+            self.version = 10
+        elif version.startswith('HTTP/1.'):
+            self.version = 11
+        else:
+            raise http.client.UnknownProtocol(version)
+        self.headers = self.msg = http.client.parse_headers(self.fp)
+        framing_will_close = self._apply_framing(status)
+        self.will_close = self._check_close() or framing_will_close \
+            or (not self.chunked and self.length is None)
+
+    def _apply_framing(self, status):
+        """Set chunked/length; return True if the conn must not pool."""
+        te_tokens = _parse_transfer_encoding(self.headers)
+        self.chunked = False
+        self.chunk_left = None
+        self.length = None
+        connect_tunnel = self._method == 'CONNECT' and 200 <= status < 300
+        if status in (101, 204, 304) or self._method == 'HEAD' \
+                or connect_tunnel:
+            self.length = 0
+            if connect_tunnel or status == 101:
+                return True  # tunnel/upgraded stream, not HTTP any more
+            if te_tokens:
+                # e.g. 204 + chunked: the chunk bytes (if any) are
+                # not a body we may return, and must not be parsed
+                # as the next response either.
+                return True
+            try:
+                length = _parse_content_length(self.headers)
+            except http.client.HTTPException:
+                return True  # malformed CL: never pool on trust
+            if status == 204:
+                # 304/HEAD CL is the would-be body length and stays
+                # poolable; a non-zero CL on 204 is malformed.
+                return length not in (None, 0)
+            return False
+        if te_tokens:
+            if te_tokens[-1] == 'chunked':
+                # Final coding chunked (gzip, chunked / duplicated
+                # TE / trailing space): dechunk; CL is ignored per
+                # RFC 9112, even if conflicting.
+                self.chunked = True
+                return False
+            if 'chunked' in te_tokens:
+                raise http.client.HTTPException(
+                    'chunked transfer-encoding is not final')
+            # Non-chunked TE only: a valid CL still gives the exact
+            # boundary, but the encoding is not one we applied, so
+            # never pool; without CL the body is close-delimited.
+            self.length = _parse_content_length(self.headers)
+            return True
+        self.length = _parse_content_length(self.headers)
+        return False
+
+
+class _ConnectionMixin:
+    response_class = _HTTPResponse
+
+    def _tunnel(self):
+        """CONNECT tunnel setup, skipping interim 1xx from the proxy.
+
+        Mirrors http.client._tunnel (which reads exactly one status
+        line) with the same interim caps as _HTTPResponse.begin().
+        """
+        if http.client._contains_disallowed_url_pchar_re.search(
+                self._tunnel_host):
+            raise ValueError('Tunnel host can\'t contain control '
+                             'characters %r' % (self._tunnel_host,))
+        connect = b'CONNECT %s:%d %s\r\n' % (
+            self._wrap_ipv6(self._tunnel_host.encode('idna')),
+            self._tunnel_port, self._http_vsn_str.encode('ascii'))
+        headers = [connect]
+        for header, value in self._tunnel_headers.items():
+            header_bytes = header.encode('latin-1')
+            value_bytes = value.encode('latin-1')
+            if not http.client._is_legal_header_name(header_bytes):
+                raise ValueError('Invalid header name %r' % (header_bytes,))
+            if http.client._is_illegal_header_value(value_bytes):
+                raise ValueError('Invalid header value %r' % (value_bytes,))
+            headers.append(b'%s: %s\r\n' % (header_bytes, value_bytes))
+        headers.append(b'\r\n')
+        self.send(b''.join(headers))
+        del headers
+        response = self.response_class(self.sock, method=self._method)
+        try:
+            interim = 0
+            interim_bytes = 0
+            while True:
+                version, code, message = response._read_status()
+                raw_headers = http.client._read_headers(response.fp)
+                if code == 101 or not 100 <= code < 200:
+                    break
+                interim += 1
+                interim_bytes += sum(len(line) for line in raw_headers)
+                if interim > _MAX_INTERIM_RESPONSES \
+                        or interim_bytes > _MAX_INTERIM_HEADER_BYTES:
+                    self.close()
+                    raise http.client.HTTPException(
+                        'too many interim responses from proxy')
+            self._raw_proxy_headers = raw_headers
+            if self.debuglevel > 0:
+                for header in self._raw_proxy_headers:
+                    print('header:', header.decode())
+            if code != 200:
+                self.close()
+                raise OSError(
+                    f'Tunnel connection failed: {code} {message.strip()}')
+        finally:
+            response.close()
+
+
+class _HTTPConnection(_ConnectionMixin, http.client.HTTPConnection):
+    pass
+
+
+class _HTTPSConnection(_ConnectionMixin, http.client.HTTPSConnection):
+    pass
+
+
 def _new_http_connection(key, timeout):
+    timeout = _validate_timeout(timeout)
     scheme, host, port = key  # host 已在 _pool_key 里转成 IDNA
     if scheme == 'https':
-        return http.client.HTTPSConnection(host, port, timeout=timeout, context=_get_ssl_context())
-    return http.client.HTTPConnection(host, port, timeout=timeout)
+        return _HTTPSConnection(host, port, timeout=timeout, context=_get_ssl_context())
+    return _HTTPConnection(host, port, timeout=timeout)
 
 
 def _close_connections(connections):
@@ -362,14 +642,19 @@ def _connection_has_unread_data(conn):
     响应的解析（desync）；FIN 可读同理是死连接。TLS 已解密缓冲
     用 pending() 查，底层 socket 用 select 非阻塞查。
     """
+    _missing = object()
     try:
         sock = getattr(conn, 'sock', None)
-        pending = getattr(sock, 'pending', None) if sock is not None \
-            else None
+        pending = getattr(sock, 'pending', _missing) \
+            if sock is not None else _missing
     except Exception:
         return True  # 属性访问本身抛错：无法确证，保守判死
     if sock is None:
         return True  # 无 socket 的连接已死，绝不能借出
+    if pending is not _missing and not callable(pending):
+        # pending 属性存在却不可调用（如 pending=5）：这不是普通
+        # socket（无此属性），TLS 缓冲无从确证，保守判死。
+        return True
     if callable(pending):
         # pending() 是 TLS 已解密缓冲的唯一窗口：它抛错（SSLError
         # 等）或返回非 int 时无法确证缓冲为空，绝不能退回 fd
@@ -452,7 +737,10 @@ def _drop_idle_connections(key):
 
 def _take_http_connection(key, timeout):
     """Return ``(connection, reused, born_at)`` for `key`."""
-    now = time.monotonic()
+    # Validate before popping anything: an invalid timeout must not
+    # leak a pooled connection (popped, then settimeout raises).
+    timeout = _validate_timeout(timeout)
+    now = _born_now()
     _sweep_http_pool(now)
     expired = []
     chosen = None
@@ -470,12 +758,16 @@ def _take_http_connection(key, timeout):
     _close_connections(expired)
     if chosen is not None:
         conn = chosen[0]
-        conn.timeout = timeout
         try:
+            conn.timeout = timeout
             conn.sock.settimeout(timeout)
-        except (OSError, AttributeError):
-            pass
-        return conn, True, chosen[2]
+        except Exception:
+            # Applying the timeout failed for any reason: the popped
+            # connection must be closed, not leaked, and a fresh one
+            # used instead.
+            _close_connections([conn])
+        else:
+            return conn, True, chosen[2]
     return _new_http_connection(key, timeout), False, now
 
 
@@ -485,7 +777,9 @@ def _return_http_connection(key, conn, born):
     with _http_pool_lock:
         idle = _http_pool.get(key, [])
         total = sum(len(bucket) for bucket in _http_pool.values())
-        if len(idle) < _HTTP_POOL_MAX_IDLE and total < _HTTP_POOL_MAX_TOTAL \
+        if isinstance(born, (int, float)) and not isinstance(born, bool) \
+                and getattr(born, 'epoch', _HTTP_POOL_EPOCH) == _HTTP_POOL_EPOCH \
+                and len(idle) < _HTTP_POOL_MAX_IDLE and total < _HTTP_POOL_MAX_TOTAL \
                 and now - born <= _HTTP_POOL_MAX_LIFE_SEC:
             # 先判上限再建桶，溢出时不留空桶。
             _http_pool.setdefault(key, []).append((conn, now, born))
@@ -499,6 +793,10 @@ def close_http_pool():
     Bounded lock wait so interpreter shutdown cannot hang when a worker thread
     still holds the pool lock; the sockets are then left to interpreter teardown.
     """
+    global _HTTP_POOL_EPOCH
+    # Bump first, even if the lock is busy: in-flight requests must
+    # not repopulate the pool after a close was requested.
+    _HTTP_POOL_EPOCH += 1
     if not _http_pool_lock.acquire(timeout=1):
         logger.debug('http pool lock busy, skip close')
         return
@@ -513,7 +811,8 @@ def close_http_pool():
 def _reset_locks_after_fork():
     """A forked child must not reuse sockets or locks owned by the parent."""
     global _http_pool_lock, _redirect_cache_lock, _HTTP_POOL_LAST_SWEEP
-    global _ssl_context_cache
+    global _ssl_context_cache, _HTTP_POOL_EPOCH
+    _HTTP_POOL_EPOCH += 1  # parent in-flight conns must not pool here
     _http_pool.clear()
     _redirect_cache.clear()
     _ssl_context_cache = (None, None)
@@ -644,8 +943,27 @@ def _validate_http_url(url):
     return url
 
 
+# Headers that identify the origin/client or assert forwarding
+# provenance: not credentials per se, but they leak the original URL
+# (Referer may carry a token in its query), the client IP, or a
+# spoofable forwarding chain to a different origin.  Host is also
+# dropped cross-origin so the new origin gets its own Host header
+# instead of the previous origin's.
+_CROSS_ORIGIN_STRIP_HEADERS = frozenset((
+    'referer', 'referrer', 'origin', 'forwarded', 'forwarded-for',
+    'x-forwarded', 'via', 'host',
+    # Client-IP assertions: leak/spoofable provenance, same family.
+    'x-real-ip', 'x-client-ip', 'true-client-ip', 'cf-connecting-ip'))
+
+
 def _headers_for_redirect(old_url, new_url, headers):
-    """同主机且不降级时原样保留；跨主机/https→http 时剥离凭据头。"""
+    """同主机且不降级时原样保留；跨主机/https→http 时剥离凭据头。
+
+    跨源（含同主机跨端口）除凭据头外还剥离 Referer/Origin/
+    Forwarded/X-Forwarded-*/Via/Host：Referer 的 query 可能带
+    token，X-Forwarded-For 泄漏客户端 IP 且可被下一跳误信。
+    同源重定向全部保留，不改变既有行为。
+    """
     old, new = _origin(old_url), _origin(new_url)
     downgrade = old and new and old[0] == 'https' and new[0] == 'http'
     # 同主机同端口，或 http:80 -> https:443 的默认端口升级，视为同一服务。
@@ -653,7 +971,15 @@ def _headers_for_redirect(old_url, new_url, headers):
         old[2] == new[2] or (old[0], old[2], new[0], new[2]) == ('http', 80, 'https', 443))
     if same_service and not downgrade:
         return headers
-    return {k: v for k, v in headers.items() if not _is_sensitive_header(k)}
+    def _strip(name):
+        # Underscore variants (X_Forwarded_For) are normalised by
+        # some servers/proxies to the hyphen form; treat them alike.
+        normalized = name.lower().replace('_', '-')
+        return _is_sensitive_header(name) \
+            or normalized in _CROSS_ORIGIN_STRIP_HEADERS \
+            or normalized.startswith('x-forwarded-')
+
+    return {k: v for k, v in headers.items() if not _strip(k)}
 
 
 class _CaseInsensitiveHeaders(dict):
@@ -750,7 +1076,10 @@ class _RedirectState:
     """
 
     def __init__(self, redirects=0):
-        self.redirects = redirects
+        # Garbage/negative preset counts must not grant extra hops
+        # (or crash on increment): only a non-negative int counts.
+        self.redirects = redirects if type(redirects) is int \
+            and redirects > 0 else 0
         self.pending = None  # (url, method, body, headers)
         # 同一 state 被显式共享给并发请求时跳数增减也要原子，
         # 上限才能真正界住总跳数。
@@ -793,7 +1122,29 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         # 链：在这里为本条逻辑请求链绑定状态。只在重定向时绑定
         # 的话，先跟随一次重定向、再发直达请求，旧 pending/跳数
         # 会残留被下一条链误用。
+        # 同一 Request 对象被 opener.open() 重复使用是新逻辑链：
+        # 已 dispatch 过的对象带着上一条链的 state，若不解绑，
+        # 跳数跨链累计，第 11 次单跳请求就误报 too-many-redirects。
+        # 链内后续跳/重试都是新 Request 对象，不受影响。
+        try:
+            dispatched = getattr(req, '_etlp_dispatched', False)
+            attached = getattr(req, '_etlp_chain_state', None)
+        except Exception:
+            dispatched, attached = False, None
+        if dispatched and isinstance(attached, _RedirectState):
+            for attr in ('_etlp_chain_state', '_etlp_redirect_state'):
+                try:
+                    delattr(req, attr)
+                except Exception:
+                    try:
+                        setattr(req, attr, None)
+                    except Exception:
+                        pass
         self._begin_request(req)
+        try:
+            req._etlp_dispatched = True
+        except Exception:
+            pass
         return req
 
     https_request = http_request
@@ -810,10 +1161,19 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         跳数不泄漏到下一条链——哪怕第一条链是显式标记或直达
         redirect_request 开始的，预置 state 也随之消费掉。
         """
-        attached = getattr(req, '_etlp_chain_state', None)
+        # 属性访问/赋值本身可能抛任意异常（raising property、
+        # __slots__、冻结对象）：一律当作无标记/无法挂属性处理，
+        # 不能穿透把请求崩掉。
+        try:
+            attached = getattr(req, '_etlp_chain_state', None)
+        except Exception:
+            attached = None
         if isinstance(attached, _RedirectState):
             return attached
-        explicit = getattr(req, '_etlp_redirect_state', None)
+        try:
+            explicit = getattr(req, '_etlp_redirect_state', None)
+        except Exception:
+            explicit = None
         if not isinstance(explicit, _RedirectState):
             explicit = None  # 垃圾标记不当状态用
         with self._state_lock:
@@ -823,7 +1183,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             self.state = state
         try:
             req._etlp_chain_state = state
-        except AttributeError:
+        except Exception:
             pass  # 无法挂属性的请求对象靠显式标记/预置消费兜底
         return state
 
@@ -864,6 +1224,10 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         else:
             return None
         with state._lock:
+            if type(state.redirects) is not int or state.redirects < 0:
+                # Count corrupted after construction: fail closed
+                # rather than granting extra hops or crashing.
+                state.redirects = _MAX_REDIRECTS
             state.redirects += 1
             over_limit = state.redirects > _MAX_REDIRECTS
         if over_limit:
@@ -880,6 +1244,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             origin_req_host=req.origin_req_host, unverifiable=True)
         new._etlp_redirect_state = state
         new._etlp_chain_state = state
+        new._etlp_dispatched = False
         # 重定向响应体没人需要：限量读掉并关闭，避免标准库 fp.read()
         # 把大 body 全量读入内存。走到这里说明方法/状态允许跟随。
         try:
@@ -891,6 +1256,18 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         except Exception:
             pass
         return new
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    """urllib path uses the same response parsing as the pool."""
+
+    def http_open(self, req):
+        return self.do_open(_HTTPConnection, req)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_HTTPSConnection, req, context=self._context)
 
 
 class _BypassProxyHandler(urllib.request.ProxyHandler):
@@ -918,8 +1295,8 @@ def _build_http_opener(proxy='', redirect_handler=None):
     for handler in (
             _BypassProxyHandler(proxies),
             urllib.request.UnknownHandler(),
-            urllib.request.HTTPHandler(),
-            urllib.request.HTTPSHandler(context=_get_ssl_context()),
+            _HTTPHandler(),
+            _HTTPSHandler(context=_get_ssl_context()),
             urllib.request.HTTPDefaultErrorHandler(),
             redirect_handler or _SafeRedirectHandler(),
             urllib.request.HTTPErrorProcessor()):
@@ -938,10 +1315,13 @@ def _build_http_opener(proxy='', redirect_handler=None):
 # IncompleteRead，而 chunk-size/trailer 行超过 64KiB 抛的是
 # LineTooLong（HTTPException 子类，不是 ValueError）——漏了它，
 # 错误状态会丢状态码变 ConnectionError、重定向不跟随。
-_TRUNCATED_BODY_ERRORS = (http.client.IncompleteRead,
-                          http.client.LineTooLong,
-                          ConnectionResetError, ConnectionAbortedError,
-                          BrokenPipeError, TimeoutError, ssl.SSLError)
+# Any OSError/HTTPException while reading a body whose status is
+# already known is the same family (IncompleteRead/LineTooLong are
+# HTTPException; reset/aborted/broken-pipe/timeout/SSLError are
+# OSError): preserve the status, keep whatever partial body arrived,
+# and never pool the connection.  Programming errors (ValueError
+# etc.) are deliberately not in this family.
+_TRUNCATED_BODY_ERRORS = (OSError, http.client.HTTPException)
 
 
 def _read_pooled_body(response, status, need_body):
@@ -951,9 +1331,16 @@ def _read_pooled_body(response, status, need_body):
     ``_ERROR_BODY_MAX`` 字节供 HTTPError 读取，绝不把大 body 全量
     读入内存；成功但不需要 body 时只在能廉价复用连接时读完。
     """
-    if status == 101:
+    if 100 <= status < 200:
+        # 101 (final) and any interim status that somehow slipped
+        # past _HTTPResponse: no body, never consumed/poolable.
         return b'', False
-    length = response.length
+    try:
+        length = response.length
+    except Exception:
+        length = None
+    if type(length) is not int or length < 0:
+        length = None  # untrustworthy framing metadata: unknown length
     if need_body and 200 <= status < 300:
         # 有意不对称：调用方需要完整 body 时截断必须抛错（走
         # 传输失败重试/契约异常），不能把 partial 当成功返回；
@@ -996,7 +1383,12 @@ def _read_pooled_body(response, status, need_body):
     chunks, received = [], 0
     # read1 增量读：read(amt) 在 chunked 中途 RST 时会把已读的
     # chunk 随异常一起丢掉，read1 每段落袋为安。
-    reader = getattr(response, 'read1', None) or response.read
+    try:
+        reader = getattr(response, 'read1', None)
+    except Exception:
+        reader = None
+    if not callable(reader):
+        reader = response.read
     while received < limit:
         try:
             chunk = reader(limit - received)
@@ -1034,6 +1426,7 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
     发送之前）；超时、断开、IncompleteRead 都无法区分是否已处理，
     保守不重试，避免重复提交。stale 连接的免费重试仅限幂等方法。
     """
+    timeout = _validate_timeout(timeout)
     budget = budget or _RetryBudget(retry, timeout)
     url, headers = _extract_userinfo(url, headers)
     redirects = 0
@@ -1052,7 +1445,12 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                 # 一次把 desync 窗口缩到最小，命中就换新连接。
                 _close_connections([conn])
                 conn, reused, born = _new_http_connection(key, timeout), \
-                    False, time.monotonic()
+                    False, _born_now()
+            # Every path out of the try must settle the connection
+            # (pooled or closed); the finally closes it if an
+            # unexpected exception (raising property, garbage
+            # metadata, ...) escapes the specific handlers.
+            settled = False
             try:
                 send_headers = headers
                 if body is None and method in ('POST', 'PUT', 'PATCH') \
@@ -1060,30 +1458,58 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                     send_headers = {**headers, 'Content-Length': '0'}
                 conn.request(method, target, body=body, headers=send_headers)
                 response = conn.getresponse()
-                status, reason, response_headers = response.status, response.reason, response.msg
-                length = response.length
+                status = response.status
+                if type(status) is not int or not 100 <= status <= 599 \
+                        or (100 <= status < 200 and status != 101):
+                    # _HTTPResponse already skips interim 1xx; one
+                    # reaching here (foreign connection class) must
+                    # never be treated as final or pooled, or the
+                    # real final response desyncs the next request.
+                    raise http.client.HTTPException(
+                        f'unexpected interim/invalid status: {status!r}')
+                try:
+                    reason = response.reason
+                except Exception:
+                    reason = ''
+                response_headers = response.msg
+                try:
+                    length = response.length
+                except Exception:
+                    length = None
+                if type(length) is not int or length < 0:
+                    length = None
                 data, consumed = _read_pooled_body(response, status, need_body)
                 # consumed 只说明字节数对得上；fp 没关（isclosed
                 # 为假）说明 http.client 状态机还没复位，连接回池
                 # 后下一次请求会 CannotSendRequest。两道都过才回池
-                # （无 isclosed 的假响应以 consumed 为准）。
-                isclosed = getattr(response, 'isclosed', None)
+                # （无 isclosed 属性的假响应以 consumed 为准；
+                # isclosed 存在却不可调用/抛错则保守不回池）。
+                _missing = object()
                 try:
-                    fp_closed = not callable(isclosed) or isclosed()
+                    isclosed = getattr(response, 'isclosed', _missing)
+                    fp_closed = isclosed is _missing or (
+                        callable(isclosed) and bool(isclosed()))
                 except Exception:
                     fp_closed = False
-                reusable = consumed and not response.will_close and method != 'HEAD' \
-                    and fp_closed \
-                    and len(data) <= _HTTP_POOL_REUSE_MAX_BODY \
-                    and (length is None or length <= _HTTP_POOL_REUSE_MAX_BODY) \
-                    and not _connection_has_unread_data(conn)
+                try:
+                    reusable = consumed and not response.will_close \
+                        and method not in ('HEAD', 'CONNECT') \
+                        and status != 101 and fp_closed \
+                        and len(data) <= _HTTP_POOL_REUSE_MAX_BODY \
+                        and (length is None
+                             or length <= _HTTP_POOL_REUSE_MAX_BODY) \
+                        and not _connection_has_unread_data(conn)
+                except Exception:
+                    reusable = False
                 if reusable:
                     _return_http_connection(key, conn, born)
                 else:
                     _close_connections([conn])
+                settled = True
             except (ConnectionRefusedError, socket.gaierror) as e:
                 # 连接建立/DNS 阶段失败，请求确证未送达：所有方法可重试。
                 _close_connections([conn])
+                settled = True
                 logger.error(f'urllib {url}\n{str(e)[:100]}', silence=silence)
                 if not budget.can_retry():
                     raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
@@ -1091,6 +1517,7 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                 continue
             except socket.timeout:
                 _close_connections([conn])
+                settled = True
                 logger.error(f'urllib timeout {url=}', silence=silence)
                 if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
                     raise TimeoutError(f'url={_mask_url_userinfo(url)!r}') from None
@@ -1098,6 +1525,7 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                 continue
             except (http.client.RemoteDisconnected, BrokenPipeError) as e:
                 _close_connections([conn])
+                settled = True
                 _drop_idle_connections(key)  # server may have restarted
                 # 只有复用的连接才可能是“空闲时被服务器关闭、请求没送达”；
                 # 且即便如此也只对幂等方法免费重试，非幂等可能已处理。
@@ -1112,6 +1540,7 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                 continue
             except (OSError, http.client.HTTPException) as e:
                 _close_connections([conn])
+                settled = True
                 logger.error(f'urllib {url}\n{str(e)[:100]}', silence=silence)
                 if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
                     raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
@@ -1120,7 +1549,11 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
             except (ValueError, UnicodeError) as e:
                 # 畸形头值/主机名编码失败：重试也不会好，统一契约异常。
                 _close_connections([conn])
+                settled = True
                 raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
+            finally:
+                if not settled:
+                    _close_connections([conn])
             if status in _TRANSIENT_STATUSES and budget.can_retry() \
                     and (status == 429 or method in _IDEMPOTENT_METHODS):
                 logger.error(f'urllib {status=} {url=}', silence=silence)
@@ -1208,15 +1641,16 @@ def _urllib_request(url, method, body, headers, timeout, budget, silence,
     判定也用 pending 的最终方法。每次尝试新建 Request，避免
     代理/重定向对 Request 的原地修改污染重试。
     """
+    timeout = _validate_timeout(timeout)
     state = _RedirectState(redirects)
     opener = _build_http_opener(proxy, _SafeRedirectHandler(state))
     url, headers = _extract_userinfo(url, headers)
 
     def adopt_pending():
         nonlocal url, method, body, headers
-        if state.pending is not None:
-            url, method, body, headers = state.pending
-            state.pending = None
+        pending, state.pending = state.pending, None
+        if isinstance(pending, tuple) and len(pending) == 4:
+            url, method, body, headers = pending
 
     while True:
         data = body
@@ -1279,6 +1713,10 @@ def _urllib_request(url, method, body, headers, timeout, budget, silence,
 def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0, headers=None, req_only=False,
                     http_proxy='', get_json=False, save_path='', retry=5, silence=False, res_only=False,
                     method=None):
+    if not req_only:
+        # Invalid timeout is a caller bug: ValueError before any
+        # pool/network state is touched (see _validate_timeout).
+        timeout = _validate_timeout(timeout)
     _json = json.dumps(_json).encode('utf-8') if _json else None
     # 旧语义：带 _json 时即便显式 method='GET' 也发 POST（无调用方
     # 依赖 GET 带 JSON body，恢复旧行为避免静默行为变化）。

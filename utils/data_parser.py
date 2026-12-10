@@ -87,12 +87,20 @@ def _as_bool(value):
 
 
 # Junk that .strm files and sloppy servers prepend to a path/URL: a
-# UTF-8 BOM, zero-width characters, NUL and other control characters,
-# plus plain whitespace.  None of it can start a real media path, and
-# leaving it in place once made ``\ufeffhttps://...`` classify as a
+# UTF-8 BOM, zero-width/format characters, NUL and other control
+# characters, plus whitespace in every Unicode spelling (NBSP,
+# ideographic space, NEL, line/paragraph separators, ...).  None of
+# it can start a real media path, and leaving it in place once made
+# ``\ufeffhttps://...`` (and ``\xa0https://...``) classify as a
 # local file (mount translation then produced an unplayable path).
 _PATH_HEAD_JUNK = ''.join(
-    chr(code) for code in range(0x21)) + '\x7f\ufeff\u200b\u200c\u200d\u2060'
+    chr(code) for code in range(0x21)) + (
+        '\x7f\x85\xa0\u00ad\u061c\u1680\u180e'
+        '\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009'
+        '\u200a\u200b\u200c\u200d\u200e\u200f\u2028\u2029\u202a\u202b'
+        '\u202c\u202d\u202e\u202f\u205f\u2060\u2061\u2062\u2063\u2064'
+        '\u2066\u2067\u2068\u2069\u206a\u206b\u206c\u206d\u206e\u206f'
+        '\u3000\ufeff\ufff9\ufffa\ufffb')
 
 
 def _clean_path_head(path):
@@ -106,19 +114,28 @@ def _clean_path_head(path):
 # and a single-letter scheme is a Windows drive (``C://media``,
 # ``C:\media``), never a URL -- ``a://host`` is indistinguishable
 # from drive ``A:`` and the drive reading wins deliberately.
+# ``blob:`` joins ``data:``/``magnet:`` as an opaque remote source:
+# a browser blob URL names no local file a mount could translate,
+# whatever inner scheme it wraps (``blob:https://...``).
 _KNOWN_REMOTE_SCHEMES = frozenset((
     'http', 'https', 'ftp', 'ftps', 'sftp', 'rtsp', 'rtsps', 'rtmp',
     'rtmps', 'smb', 'nfs', 'webdav', 'dav', 'davs', 'mms', 'mmsh',
-    'udp', 'tcp', 'rtp', 'srt', 'data', 'magnet'))
+    'udp', 'tcp', 'rtp', 'srt', 'data', 'magnet', 'blob'))
+# Whitespace between the colon and the slashes/host (``https: //h``)
+# is the same sloppy spelling family as the single-slash form; a
+# single-letter scheme stays a drive (``C: \media`` never matches
+# the known-scheme check, and the slashes check rejects length 1).
 _RE_SCHEME_SLASHES = re.compile(
-    r'([a-z][a-z0-9+.-]*):[\\/]{2}', re.I)
+    r'([a-z][a-z0-9+.-]*):\s*[\\/]{2}', re.I)
 _RE_KNOWN_SCHEME = re.compile(
-    r'([a-z][a-z0-9+.-]*):(?:[\\/]|[^\\/\s])', re.I)
-_RE_HTTP_PATH = re.compile(r'https?:[\\/]*[^\\/\s]', re.I)
+    r'([a-z][a-z0-9+.-]*):\s*(?:[\\/]|[^\\/\s])', re.I)
+_RE_HTTP_PATH = re.compile(r'https?:\s*[\\/]*[^\\/\s]', re.I)
 _RE_PROTOCOL_RELATIVE = re.compile(r'(?:[\\/]{2})')
 _RE_UNC_PATH = re.compile(r'\\\\')
-_RE_FILE_URL = re.compile(
-    r'file:(?:[\\/]{2}|[\\/]|[a-zA-Z]:[\\/]|$)', re.I)
+# Every ``file:`` spelling is a file URL, including the opaque
+# ``file:host/e.mkv`` / ``file:C:e.mkv`` forms: leaving those
+# unconverted fed the literal ``file:...`` text to mount translation.
+_RE_FILE_URL = re.compile(r'file:', re.I)
 
 
 def _is_http_path(path, protocol_relative=False):
@@ -186,11 +203,18 @@ def _source_is_remote(source, strm=False):
 
 
 def _is_strm_path(path):
-    """True when a path names a .strm file, in any case/spelling."""
+    """True when a path names a .strm file, in any case/spelling.
+
+    A query/fragment is stripped for URL-shaped spellings (any
+    ``scheme:`` form, not only ``scheme://``); a plain local path
+    keeps it, since ``?``/``#`` can be literal filename characters
+    there and the server Path field carries no query to strip.
+    """
     cleaned = _clean_path_head(path).strip()
-    cleaned = cleaned.split('?', 1)[0].split('#', 1)[0] \
-        if '://' in cleaned else cleaned
-    return cleaned.replace('\\', '/').rstrip('/').lower() \
+    if '://' in cleaned or _RE_KNOWN_SCHEME.match(cleaned) \
+            or _RE_FILE_URL.match(cleaned):
+        cleaned = cleaned.split('?', 1)[0].split('#', 1)[0]
+    return cleaned.replace('\\', '/').rstrip('/.').lower() \
         .endswith('.strm')
 
 
@@ -198,7 +222,7 @@ def _is_strm_source(file_path, source):
     """One strm test: .strm file path or a ``strm`` container."""
     container = _str_or_empty(
         source.get('Container') if isinstance(source, dict) else '') \
-        .strip().lstrip('.').lower()
+        .strip().strip('.').strip().lower()
     return container == 'strm' or _is_strm_path(file_path)
 
 
@@ -208,17 +232,26 @@ def _file_url_to_path(path):
     ``file:///m/e.mkv`` -> ``/m/e.mkv``, ``file:///C:/e.mkv`` ->
     ``C:/e.mkv``, ``file://server/share/e.mkv`` ->
     ``//server/share/e.mkv`` (a UNC spelling mount translation and
-    the player both understand), percent-escapes decoded.
+    the player both understand), percent-escapes decoded.  The
+    ``localhost`` authority is this machine, not a UNC server:
+    ``file://localhost/m/e.mkv`` -> ``/m/e.mkv``.  Opaque spellings
+    lose only the scheme: ``file:host/e.mkv`` -> ``host/e.mkv``,
+    ``file:C:e.mkv`` -> ``C:e.mkv``.
     """
     cleaned = _clean_path_head(path)
     if not _RE_FILE_URL.match(cleaned):
         return path if isinstance(path, str) else ''
-    rest = cleaned[len('file:'):].replace('\\', '/')
+    rest = cleaned[len('file:'):].lstrip()
+    rest = rest.replace('\\', '/')
     rest = urllib.parse.unquote(rest)
     if rest.startswith('//'):
         rest = rest[2:]
         if rest.startswith('/'):
             return rest[1:] if re.match(r'/[a-zA-Z]:/', rest) else rest
+        host, slash, tail = rest.partition('/')
+        if host.lower().rstrip('.') == 'localhost':
+            tail = f'/{tail}' if slash else '/'
+            return tail[1:] if re.match(r'/[a-zA-Z]:/', tail) else tail
         return f'//{rest}'
     return rest
 
@@ -238,7 +271,8 @@ def _normalize_http_url(path):
     cleaned = _clean_path_head(path).strip()
     match = re.match(r'(https?):(.*)$', cleaned, re.I | re.S)
     if match:
-        rest = match.group(2).lstrip('/\\')
+        rest = match.group(2).lstrip()
+        rest = rest.lstrip('/\\').lstrip()
         return f'{match.group(1).lower()}://{rest}'
     if _RE_PROTOCOL_RELATIVE.match(cleaned):
         return 'http://' + cleaned.lstrip('/\\')
@@ -319,24 +353,58 @@ def _id_variants(value):
 def _find_by_id(candidates, value, id_of):
     """Candidate whose id matches ``value``, exact spelling first.
 
-    Respelled ids (zero-padded, int vs string, GUID case, ``+`` vs
-    space) match through :func:`_id_variants`; ``None`` when nothing
-    matches, so callers fall back instead of raising ``IndexError``.
+    Three tiers, each required to be unambiguous: the literal wire
+    spelling, the canonical ``id_key`` respelling (zero-padded, int
+    vs string, GUID case), then ``+``/space/percent variants
+    (:func:`_id_variants`).  A tier matching several distinct
+    candidates is ambiguous and returns ``None`` -- first-wins once
+    picked the ``0123``/Padded source for a ``00123`` query whose
+    playing path was the ``123``/Plain one, and the same for GUID
+    case pairs and ``a+b`` vs ``a b`` under an ``a%20b`` query.
+    Callers then fall back (prefer/first source, constructed path)
+    instead of inheriting from a guessed entry, per the
+    ambiguous-identity-inherits-nothing rule.  Duplicate listings of
+    one identical entry still count as that entry, and an exact
+    unique match still beats every respelling.
     """
     target = id_key(value)
     if target is None:
         return None
+    wire = normalize_id(value)
     variants = _id_variants(value)
-    variant_match = None
+    tiers = ([], [], [])
     for candidate in candidates:
-        key = id_key(id_of(candidate))
-        if key == target:
-            return candidate
-        if variant_match is None and key is not None \
-                and key in _id_variants(id_of(candidate)) \
-                and variants & _id_variants(id_of(candidate)):
-            variant_match = candidate
-    return variant_match
+        candidate_id = id_of(candidate)
+        key = id_key(candidate_id)
+        if key is None:
+            continue
+        if normalize_id(candidate_id) == wire:
+            tiers[0].append(candidate)
+        elif key == target:
+            tiers[1].append(candidate)
+        elif variants & _id_variants(candidate_id):
+            tiers[2].append(candidate)
+    for tier in tiers:
+        if not tier:
+            continue
+        if all(candidate == tier[0] for candidate in tier):
+            return tier[0]
+        return None
+    return None
+
+
+def _quote_wire(text, safe='{}'):
+    """``urllib.parse.quote`` that survives lone surrogates.
+
+    A JSON ``"\\ud800"`` in a source id or token reaches here as a
+    lone surrogate, which ``quote`` rejects with
+    ``UnicodeEncodeError``.  Encoding with ``surrogatepass`` first
+    percent-encodes the surrogate's UTF-8-shaped bytes instead, so
+    distinct surrogates stay distinct (``\\ud800`` vs ``\\ud801``
+    vs a real U+FFFD) and nothing crashes.
+    """
+    return urllib.parse.quote_from_bytes(
+        text.encode('utf-8', 'surrogatepass'), safe=safe)
 
 
 def _url_id(value):
@@ -362,7 +430,7 @@ def _url_id(value):
         digest = hashlib.sha256(wire.encode('utf-8', 'surrogatepass')) \
             .hexdigest()[:32]
         wire = f'{wire[:200]}-{digest}'
-    return urllib.parse.quote(wire, safe='{}')
+    return _quote_wire(wire, safe='{}')
 
 
 def _url_token(value):
@@ -377,7 +445,7 @@ def _url_token(value):
     wire = value if isinstance(value, str) else str(value)
     if '%' in wire:
         wire = urllib.parse.unquote(wire)
-    return urllib.parse.quote(wire, safe='{}')
+    return _quote_wire(wire, safe='{}')
 
 
 
@@ -574,69 +642,218 @@ def _safe_codec(value):
     """Subtitle codec as a URL extension; injection tails dropped."""
     text = _str_or_empty(value).strip().lstrip('.')
     match = re.match(r'[A-Za-z0-9]{1,10}', text)
-    return match.group(0) if match else 'srt'
+    return match.group(0).lower() if match else 'srt'
+
+
+def _parse_jellyfin_auth(value):
+    """``MediaBrowser k="v", ...`` header as a lower-keyed dict.
+
+    Values may contain ``=`` (a base64 token's ``==`` padding once
+    made the pair split into four parts and the token was dropped)
+    and quoted values may contain commas; keys match
+    case-insensitively.  A non-string header degrades to ``{}``.
+    """
+    if not isinstance(value, str):
+        return {}
+    pairs = re.findall(
+        r'([A-Za-z][\w-]*)\s*=\s*("[^"]*"|\'[^\']*\'|[^,]*)', value)
+    return {key.lower(): raw.strip().strip('"\'').strip()
+            for key, raw in pairs}
+
+
+def _parse_server_address(value, is_emby):
+    """``(scheme, netloc)`` from an ApiClient ``_serverAddress``.
+
+    The netloc keeps any reverse-proxy base path (``host/jellyfin``)
+    because stream/subtitle URLs are built as
+    ``scheme://netloc[/emby]/videos/...``.  Spellings normalized:
+    trailing slashes (``http://host:8096/``), an already-present
+    ``/emby`` base on an Emby server (else ``/emby/emby/``),
+    protocol-relative ``//host:8096``, a bare ``host:8096``, and
+    scheme case/spacing.  Malformed values degrade to
+    ``('http', '')`` rather than raising.
+    """
+    text = _clean_path_head(_str_or_empty(value)).strip()
+    match = re.match(r'(https?):\s*[\\/]*(.*)$', text, re.I | re.S)
+    if match:
+        scheme, rest = match.group(1).lower(), match.group(2)
+    else:
+        scheme, rest = 'http', text.lstrip('/\\')
+    rest = rest.replace('\\', '/')
+    rest = rest.split('?', 1)[0].split('#', 1)[0].strip()
+    rest = rest.rstrip('/\\')
+    if is_emby and rest.lower().endswith('/emby'):
+        rest = rest[:-len('/emby')].rstrip('/\\')
+    return scheme, rest
+
+
+def _join_server_url(scheme, netloc, url):
+    """Subtitle DeliveryUrl as an absolute URL, or ``None``.
+
+    The server may hand back an absolute URL on another host (used
+    as-is, never spliced after our netloc), a protocol-relative
+    URL, or a server-relative path with or without its leading
+    slash (joined with exactly one).  Spaces/controls/surrogates
+    are percent-encoded; existing escapes and the query survive.
+    Non-string/empty values return ``None`` so callers fall back.
+    """
+    if not isinstance(url, str):
+        return None
+    text = _clean_path_head(url).strip()
+    if not text:
+        return None
+    if _is_http_path(text):
+        absolute = _normalize_http_url(text)
+    elif _RE_PROTOCOL_RELATIVE.match(text) \
+            and not _RE_UNC_PATH.match(text):
+        absolute = f'{scheme}://' + re.sub(r'^[\\/]+', '', text)
+    elif _is_remote_path(text):
+        absolute = text
+    elif _RE_FILE_URL.match(text) or _RE_UNC_PATH.match(text) \
+            or re.match(r'[a-zA-Z]:[\\/]', text):
+        return _local_path(text)  # a local subtitle path
+    else:
+        absolute = f'{scheme}://{netloc}/' \
+            + text.replace('\\', '/').lstrip('/')
+    return _quote_wire(
+        absolute, safe=":/?#[]@!$&'()*+,;=~%{}-._")
 
 
 def parse_received_data_emby(received_data):
-    extra_data = received_data['extraData']
-    show_version_info(extra_data=extra_data)
-    main_ep_info = extra_data['mainEpInfo'] or {}
-    episodes_info = extra_data.get('episodesInfo') or []
-    playlist_info = extra_data.get('playlistInfo') or []
+    # Every top-level field degrades to its empty form when the
+    # userscript/server sends a malformed type (a list mainEpInfo, a
+    # string ApiClient, an int playbackUrl, ...): playlist building
+    # downstream already copes with empty values, raising here lost
+    # the whole playback instead.
+    if not isinstance(received_data, dict):
+        received_data = {}
+    extra_data = received_data.get('extraData')
+    if not isinstance(extra_data, dict):
+        extra_data = {}
+    try:
+        show_version_info(extra_data=extra_data)
+    except Exception:
+        pass
+    main_ep_info = extra_data.get('mainEpInfo')
+    if not isinstance(main_ep_info, dict):
+        main_ep_info = {}
+    episodes_info = extra_data.get('episodesInfo')
+    if not isinstance(episodes_info, (list, tuple)):
+        episodes_info = []
+    playlist_info = extra_data.get('playlistInfo')
+    if not isinstance(playlist_info, (list, tuple)):
+        playlist_info = []
     # 随机播放剧集媒体库时，油猴没获取其他集的 Emby 标题，导致第一集回传数据失败，暂不处理。
     try:
         emby_title = main_ep_to_title(main_ep_info) \
             if not playlist_info else None
     except Exception:
         emby_title = None
-    intro_time = main_ep_intro_time(main_ep_info) or {}
-    api_client = received_data['ApiClient']
-    url = urllib.parse.urlparse(received_data['playbackUrl'])
-    headers = received_data['request'].get('headers', {})
-    is_emby = True if '/emby/' in url.path else False
-    jellyfin_auth = headers.get('X-Emby-Authorization', headers.get('Authorization')) if not is_emby else ''
-    jellyfin_auth = [i.replace('\'', '').replace('"', '').strip().split('=')
-                     for i in (jellyfin_auth or '').split(',')] if not is_emby else []
-    jellyfin_auth = dict((i[0], i[1]) for i in jellyfin_auth if len(i) == 2)
+    try:
+        intro_time = main_ep_intro_time(main_ep_info)
+    except Exception:
+        intro_time = None
+    if not isinstance(intro_time, dict):
+        intro_time = {}
+    api_client = received_data.get('ApiClient')
+    if not isinstance(api_client, dict):
+        api_client = {}
+    playback_url = received_data.get('playbackUrl')
+    url = urllib.parse.urlparse(
+        playback_url if isinstance(playback_url, str) else '')
+    request = received_data.get('request')
+    headers = request.get('headers') if isinstance(request, dict) \
+        else None
+    if not isinstance(headers, dict):
+        headers = {}
+    is_emby = '/emby/' in url.path
+    header_map = {key.lower(): value for key, value in headers.items()
+                  if isinstance(key, str)}
+    jellyfin_auth = {} if is_emby else _parse_jellyfin_auth(
+        header_map.get('x-emby-authorization')
+        or header_map.get('authorization'))
 
     query = dict(urllib.parse.parse_qsl(url.query))
     query: dict
-    path_parts = [str(i) for i in url.path.split('/')]
-    item_id = urllib.parse.unquote(
-        path_parts[path_parts.index('Items') + 1]) \
-        if 'Items' in path_parts else ''
+    # The item id is the segment after ``Items`` (any case); a URL
+    # ending at ``.../Items`` has no item id and degrades to ''
+    # instead of raising IndexError.
+    path_parts = url.path.split('/')
+    item_id = ''
+    for index, part in enumerate(path_parts):
+        if part.lower() == 'items':
+            if index + 1 < len(path_parts):
+                item_id = urllib.parse.unquote(path_parts[index + 1])
+            break
     media_source_id = query.get('MediaSourceId')
     api_key = query.get('X-Emby-Token', '') if is_emby \
-        else jellyfin_auth.get('Token', '')
-    server_address = _str_or_empty(api_client.get('_serverAddress'))
-    scheme, _, netloc = server_address.partition('://')
-    if not netloc:
-        scheme, netloc = 'http', server_address
+        else jellyfin_auth.get('token', '')
+    scheme, netloc = _parse_server_address(
+        api_client.get('_serverAddress'), is_emby)
     device_id = query.get('X-Emby-Device-Id', '') if is_emby \
-        else jellyfin_auth.get('DeviceId', '')
+        else jellyfin_auth.get('deviceid', '')
     sub_index = _safe_int(query.get('SubtitleStreamIndex'), default=-1)
     logger_setup(api_key=api_key, netloc=netloc)
 
-    data = received_data['playbackData']
-    media_sources = [source for source in data.get('MediaSources') or []
-                     if isinstance(source, dict)]
+    data = received_data.get('playbackData')
+    if not isinstance(data, dict):
+        data = {}
+    raw_sources = data.get('MediaSources')
+    media_sources = [source for source in raw_sources
+                     if isinstance(source, dict)] \
+        if isinstance(raw_sources, (list, tuple)) else []
     play_session_id = data.get('PlaySessionId', '')
+    if isinstance(play_session_id, bool) or not isinstance(
+            play_session_id, (str, int, float)):
+        play_session_id = ''
     media_source_info = None
     if media_source_id and media_source_id != 'undefined':  # jellyfin 10.10.6
         # The query spelling need not equal the source Id spelling:
         # '0123' vs '123', int vs string, GUID case, and a raw '+'
         # decoded to a space by parse_qsl all name the same source.
-        # Exact id_key matches win over +/-space respellings; no
-        # match at all (stale id) falls back like a missing one
-        # instead of raising IndexError.
+        # Exact literal matches win over respellings; an ambiguous
+        # respelling (several sources share the canonical key) and
+        # a stale id with no match both fall through to the
+        # item/path evidence below instead of first-wins.
         media_source_info = _find_by_id(
             media_sources, media_source_id,
             lambda source: source.get('Id'))
+        if media_source_info is None and len(media_sources) > 1:
+            # The playing source was named, just ambiguously: a
+            # unique ItemId match, then a unique path match against
+            # the main item's Path, then a unique Name appearing in
+            # that path's basename (strm alternates), identify it.
+            # Only a still-ambiguous result reaches version_prefer.
+            main_path = _clean_path_value(main_ep_info.get('Path'))
+
+            def unique_source(candidates):
+                return candidates[0] if len(candidates) == 1 else None
+
+            media_source_info = unique_source([
+                source for source in media_sources
+                if id_key(item_id) is not None
+                and id_key(source.get('ItemId')) == id_key(item_id)])
+            if media_source_info is None and main_path:
+                media_source_info = unique_source([
+                    source for source in media_sources
+                    if paths_equal(source.get('Path'), main_path)]) \
+                    or unique_source([
+                        source for source in media_sources
+                        if _paths_match(source.get('Path'), main_path)])
+            if media_source_info is None and main_path:
+                basename = _path_basename(main_path)
+                media_source_info = unique_source([
+                    source for source in media_sources
+                    if _safe_name_component(source.get('Name'))
+                    and _safe_name_component(source.get('Name'))
+                    in basename])
     if media_source_info is None:
         try:
             media_source_info = version_prefer_emby(media_sources) \
                 if len(media_sources) > 1 and is_emby else media_sources[0]
         except Exception:
+            media_source_info = media_sources[0] if media_sources else {}
+        if not isinstance(media_source_info, dict):
             media_source_info = media_sources[0] if media_sources else {}
     # Downstream identity and the stream URL use the source's own
     # wire spelling, not the query's respelling of it.
@@ -670,7 +887,9 @@ def parse_received_data_emby(received_data):
         source_map = [
             (source.get('Id'), ep.get('Path'))
             for ep in episodes_info if isinstance(ep, dict)
-            for source in ep.get('MediaSources', [])
+            for source in (ep.get('MediaSources')
+                           if isinstance(ep.get('MediaSources'),
+                                         (list, tuple)) else [])
             if isinstance(source, dict)
         ]  # episodes_info 由油猴拦截点击，手动请求时，会包含多版本条目，此时会解决下方的路径错误问题。4.9 非管理员 可能不全。
         mapped = _find_by_id(source_map, media_source_id,
@@ -688,7 +907,7 @@ def parse_received_data_emby(received_data):
     basename = _path_basename(file_path) \
         or _safe_name_component(media_source_info.get('Name'))
     container_name = _str_or_empty(media_source_info.get('Container')) \
-        .strip().lstrip('.')
+        .strip().strip('.')
     source_container = f'.{container_name}' if re.fullmatch(
         r'[A-Za-z0-9]{1,10}', container_name) else ''
     # The stream container is the media's, never '.strm': an
@@ -759,7 +978,9 @@ def parse_received_data_emby(received_data):
     else:
         media_path = stream_url
 
-    media_streams = media_source_info.get('MediaStreams') or []
+    media_streams = media_source_info.get('MediaStreams')
+    if not isinstance(media_streams, (list, tuple)):
+        media_streams = []
     # mpv 可传递首集内封字幕选中序号，其他播放器由播放器自身规则决定。
     sub_index, sub_inner_idx, sub_dict = subtitle_checker(media_streams, sub_index, mount_disk_mode, log=True)
     # The dashed-GUID segment only makes sense for a 32-hex item id;
@@ -773,12 +994,22 @@ def parse_received_data_emby(received_data):
         fallback_sub = f'{extra_str}/videos/{sub_jellyfin_str}{_url_id(item_id)}{sub_emby_str}/Subtitles' \
                        f'/{_safe_int(sub_index)}/0/Stream.{sub_codec}?api_key={_url_token(api_key)}'
         # pot 240618 不支持 emby DeliveryUrl 的 vtt 格式，实际是 srt。
-        sub_delivery_url = sub_dict.get('Codec') not in ('sup', 'srt') and sub_dict.get('DeliveryUrl') or fallback_sub
+        delivery_url = sub_dict.get('DeliveryUrl') \
+            if _str_or_empty(sub_dict.get('Codec')).strip().lower() \
+            not in ('sup', 'srt') else None
+        sub_delivery_url = delivery_url if isinstance(
+            delivery_url, str) and _clean_path_head(
+                delivery_url).strip() else fallback_sub
     else:
         sub_delivery_url = None
 
     if not sub_delivery_url and configs.raw.get('dev', 'sub_extract_priority', fallback='') and main_ep_info:
-        if sub_all_match := sub_via_other_media_version(main_ep_info.get('MediaSources') or []):
+        main_sources = main_ep_info.get('MediaSources')
+        if isinstance(sub_all_match := sub_via_other_media_version(
+                [source for source in main_sources
+                 if isinstance(source, dict)]
+                if isinstance(main_sources, (list, tuple)) else []),
+                dict) and sub_all_match:
             _sub_source_id, _sub_index, _sub_codec = list(sub_all_match.values())[0]
             if not any(_id_variants(key) & _id_variants(media_source_id)
                        for key in sub_all_match):
@@ -786,7 +1017,7 @@ def parse_received_data_emby(received_data):
                 sub_delivery_url = f'{extra_str}/videos/{sub_jellyfin_str}{_url_id(item_id)}{sub_emby_str}/Subtitles' \
                                    f'/{_safe_int(_sub_index)}/0/Stream.{_safe_codec(_sub_codec)}?api_key={_url_token(api_key)}'
                 logger.info(f'other version sub found, url={sub_delivery_url}')
-    sub_file = f'{scheme}://{netloc}{sub_delivery_url}' if sub_delivery_url else None
+    sub_file = _join_server_url(scheme, netloc, sub_delivery_url)
     if _path_extension(file_path).lower() == '.m3u8' \
             and _is_http_path(file_path, protocol_relative=is_strm):
         media_path = stream_url = _normalize_http_url(file_path)
@@ -1121,7 +1352,9 @@ def list_episodes(data: dict):
             # 1.0 vs 1 agree at any magnitude.
             _key = episode_key(ep)
             identity_ids = {id_key(ep.get('Id'))}
-            for source in ep.get('MediaSources') or []:
+            ep_sources = ep.get('MediaSources')
+            for source in ep_sources if isinstance(
+                    ep_sources, (list, tuple)) else []:
                 if isinstance(source, dict):
                     identity_ids.add(id_key(source.get('ItemId')))
             identity_ids.discard(None)
@@ -1226,7 +1459,7 @@ def list_episodes(data: dict):
         fake_name = os.path.splitdrive(file_path)[1].replace('/', '__').replace('\\', '__')
 
         container_name = _str_or_empty(source_info.get('Container')) \
-            .strip().lstrip('.')
+            .strip().strip('.')
         source_container = f'.{container_name}' if re.fullmatch(
             r'[A-Za-z0-9]{1,10}', container_name) else ''
         # The source's own Container is authoritative for the stream:
@@ -1459,32 +1692,32 @@ def list_episodes(data: dict):
                 or match_version_range(data['server_version'], '0-4.8.99')):
             return episodes_data
 
-        # 去重以 (集, 身份来源, media source id 比较键) 为准：旧形态
-        # 条目与展开的 alternate 指向同一个源时只留一份，两种先后
-        # 顺序都一样；跨集恰好同 Id（畸形数据/Id 复用）不能误删整集。
-        # 身份来源必须进键：真实 source id、源自己的 ItemId、父条目
-        # Id 兜底是三个命名空间，alternate 的 ItemId 恰等于默认源
-        # source id 或父条目 Id 时，正在播放的 alternate 不能被当作
-        # 重复丢弃。fallback 身份（非真实 source id）还要带路径判别：
-        # 同一集多个无 id 源共享父 Id 兜底，路径不同就是不同版本，
-        # 只有同路径的重复列出才去重。比较走 id_key，'0123' 与 123
-        # 是同一个源；写回条目的仍是线格式 id。
+        # 去重以 (集, 身份来源, media source id 比较键, 版本判别)
+        # 为准：旧形态条目与展开的 alternate 指向同一个源时只留
+        # 一份，两种先后顺序都一样；跨集恰好同 Id（畸形数据/Id
+        # 复用）不能误删整集。身份来源必须进键：真实 source id、
+        # 源自己的 ItemId、父条目 Id 兜底是三个命名空间，
+        # alternate 的 ItemId 恰等于默认源 source id 或父条目 Id
+        # 时，正在播放的 alternate 不能被当作重复丢弃。版本判别
+        # 对真实 source id 同样必需：同一集两个版本共享一个
+        # source id（1080p/720p 同为 'shared'）时，路径不同就是
+        # 不同版本，只按 id 去重会丢掉正在播放的 alternate 并把
+        # start_sec 记到默认版本头上。比较走 id_key，'0123' 与
+        # 123 是同一个源；写回条目的仍是线格式 id。
         seen_sources = set()
 
         def dedup_key(scope, origin, source_id, path, name, container=''):
-            if origin == 'source':
-                return scope, origin, id_key(source_id)
-            # Fallback/path identities discriminate by normalized
-            # path (case/separator/Unicode drift folds, so a Jellyfin
-            # duplicate listed with different case still dedups);
-            # pathless entries discriminate by name *and* container,
-            # so same-Name mkv/mp4 alternates are both kept.
+            # Discriminate by normalized path (case/separator/
+            # Unicode drift folds, so a duplicate listed with
+            # different case still dedups); pathless entries
+            # discriminate by name *and* container, so same-Name
+            # mkv/mp4 alternates are both kept.
             if path:
                 discriminator = _path_key(path)
             else:
                 discriminator = '{}\x00{}'.format(
                     _safe_name_component(name).casefold(),
-                    _str_or_empty(container).strip().lstrip('.').lower())
+                    _str_or_empty(container).strip().strip('.').lower())
             return scope, origin, id_key(source_id), discriminator
 
         flat_eps = []

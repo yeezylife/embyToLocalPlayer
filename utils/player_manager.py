@@ -28,7 +28,20 @@ def pick_strm_source(sources, media_source_id):
     playing version is not among the sources at all (ids changed server
     side), the first timed source is used as before, id included.
     """
-    timed = [s for s in sources if s.get('RunTimeTicks')]
+    if not isinstance(sources, (list, tuple)):
+        return None, False
+    sources = [s for s in sources if isinstance(s, dict)]
+
+    def timed_source(source):
+        ticks = source.get('RunTimeTicks')
+        # bool is an int subclass and a numeric string is not a
+        # duration mpv/server arithmetic can use; both used to be
+        # accepted as "timed" and then crash or mislead the caller.
+        return isinstance(ticks, (int, float)) \
+            and not isinstance(ticks, bool) \
+            and math.isfinite(ticks) and ticks > 0
+
+    timed = [s for s in sources if timed_source(s)]
     if not timed:
         return None, False
     # Duplicate Id entries happen: the playing version counts as timed if
@@ -39,7 +52,7 @@ def pick_strm_source(sources, media_source_id):
     wanted_key = identity_key(media_source_id)
     same_id = [s for s in sources
                if wanted_key is not None and identity_key(s.get('Id')) == wanted_key]
-    current_timed = next((s for s in same_id if s.get('RunTimeTicks')), None)
+    current_timed = next((s for s in same_id if timed_source(s)), None)
     if current_timed is not None:
         return current_timed, False
     return timed[0], bool(same_id)
@@ -367,64 +380,287 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
         return value if isinstance(value, (int, str)) else None
 
     @staticmethod
+    def _filename_variant(name, expected):
+        """Whether ``name`` is plausibly mpv's spelling of ``expected``.
+
+        mpv may normalize a loadfile filename (trailing slash,
+        percent-encoding, scheme/host case). Identity-by-elimination
+        may only consume an added entry whose name is such a variant:
+        a single added entry with an unrelated name is a legitimate
+        episode the adding thread appended while our loadfile was in
+        flight (or never landed), never proof of normalization.
+        """
+        if not isinstance(name, str) or not isinstance(expected, str):
+            return False
+        if name == expected:
+            return True
+
+        def normalized(value):
+            parts = urllib.parse.urlsplit(value)
+            if parts.scheme and parts.netloc:
+                path = urllib.parse.unquote(parts.path).rstrip('/')
+                return (parts.scheme.lower(), parts.netloc.lower(),
+                        path, parts.query)
+            return urllib.parse.unquote(value).rstrip('/')
+
+        try:
+            return normalized(name) == normalized(expected)
+        except ValueError:
+            return False
+
+    def _known_legit_filenames(self):
+        """Filenames of episodes the adding thread may append.
+
+        A newly appended entry carrying one of these names is a
+        legitimate episode, not our normalized copy/restored entry,
+        unless it is exactly the name we are looking for.
+        """
+        names = set()
+        for ep in getattr(self, 'playlist_data', {}).values() \
+                if isinstance(getattr(self, 'playlist_data', None), dict) \
+                else ():
+            if not isinstance(ep, dict):
+                continue
+            for field in ('stream_url', 'redirect_url'):
+                if isinstance(ep.get(field), str):
+                    names.add(ep[field])
+            cmd = ep.get('mpv_cmd')
+            if isinstance(cmd, (list, tuple)) and len(cmd) > 1 \
+                    and isinstance(cmd[1], str):
+                names.add(cmd[1])
+        return names
+
+    @classmethod
+    def _note_snapshot(cls, pending, playlist):
+        """Record a playlist signature for progress-aware retries."""
+        signature = tuple(
+            (repr(cls._entry_id_key(item)),
+             item.get('filename') if isinstance(item, dict) else None,
+             bool(item.get('playing')) if isinstance(item, dict) else False)
+            for item in playlist)
+        pending['_last_snapshot_sig'] = repr(hash(repr(signature)))
+        pending.pop('_last_error', None)
+
+    @staticmethod
     def _sanitize_pending(pending):
         """Validate/coerce a pending redirect record in place.
 
         Returns False when essential identity is unusable (caller
         abandons without touching the playlist). Malformed optional
         fields degrade to defaults instead of crashing the redirect
-        loop thread and leaving the pending record in place forever.
+        loop thread, leaving the pending record in place forever, or
+        -- worse -- being acted on as data (a string baseline used
+        to become Counter('abc') and loadfile an entry named 'a').
+        Every field used downstream is type-checked deeply here;
+        sanitize is idempotent because it runs on every pass.
         """
         if not isinstance(pending, dict):
             return False
         if not isinstance(pending.get('ne_url'), str) \
-                or not isinstance(pending.get('copy_filename'), str):
+                or not pending['ne_url'] \
+                or not isinstance(pending.get('copy_filename'), str) \
+                or not pending['copy_filename']:
             return False
-        for field in ('new_cmd', 'old_cmd'):
-            cmd = pending.get(field)
-            if cmd is not None and not (isinstance(cmd, (list, tuple))
-                                        and len(cmd) >= 2):
-                return False
-        if not pending.get('new_cmd'):
+        if not isinstance(pending.get('ne_re_url'), str) \
+                or not pending['ne_re_url']:
+            pending['ne_re_url'] = pending['copy_filename']
+
+        def valid_cmd(cmd):
+            return isinstance(cmd, (list, tuple)) and len(cmd) >= 2 \
+                and isinstance(cmd[0], str) and isinstance(cmd[1], str)
+
+        if not valid_cmd(pending.get('new_cmd')):
             return False
         pending['new_cmd'] = list(pending['new_cmd'])
-        if pending.get('old_cmd'):
-            pending['old_cmd'] = list(pending['old_cmd'])
-        cu_filenames = pending.get('cu_filenames')
-        if isinstance(cu_filenames, (list, tuple)):
-            pending['cu_filenames'] = tuple(
-                name for name in cu_filenames if isinstance(name, str))
-        else:
-            pending['cu_filenames'] = ()
-        if not isinstance(pending.get('attempts'), int) \
-                or isinstance(pending.get('attempts'), bool):
-            pending['attempts'] = 0
-        tracked = pending.get('tracked')
-        if tracked is not None:
-            if isinstance(tracked, list):
-                pending['tracked'] = [
-                    {'id': t.get('id'), 'filename': t.get('filename')}
-                    for t in tracked if isinstance(t, dict)]
+        if pending.get('old_cmd') is not None:
+            if valid_cmd(pending['old_cmd']):
+                pending['old_cmd'] = list(pending['old_cmd'])
             else:
+                pending.pop('old_cmd', None)
+
+        def clean_id(value):
+            if isinstance(value, bool):
+                return None
+            if isinstance(value, float):
+                return int(value) if math.isfinite(value) \
+                    and value.is_integer() else None
+            return value if isinstance(value, (int, str)) else None
+
+        def clean_int(value, default=0):
+            return value if isinstance(value, int) \
+                and not isinstance(value, bool) and value >= 0 else default
+
+        def clean_tracked(value):
+            if not isinstance(value, list):
+                return None
+            return [{'id': clean_id(t.get('id')),
+                     'filename': t['filename']}
+                    for t in value if isinstance(t, dict)
+                    and isinstance(t.get('filename'), str)
+                    and t['filename']]
+
+        def clean_counts(value):
+            if not isinstance(value, dict):
+                return None
+            return {name: count for name, count in value.items()
+                    if isinstance(name, str)
+                    and isinstance(count, int)
+                    and not isinstance(count, bool) and count >= 0}
+
+        def clean_id_keys(value):
+            if not isinstance(value, (set, list, tuple)):
+                return set()
+            keys = set()
+            for key in value:
+                # identity_key tuples, or raw scalar ids from a
+                # hand-built/legacy record.
+                if isinstance(key, tuple) and len(key) == 2 \
+                        and isinstance(key[0], str) \
+                        and isinstance(key[1], (int, str)) \
+                        and not isinstance(key[1], bool):
+                    keys.add(key)
+                elif isinstance(key, (int, str)) \
+                        and not isinstance(key, bool):
+                    normalized = identity_key(key)
+                    if normalized is not None:
+                        keys.add(normalized)
+            return keys
+
+        for field in ('cu_id', 'old_next_id', 'copy_id'):
+            pending[field] = clean_id(pending.get(field))
+        cu_filenames = pending.get('cu_filenames')
+        if isinstance(cu_filenames, str):
+            cu_filenames = (cu_filenames,)
+        pending['cu_filenames'] = tuple(
+            name for name in cu_filenames if isinstance(name, str)) \
+            if isinstance(cu_filenames, (list, tuple)) else ()
+        pending['attempts'] = clean_int(pending.get('attempts'))
+        pending['_no_progress'] = clean_int(pending.get('_no_progress'))
+        for field in ('acted', '_cu_restored', '_abandoning',
+                      '_cu_restore_unresolved', '_old_absent',
+                      '_abandon_copy_seen', '_abandon_old_removed'):
+            pending[field] = pending.get(field) is True
+        known = pending.get('known_filenames')
+        pending['known_filenames'] = [
+            name for name in known if isinstance(name, str)] \
+            if isinstance(known, (list, tuple, set)) else []
+        if not isinstance(pending.get('_progress_sig'), str):
+            pending.pop('_progress_sig', None)
+        if not isinstance(pending.get('_last_snapshot_sig'), str):
+            pending.pop('_last_snapshot_sig', None)
+        if pending.get('_last_error') not in ('snapshot',):
+            pending.pop('_last_error', None)
+
+        if 'tracked' in pending:
+            tracked = clean_tracked(pending.get('tracked'))
+            if tracked is None:
                 del pending['tracked']
+            else:
+                pending['tracked'] = tracked
+        desired = clean_tracked(pending.get('_abandon_desired')) \
+            if '_abandon_desired' in pending else None
+        if desired:
+            pending['_abandon_desired'] = desired
+        else:
+            pending.pop('_abandon_desired', None)
+
         restoring = pending.get('_restoring')
-        if restoring is not None and not (
-                isinstance(restoring, dict)
-                and isinstance(restoring.get('filename'), str)):
-            pending.pop('_restoring', None)
-        elif isinstance(restoring, dict):
-            if not isinstance(restoring.get('attempts'), int):
-                restoring['attempts'] = 0
-            if not isinstance(restoring.get('before_count'), int):
-                restoring['before_count'] = 0
-            keys = restoring.get('before_id_keys')
-            restoring['before_id_keys'] = set(keys) \
-                if isinstance(keys, (set, list, tuple)) else set()
-            if not isinstance(restoring.get('before_counts'), dict):
-                restoring['before_counts'] = {}
+        if restoring is not None:
+            if not (isinstance(restoring, dict)
+                    and isinstance(restoring.get('filename'), str)
+                    and restoring['filename']):
+                pending.pop('_restoring', None)
+            else:
+                restoring['attempts'] = clean_int(
+                    restoring.get('attempts'))
+                restoring['before_count'] = clean_int(
+                    restoring.get('before_count'))
+                restoring['before_id_keys'] = clean_id_keys(
+                    restoring.get('before_id_keys'))
+                restoring['before_counts'] = clean_counts(
+                    restoring.get('before_counts')) or {}
+                if restoring.get('purpose') not in (
+                        'legit', 'cu', 'original_next'):
+                    restoring['purpose'] = 'legit'
+
         identify = pending.get('_identify')
-        if identify is not None and not isinstance(identify, dict):
-            pending.pop('_identify', None)
+        if identify is not None:
+            # Essential identity: a malformed record must drop the
+            # pending state untouched, not proceed with a guessed
+            # copy identity.
+            if not isinstance(identify, dict) \
+                    or not isinstance(identify.get('ne_url'), str) \
+                    or not identify['ne_url'] \
+                    or not isinstance(identify.get('ne_re_url'), str) \
+                    or not identify['ne_re_url']:
+                return False
+            identify['use_ids'] = identify.get('use_ids') is True
+            identify['known_id_keys'] = clean_id_keys(
+                identify.get('known_id_keys'))
+            identify['pre_counts'] = clean_counts(
+                identify.get('pre_counts')) or {}
+            identify['pre_len'] = clean_int(identify.get('pre_len'))
+            cu_index = identify.get('cu_index')
+            identify['cu_index'] = cu_index if isinstance(cu_index, int) \
+                and not isinstance(cu_index, bool) else -1
+            tracked = clean_tracked(identify.get('tracked')) \
+                if 'tracked' in identify else None
+            if tracked is None:
+                identify.pop('tracked', None)
+            else:
+                identify['tracked'] = tracked
+            known = identify.get('known_filenames')
+            identify['known_filenames'] = [
+                name for name in known if isinstance(name, str)] \
+                if isinstance(known, (list, tuple, set)) else []
+
+        baseline = clean_counts(pending.get('_abandon_baseline')) \
+            if '_abandon_baseline' in pending else None
+        abandon_tracked = clean_tracked(pending.get('_abandon_tracked')) \
+            if '_abandon_tracked' in pending else None
+        if baseline is not None and abandon_tracked is not None:
+            pending['_abandon_baseline'] = baseline
+            pending['_abandon_tracked'] = abandon_tracked
+        else:
+            # Re-baseline from a fresh snapshot in the abandon path
+            # rather than acting on half-malformed state.
+            pending.pop('_abandon_baseline', None)
+            pending.pop('_abandon_tracked', None)
+        restores = pending.get('_abandon_restores')
+        pending['_abandon_restores'] = {
+            name: count for name, count in restores.items()
+            if isinstance(name, str) and isinstance(count, int)
+            and not isinstance(count, bool) and count >= 0} \
+            if isinstance(restores, dict) else {}
+
+        seen = pending.get('_order_seen')
+        clean_seen = []
+        if isinstance(seen, list):
+            for state in seen:
+                if not isinstance(state, (list, tuple)):
+                    continue
+                keys = []
+                for key in state:
+                    if isinstance(key, (list, tuple)) and key \
+                            and key[0] == 'id' and len(key) == 2 \
+                            and isinstance(key[1], tuple) \
+                            and len(key[1]) == 2 \
+                            and isinstance(key[1][0], str) \
+                            and isinstance(key[1][1], (int, str)):
+                        keys.append(('id', tuple(key[1])))
+                    elif isinstance(key, (list, tuple)) and len(key) == 3 \
+                            and key[0] == 'name' \
+                            and (key[1] is None
+                                 or isinstance(key[1], str)) \
+                            and isinstance(key[2], int) \
+                            and not isinstance(key[2], bool):
+                        keys.append(('name', key[1], key[2]))
+                    else:
+                        keys = None
+                        break
+                if keys is not None:
+                    clean_seen.append(tuple(keys))
+        pending['_order_seen'] = clean_seen
         return True
 
     @classmethod
@@ -465,38 +701,100 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
         """Locate the appended redirect copy against the pre-load baseline.
 
         Returns (index, filename, status): status 'ok', 'none' (no
-        added entry -- loadfile did not land) or 'ambiguous' (an entry
+        copy entry -- loadfile did not land) or 'ambiguous' (an entry
         was added but cannot be told apart from a legitimate one).
         A filename occurrence that already existed before loadfile is
         never the copy: the old unique-occurrence fallback consumed a
         pre-existing legit episode whose filename equalled the
         redirect URL, deleted the old next, and reported done -- even
         when the loadfile had timed out and never landed.
+
+        Identity-by-elimination is count- and name-aware: a single
+        new-id entry is the (normalized) copy only when its filename
+        is a plausible variant of the redirect URL and is not a
+        known legitimate filename. If the redirect filename's count
+        grew, the copy landed without a new id and the new-id entry
+        is a legit append -- it must never be consumed. If only a
+        known legit episode was appended, the copy is absent
+        ('none', retryable), not that episode.
         """
         from collections import Counter
-        ne_re_url = identify['ne_re_url']
-        ne_url = identify['ne_url']
-        pre_counts = Counter(identify.get('pre_counts') or {})
+        if not isinstance(identify, dict):
+            return None, None, 'ambiguous'
+        ne_re_url = identify.get('ne_re_url')
+        ne_url = identify.get('ne_url')
+        if not isinstance(ne_re_url, str) or not isinstance(ne_url, str):
+            return None, None, 'ambiguous'
+        pre_counts = Counter(
+            {name: count for name, count
+             in (identify.get('pre_counts') or {}).items()
+             if isinstance(name, str) and isinstance(count, int)
+             and not isinstance(count, bool)}
+            if isinstance(identify.get('pre_counts'), dict) else {})
+        known_names = {name for name
+                       in identify.get('known_filenames') or ()
+                       if isinstance(name, str)} \
+            if isinstance(identify.get('known_filenames'),
+                          (list, tuple, set)) else set()
         entries = [(i, item) for i, item in enumerate(playlist)
                    if isinstance(item, dict)]
         counts = Counter(item.get('filename') for _i, item in entries)
+        added = {name: counts[name] - pre_counts[name]
+                 for name in counts
+                 if isinstance(name, str)
+                 and counts[name] > pre_counts[name]}
+
+        def plausible_copy_name(name):
+            return isinstance(name, str) \
+                and cls._filename_variant(name, ne_re_url) \
+                and name not in known_names \
+                and pre_counts[name] == 0
+
         if identify.get('use_ids'):
             known = identify.get('known_id_keys') or set()
+            if not isinstance(known, (set, list, tuple)):
+                known = set()
             new_entries = [i for i, item in entries
                            if cls._entry_id_key(item) is not None
                            and cls._entry_id_key(item) not in known]
             matching = [i for i in new_entries
                         if playlist[i].get('filename') == ne_re_url]
-            if len(matching) == 1:
+            if len(matching) == 1 \
+                    and counts[ne_re_url] <= pre_counts[ne_re_url] + 1:
                 return matching[0], ne_re_url, 'ok'
             if matching:
                 return None, ne_re_url, 'ambiguous'
-            if len(new_entries) == 1:
-                index = new_entries[0]
-                return index, playlist[index].get('filename'), 'ok'
-            if new_entries:
-                return None, ne_re_url, 'ambiguous'
-            # Copy got no id: fall through to count-diff identity.
+            if counts[ne_re_url] > pre_counts[ne_re_url]:
+                # Copy (or a same-name legit entry) landed without a
+                # new id; any new-id entry is a legit append. Fall
+                # through to count-diff identity, which decides
+                # ok/ambiguous without touching the legit entry.
+                pass
+            else:
+                variants = [i for i in new_entries
+                            if plausible_copy_name(
+                                playlist[i].get('filename'))]
+                if len(variants) == 1:
+                    index = variants[0]
+                    return index, playlist[index].get('filename'), 'ok'
+                if variants:
+                    return None, ne_re_url, 'ambiguous'
+                if new_entries and all(
+                        playlist[i].get('filename') in known_names
+                        or playlist[i].get('filename') in pre_counts
+                        for i in new_entries) and not added.get(
+                            ne_re_url):
+                    # Only known legit episodes were appended; the
+                    # copy never landed (e.g. loadfile timed out).
+                    # Added names beyond the known appends would be
+                    # in `added` under an unknown name -- check that
+                    # no unknown name grew either.
+                    if all(name in known_names or name in pre_counts
+                           for name in added):
+                        return None, ne_re_url, 'none'
+                if new_entries:
+                    return None, ne_re_url, 'ambiguous'
+                # Copy got no id: fall through to count-diff identity.
         occurrences = [i for i, item in entries
                        if item.get('filename') == ne_re_url
                        and not item.get('playing')]
@@ -508,31 +806,173 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             if counts[ne_re_url] == pre_counts[ne_re_url] + 1 \
                     and len(others) == 1:
                 return others[0], ne_re_url, 'ok'
-            if counts[ne_re_url] <= pre_counts[ne_re_url]:
+            if counts[ne_re_url] <= pre_counts[ne_re_url] \
+                    and all(name in known_names or name in pre_counts
+                            for name in added):
                 return None, ne_re_url, 'none'
             return None, ne_re_url, 'ambiguous'
-        if pre_counts[ne_re_url] == 0 and len(occurrences) == 1:
+        if pre_counts[ne_re_url] == 0 and len(occurrences) == 1 \
+                and counts[ne_re_url] == 1:
             return occurrences[0], ne_re_url, 'ok'
         if counts[ne_re_url] > pre_counts[ne_re_url]:
             # Added, but a pre-existing legit entry shares the name
             # and the copy has no new id to tell them apart.
             return None, ne_re_url, 'ambiguous'
         # No added entry under the expected name: either the loadfile
-        # did not land, or mpv normalized the copy's filename. A
-        # single added entry by multiset diff is the normalized copy.
-        added = [(name, counts[name] - pre_counts[name])
-                 for name in counts if counts[name] > pre_counts[name]]
+        # did not land, or mpv normalized the copy's filename. Only
+        # a single added plausible-variant name is the normalized
+        # copy; a known legit append means 'none', an unknown
+        # unrelated append is ambiguous -- never consume either.
         if not added:
             return None, ne_re_url, 'none'
-        if len(added) == 1 and added[0][1] == 1:
+        variant_names = [name for name in added
+                         if plausible_copy_name(name)]
+        if len(variant_names) == 1 and added[variant_names[0]] == 1 \
+                and all(name in known_names or name in pre_counts
+                        or name == variant_names[0] for name in added):
             candidates = [i for i, item in entries
-                          if item.get('filename') == added[0][0]
+                          if item.get('filename') == variant_names[0]
                           and not item.get('playing')]
-            # The added occurrence is the last one with that name
-            # (append); earlier ones pre-existed.
             if candidates:
-                return candidates[-1], added[0][0], 'ok'
+                return candidates[-1], variant_names[0], 'ok'
+        if all(name in known_names or name in pre_counts
+               for name in added):
+            return None, ne_re_url, 'none'
         return None, ne_re_url, 'ambiguous'
+
+    @classmethod
+    def _adopt_restoring(cls, pending, entries, tracked):
+        """Adopt/confirm a just-restored entry, count- and name-aware.
+
+        Returns 'adopted' (new id recorded in tracked/pending),
+        'present' (filename count is back to the tracked baseline,
+        so restoring again would only duplicate -- even when the
+        exact entry cannot be told from a same-name legit entry),
+        'ambiguous' (added entries exist but none can safely be
+        adopted and the count is still short), or None (not landed
+        yet; caller may restore again, bounded).
+
+        A single new-id entry is adopted only when its filename is
+        the restored name or a plausible variant that is neither a
+        known legit filename nor a pre-existing name: an external
+        entry inserted during the restore (preX) is never adopted
+        and displaced as if it were the restored episode.
+        """
+        from collections import Counter
+        restoring = pending.get('_restoring')
+        if not isinstance(restoring, dict):
+            return None
+        filename = restoring.get('filename')
+        if not isinstance(filename, str) or not filename:
+            pending.pop('_restoring', None)
+            return None
+        tracked = tracked or []
+        baseline_counts = Counter(t.get('filename') for t in tracked)
+        current_counts = Counter(item.get('filename') for item in entries)
+        before_counts = Counter(
+            restoring.get('before_counts') or {})
+        known_names = {name for name
+                       in pending.get('known_filenames') or ()
+                       if isinstance(name, str)}
+        # Entries already accounted for by the baseline/known legit
+        # set cannot prove the restored entry landed under a
+        # normalized name.
+        variant_present = sum(
+            count for name, count in current_counts.items()
+            if name != filename
+            and cls._filename_variant(name, filename)
+            and name not in baseline_counts
+            and name not in known_names)
+        baseline_count = baseline_counts.get(filename) \
+            or restoring.get('before_count', 0) + 1
+        present_count = current_counts.get(filename, 0) + variant_present
+        before_keys = restoring.get('before_id_keys') or set()
+        new_entries = [
+            i for i, item in enumerate(entries)
+            if cls._entry_id_key(item) is not None
+            and cls._entry_id_key(item) not in before_keys]
+        exact_new = [i for i in new_entries
+                     if entries[i].get('filename') == filename
+                     and current_counts.get(filename, 0)
+                     > restoring.get('before_count', 0)]
+        variant_new = [
+            i for i in new_entries
+            if entries[i].get('filename') != filename
+            and cls._filename_variant(
+                entries[i].get('filename'), filename)
+            and entries[i].get('filename') not in known_names
+            and entries[i].get('filename') not in baseline_counts
+            and entries[i].get('filename') not in before_counts]
+        candidates = exact_new or variant_new
+        if len(candidates) != 1:
+            if present_count >= baseline_count:
+                # Back to baseline count: present again. Adopting
+                # one of several same-name entries (or guessing at
+                # a no-id one) would displace a legit entry.
+                pending.pop('_restoring', None)
+                return 'present'
+            return 'ambiguous' if candidates else None
+        index = candidates[0]
+        actual = entries[index].get('filename')
+        new_id = cls._entry_id(entries[index])
+        purpose = restoring.get('purpose', 'legit')
+        present_id_keys = {cls._entry_id_key(item) for item in entries}
+        pool = [t for t in tracked
+                if t.get('filename') == filename
+                and (identity_key(t.get('id')) is None
+                     or identity_key(t.get('id'))
+                     not in present_id_keys)]
+        chosen = None
+        if purpose == 'cu':
+            chosen = next(
+                (t for t in pool
+                 if identity_key(t.get('id')) is not None
+                 and identity_key(t.get('id'))
+                 == identity_key(pending.get('cu_id'))),
+                pool[0] if pool else None)
+        elif purpose == 'original_next':
+            chosen = next(
+                (t for t in pool
+                 if identity_key(t.get('id')) is not None
+                 and identity_key(t.get('id'))
+                 == identity_key(pending.get('old_next_id'))),
+                pool[0] if pool else None)
+        elif pool:
+            # Legit restore: never adopt into the cu/old/copy slot
+            # that happens to share the filename. With ids the
+            # special slots are identifiable; without ids they are
+            # the first cu/old occurrence and the last (appended)
+            # copy occurrence in the baseline.
+            special_ids = {identity_key(pending.get(field))
+                           for field in ('cu_id', 'old_next_id', 'copy_id')
+                           if identity_key(pending.get(field)) is not None}
+            legit_pool = [t for t in pool
+                          if identity_key(t.get('id')) not in special_ids]
+            if len(legit_pool) > 1 and filename in (
+                    pending.get('ne_url'), pending.get('copy_filename')) \
+                    or len(legit_pool) > 1 and filename in \
+                    pending.get('cu_filenames', ()):
+                # Drop the special slot from consideration: first
+                # occurrence for cu/old names, last for the copy.
+                drop = legit_pool[-1] \
+                    if filename == pending.get('copy_filename') \
+                    and filename != pending.get('ne_url') \
+                    else legit_pool[0]
+                legit_pool = [t for t in legit_pool if t is not drop]
+            chosen = legit_pool[0] if legit_pool else None
+        if chosen is not None:
+            if purpose == 'cu':
+                pending['cu_id'] = new_id
+            elif purpose == 'original_next':
+                pending['old_next_id'] = new_id
+            chosen['id'] = new_id
+            chosen['filename'] = actual
+        elif purpose == 'cu':
+            pending['cu_id'] = new_id
+        elif purpose == 'original_next':
+            pending['old_next_id'] = new_id
+        pending.pop('_restoring', None)
+        return 'adopted'
 
     def _apply_redirect(self, mpv, ep, next_ep, ne_url, ne_re_url, cu_re_url):
         """Rewrite mpv's next entry to the resolved redirect URL.
@@ -604,8 +1044,10 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 or len(next_ep['mpv_cmd']) < 2:
             return 'stale'
         from collections import Counter
+        known_filenames = sorted(self._known_legit_filenames())
         identify = {
             'use_ids': use_ids, 'known_id_keys': known_id_keys,
+            'known_filenames': known_filenames,
             'pre_counts': dict(Counter(
                 item.get('filename') for item in playlist
                 if isinstance(item, dict))),
@@ -613,7 +1055,8 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             'ne_url': ne_url, 'ne_re_url': ne_re_url,
             'tracked': [{'id': self._entry_id(item),
                          'filename': item.get('filename')}
-                        for item in playlist if isinstance(item, dict)],
+                        for item in playlist if isinstance(item, dict)
+                        and isinstance(item.get('filename'), str)],
         }
 
         new_cmd = list(next_ep['mpv_cmd'])
@@ -648,6 +1091,8 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 'copy_filename': ne_re_url,
                 'new_cmd': new_cmd, 'old_cmd': list(next_ep['mpv_cmd']),
                 'attempts': 0, 'acted': False, '_identify': identify,
+                'known_filenames': known_filenames,
+                '_last_error': 'snapshot',
                 # Pre-load baseline; _advance_redirect re-baselines
                 # once the copy is identified.
                 'tracked': identify.get('tracked') or [],
@@ -677,14 +1122,17 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             'copy_filename': copy_filename,
             'new_cmd': new_cmd, 'old_cmd': list(next_ep['mpv_cmd']),
             'attempts': 0, 'acted': False,
+            'known_filenames': known_filenames,
             # Baseline for post-action verification: every entry as
             # of the post-load snapshot. _advance_redirect
             # re-baselines once before its first action (external
             # edits up to then are respected), then enforces it.
             'tracked': [{'id': self._entry_id(item),
                          'filename': item.get('filename')}
-                        for item in playlist if isinstance(item, dict)],
+                        for item in playlist if isinstance(item, dict)
+                        and isinstance(item.get('filename'), str)],
         }
+        self._note_snapshot(pending, playlist)
         next_ep['_redirect_pending_remove'] = pending
         return self._advance_redirect(mpv, next_ep, pending)
 
@@ -727,16 +1175,31 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             next_ep.pop('_mpv_cmd_uncertain', None)
             return 'failed_after_load'
 
+        def abandon_cleanup(playlist, repair_order=False):
+            # Direct abandon() left the copy duplicate at the tail
+            # (cu deleted / user skipped after loadfile). Route
+            # through verified copy cleanup; when we already acted,
+            # also repair restored entries to their baseline slots
+            # instead of leaving them appended at the tail.
+            if repair_order and pending.get('tracked'):
+                pending['_abandon_desired'] = [
+                    dict(t) for t in pending['tracked']]
+            return self._abandon_redirect_copy(
+                mpv, next_ep, pending, playlist)
+
         def restore_cmd(filename):
             # Prefer the episode's own loadfile (force-media-title
             # options intact, so progress keys still match); fall
             # back to a plain append of the filename.
-            for ep in getattr(self, 'playlist_data', {}).values():
+            playlist_data = getattr(self, 'playlist_data', {})
+            for ep in playlist_data.values() \
+                    if isinstance(playlist_data, dict) else ():
                 cmd = ep.get('mpv_cmd') if isinstance(ep, dict) else None
-                if cmd and len(cmd) > 1 and cmd[1] == filename:
+                if isinstance(cmd, (list, tuple)) and len(cmd) > 1 \
+                        and cmd[1] == filename:
                     return list(cmd)
                 if isinstance(ep, dict) and ep.get('stream_url') == filename \
-                        and cmd:
+                        and isinstance(cmd, (list, tuple)) and cmd:
                     return list(cmd)
             if filename == pending.get('ne_url') and pending.get('old_cmd'):
                 return list(pending['old_cmd'])
@@ -749,6 +1212,7 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             if error == 'exit':
                 return 'exit'
             if error:
+                pending['_last_error'] = 'snapshot'
                 return 'remove_pending'
             return self._abandon_redirect_copy(
                 mpv, next_ep, pending, playlist)
@@ -759,7 +1223,9 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             if error == 'exit':
                 return 'exit'
             if error:
+                pending['_last_error'] = 'snapshot'
                 return 'remove_pending'
+            self._note_snapshot(pending, playlist)
             copy_index, copy_filename, status = self._identify_copy(
                 playlist, pending['_identify'])
             if copy_index is None:
@@ -775,7 +1241,8 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             pending['tracked'] = [
                 {'id': self._entry_id(item),
                  'filename': item.get('filename')}
-                for item in playlist if isinstance(item, dict)]
+                for item in playlist if isinstance(item, dict)
+                and isinstance(item.get('filename'), str)]
             pending['acted'] = False
         # Legacy pending (pre-dates tracked/copy_filename): it was
         # only ever created after the move, so treat it as acted.
@@ -786,6 +1253,7 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
         move_rejected = False
         remove_rejected = False
         timeouts = 0
+        restore_tries = 0
         for _step in range(12):
             playlist, error = self._redirect_snapshot(mpv)
             if error == 'exit':
@@ -793,10 +1261,26 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             if error:
                 # State unknown; the copy exists, so this is the
                 # retryable pending state, never 'exit'/'done'.
+                pending['_last_error'] = 'snapshot'
                 return 'remove_pending'
+            self._note_snapshot(pending, playlist)
             entries = [item if isinstance(item, dict) else {}
                        for item in playlist]
             use_ids = pending.get('cu_id') is not None
+            # Filename-count quota for the old entry: the tracked
+            # baseline holds old plus any legit same-filename
+            # episodes. Once the current count is at/below
+            # baseline-1, one occurrence is already gone and every
+            # remaining occurrence is legit quota -- removing the
+            # entry after the copy would delete a legit episode
+            # (no-id mode cannot tell old from legit by position).
+            tracked_counts = Counter(
+                t.get('filename') for t in pending.get('tracked') or [])
+            current_name_counts = Counter(
+                item.get('filename') for item in entries)
+            old_quota_gone = bool(tracked_counts) and \
+                current_name_counts.get(pending['ne_url'], 0) \
+                <= tracked_counts.get(pending['ne_url'], 0) - 1
 
             # Locate cu/copy/old, validating filenames against the
             # pending record: an id collision (stale pending, id
@@ -853,6 +1337,7 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                         pending['copy_id'] = self._entry_id(
                             entries[copy_index])
                 if old_index is None and pending.get('old_next_id') is None \
+                        and not old_quota_gone \
                         and cu_index is not None \
                         and copy_index == cu_index + 1 \
                         and cu_index + 2 < len(entries) \
@@ -902,6 +1387,8 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                                           if i != old_index)
                     elif len(occurrences) == 1:
                         copy_index = occurrences[0]
+                    if old_quota_gone and copy_index == cu_index + 1:
+                        old_index = None
                 elif cu_index is not None:
                     if cu_index + 1 < len(entries) and entries[
                             cu_index + 1].get('filename') == \
@@ -919,7 +1406,9 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                     # searching further for a same-filename entry
                     # deletes a legitimate episode when the old one
                     # is already gone.
-                    if copy_index == cu_index + 1 \
+                    if old_quota_gone:
+                        old_index = None
+                    elif copy_index == cu_index + 1 \
                             and cu_index + 2 < len(entries) \
                             and entries[cu_index + 2].get('filename') \
                             == pending['ne_url'] \
@@ -931,17 +1420,77 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                             and not entries[cu_index + 1].get('playing'):
                         old_index = cu_index + 1
 
+            if cu_index is None and pending.get('_restoring', {}).get(
+                    'purpose') == 'cu':
+                # Adopt the restored cu by new-id diff / filename
+                # count before deciding to restore again: with a
+                # legit same-filename duplicate, unique-filename
+                # location never succeeds and the old code restored
+                # two more copies per pass, resetting attempts each
+                # time, until pending was dropped amid duplicates.
+                status = self._adopt_restoring(
+                    pending, entries, pending.get('tracked') or [])
+                if status == 'adopted':
+                    pending.pop('_cu_restore_unresolved', None)
+                    cu_index = self._find_entry_id(
+                        playlist, pending.get('cu_id'))
+                    if cu_index is None:
+                        matches = [
+                            i for i, item in enumerate(entries)
+                            if item.get('filename')
+                            in pending.get('cu_filenames', ())]
+                        cu_index = matches[0] if len(matches) == 1 else None
+                elif status in ('present', 'ambiguous'):
+                    # Count is back to baseline (or adoption is
+                    # ambiguous): never restore another copy.
+                    pending['_cu_restore_unresolved'] = True
+                    if status == 'present':
+                        matches = [
+                            i for i, item in enumerate(entries)
+                            if item.get('filename')
+                            in pending.get('cu_filenames', ())]
+                        if len(matches) == 1:
+                            cu_index = matches[0]
+                            pending.pop('_cu_restore_unresolved', None)
+                    if cu_index is None:
+                        return 'remove_pending'
+
             if cu_index is None or not entries[cu_index].get('playing'):
                 if cu_index is not None and pending.get('_cu_restored'):
                     pass  # restored anchor; playback moved on / idle
+                elif cu_index is not None and copy_index is not None \
+                        and entries[copy_index].get('playing'):
+                    # User skipped to the redirect copy itself: it
+                    # is playing, so remove the old duplicate (when
+                    # safely identified) and finalize instead of
+                    # abandoning with old left behind.
+                    if old_index is not None \
+                            and not entries[old_index].get('playing'):
+                        result = self._redirect_action(
+                            mpv, pending, 'playlist-remove', old_index)
+                        if result == 'exit':
+                            return 'exit'
+                        if result == 'timeout':
+                            timeouts += 1
+                            if timeouts > 3:
+                                return 'remove_pending'
+                        elif result == 'rejected':
+                            return 'remove_pending'
+                        continue
+                    if old_index is None and (
+                            use_ids or old_quota_gone
+                            or not tracked_counts):
+                        return finalize()
+                    return abandon_cleanup(
+                        playlist, repair_order=pending.get('acted'))
                 elif cu_index is None and pending.get('acted'):
                     # Our misdirected remove hit the playing entry
                     # itself (index shifted in the snapshot->remove
                     # window): restore it like any legit episode
                     # deleted in the action window, instead of
-                    # abandoning with copy+old duplicates. Move/remove
-                    # hitting cu was repaired; remove hitting cu was
-                    # the one unrepaired, highest-loss case.
+                    # abandoning with copy+old duplicates.
+                    if pending.get('_cu_restore_unresolved'):
+                        return 'remove_pending'
                     cu_filename = next(
                         (t.get('filename')
                          for t in pending.get('tracked') or []
@@ -950,22 +1499,23 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                          == identity_key(pending.get('cu_id'))), None) \
                         or next(iter(pending.get('cu_filenames', ())), None)
                     if not cu_filename:
-                        return abandon()
-                    # Adoption of a just-restored cu happens in the
-                    # _restoring block below once it reappears; if it
-                    # already reappeared under a new id, locate above
-                    # via _cu_restored would have found it.
-                    if pending.get('_restoring', {}).get('filename') \
-                            == cu_filename and pending.get(
-                                '_restoring', {}).get('attempts', 0) >= 2:
-                        pending['_restoring']['attempts'] = 0
+                        return abandon_cleanup(
+                            playlist, repair_order=True)
+                    restoring = pending.get('_restoring') or {}
+                    if restoring.get('purpose') == 'cu' and (
+                            restoring.get('attempts', 0) >= 6
+                            or restore_tries >= 2):
+                        # Bounded total restores, attempts never
+                        # reset in a loop; caller retry is
+                        # progress-aware and eventually drops it.
                         return 'remove_pending'
                     logger.error('redirect: restoring playing episode '
                                  'deleted in action window')
                     pending['_cu_restored'] = True
+                    restore_tries += 1
                     result = self._restore_redirect_entry(
                         mpv, pending, playlist, cu_filename,
-                        restore_cmd(cu_filename))
+                        restore_cmd(cu_filename), purpose='cu')
                     if result == 'exit':
                         return 'exit'
                     if result == 'timeout':
@@ -974,11 +1524,14 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                             return 'remove_pending'
                     continue
                 else:
-                    # Playing entry changed (user skipped) or vanished
-                    # before our first action: never finalize, and do
-                    # not touch anything else by stale identity.
-                    logger.error('redirect: playing entry not found, abandon')
-                    return abandon()
+                    # Playing entry changed (user skipped to old /
+                    # elsewhere) or cu vanished before our first
+                    # action: never finalize, but clean up our copy
+                    # duplicate instead of leaving it at the tail.
+                    logger.error('redirect: playing entry not found, '
+                                 'cleaning up copy')
+                    return abandon_cleanup(
+                        playlist, repair_order=pending.get('acted'))
 
             if not pending.get('acted'):
                 # Respect external edits up to our first action:
@@ -993,17 +1546,28 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                                and copy_index > cu_index + 1) or (
                                    copy_in_place
                                    and old_index == cu_index + 2)
+                if old_index is None and copy_index is not None:
+                    # Old deleted externally after loadfile, before
+                    # our first action: the copy is now the only
+                    # next episode. Keep/move it and finalize --
+                    # abandoning removed the copy and lost the
+                    # episode entirely (the same deletion after our
+                    # move finalized fine).
+                    pair_intact = True
+                    pending['_old_absent'] = True
                 if not pair_intact:
                     return self._abandon_redirect_copy(
                         mpv, next_ep, pending, playlist)
                 pending['tracked'] = [
                     {'id': self._entry_id(item),
                      'filename': item.get('filename')}
-                    for item in entries]
+                    for item in entries
+                    if isinstance(item.get('filename'), str)]
 
             tracked = pending.get('tracked') or [
                 {'id': self._entry_id(item),
-                 'filename': item.get('filename')} for item in entries]
+                 'filename': item.get('filename')} for item in entries
+                if isinstance(item.get('filename'), str)]
             pending['tracked'] = tracked
             # Desired relative order of tracked entries: baseline
             # order with the copy right after cu (old removed at the
@@ -1050,93 +1614,64 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                        if identity_key(t.get('id')) is not None
                        and identity_key(t.get('id')) not in present_id_keys]
             # Filename deficit catches entries without ids (and is a
-            # cross-check for id entries). The old entry's absence is
-            # the goal, not a deficit.
+            # cross-check for id entries), quota-aware: expected
+            # counts are the tracked baseline minus the old entry
+            # when it is already gone and minus the copy when it is
+            # gone. A deficit beyond that quota is a legit episode
+            # -- including one sharing the copy's or old's filename,
+            # which the old name-exclusion silently lost in no-id
+            # mode while id mode restored it.
             baseline_counts = Counter(t.get('filename') for t in tracked)
             current_counts = Counter(item.get('filename') for item in entries)
-            if old_index is None:
-                baseline_counts[pending['ne_url']] -= 1
-            deficit = [name for name, count in baseline_counts.items()
-                       if name is not None
+            expected_counts = Counter(baseline_counts)
+            if old_index is None and not pending.get('_old_absent'):
+                expected_counts[pending['ne_url']] -= 1
+            if copy_index is None:
+                expected_counts[pending.get('copy_filename')] -= 1
+            deficit = [name for name, count in expected_counts.items()
+                       if isinstance(name, str)
                        and current_counts.get(name, 0) < count]
-            # The copy/old themselves are handled below, not restored
-            # as generic missing episodes.
             special_ids = {identity_key(pending.get(k)) for k in
-                           ('cu_id', 'old_next_id', 'copy_id')}
-            # A restored entry carries a new id; if the filename
-            # count is back to baseline it is present again, even
-            # when its new id could not be adopted unambiguously.
+                           ('cu_id', 'old_next_id', 'copy_id')
+                           if identity_key(pending.get(k)) is not None}
             missing_legit = [
                 t for t in missing
                 if identity_key(t.get('id')) not in special_ids
                 and current_counts.get(t.get('filename'), 0)
-                < baseline_counts.get(t.get('filename'), 0)]
-            deficit_legit = [name for name in deficit
-                             if name not in (pending.get('copy_filename'),
-                                             pending['ne_url'])]
+                < expected_counts.get(t.get('filename'), 0)]
+            deficit_legit = deficit
 
             # Identify a just-restored entry and adopt its new id
-            # into tracked/desired so order repair can place it.
+            # into tracked so order repair can place it. Adoption
+            # is count/name-aware (see _adopt_restoring): external
+            # entries are never adopted, and a count back at
+            # baseline stops further restores.
             restoring = pending.get('_restoring')
             if restoring:
-                # A restored entry may come back with a normalized
-                # filename (trailing slash etc., as the copy can):
-                # adopt by new id / added-name diff, not exact
-                # filename, or it is restored repeatedly and the
-                # deficit never clears.
-                new_id_entries = [
-                    i for i, item in enumerate(entries)
-                    if self._entry_id_key(item) is not None
-                    and self._entry_id_key(item)
-                    not in restoring.get('before_id_keys', set())]
-                matching = [i for i in new_id_entries
-                            if entries[i].get('filename')
-                            == restoring['filename']]
-                adopted = matching[0] if matching else (
-                    new_id_entries[0] if len(new_id_entries) == 1 else None)
-                before_counts = Counter(restoring.get('before_counts') or {})
-                added_names = [name for name in current_counts
-                               if current_counts[name] > before_counts[name]]
-                count_grew = current_counts.get(
-                    restoring['filename'], 0) > restoring.get(
-                        'before_count', 0)
-                if adopted is not None or count_grew or len(added_names) == 1:
-                    actual = entries[adopted].get('filename') \
-                        if adopted is not None else (
-                            restoring['filename'] if count_grew
-                            else added_names[0])
-                    new_id = self._entry_id(entries[adopted]) \
-                        if adopted is not None else None
-                    for t in tracked:
-                        if t.get('filename') == restoring['filename'] \
-                                and identity_key(t.get('id')) \
-                                not in present_id_keys:
-                            if new_id is not None:
-                                if identity_key(t.get('id')) == identity_key(
-                                        pending.get('old_next_id')):
-                                    pending['old_next_id'] = new_id
-                                if identity_key(t.get('id')) == identity_key(
-                                        pending.get('cu_id')):
-                                    pending['cu_id'] = new_id
-                                t['id'] = new_id
-                            t['filename'] = actual
-                            break
-                    pending.pop('_restoring', None)
-                    if restoring['filename'] == pending['ne_url']:
-                        # Original next episode is back; copy is gone,
-                        # so this is the unredirected degrade, done.
-                        return abandon()
+                purpose = restoring.get('purpose', 'legit')
+                status = self._adopt_restoring(
+                    pending, entries, tracked)
+                if status in ('adopted', 'present'):
+                    if purpose == 'original_next':
+                        # Original next episode is back; copy is
+                        # gone, so this is the unredirected degrade.
+                        # Repair its order (appended at the tail)
+                        # instead of abandoning it there.
+                        return abandon_cleanup(
+                            playlist, repair_order=True)
                     continue
-                if restoring.get('attempts', 0) >= 2:
-                    # Not landed twice: hand back to the caller's
-                    # bounded pending retry instead of terminal
-                    # abandon with copy+old duplicates and the legit
-                    # episode lost.
+                if status == 'ambiguous' \
+                        or restoring.get('attempts', 0) >= 6 \
+                        or restore_tries >= 2:
+                    # Not landed / not safely adoptable: hand back
+                    # to the caller's progress-aware pending retry
+                    # without resetting attempts or loadfiling more
+                    # copies in a loop.
                     logger.error('redirect: restore did not land, '
                                  'retrying as pending')
-                    restoring['attempts'] = 0
                     return 'remove_pending'
-                # else fall through and restore again
+                # else fall through and restore again (bounded by
+                # restore_tries per call and attempts in total)
 
             if missing_legit or deficit_legit:
                 # A legitimate episode disappeared after our action:
@@ -1145,11 +1680,14 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 filename = (missing_legit[0].get('filename')
                             if missing_legit else deficit_legit[0])
                 if not filename:
-                    return abandon()
+                    return abandon_cleanup(
+                        playlist, repair_order=pending.get('acted'))
                 logger.error(f'redirect: restoring deleted episode '
                              f'{filename!r}')
+                restore_tries += 1
                 result = self._restore_redirect_entry(
-                    mpv, pending, playlist, filename, restore_cmd(filename))
+                    mpv, pending, playlist, filename,
+                    restore_cmd(filename), purpose='legit')
                 if result == 'exit':
                     return 'exit'
                 if result == 'timeout':
@@ -1162,18 +1700,28 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 if old_index is not None:
                     # Our remove (or an external edit) deleted the
                     # copy; the old entry still plays. Degrade to
-                    # unredirected -- never finalize.
+                    # unredirected -- never finalize -- but repair
+                    # the order of any restored episode first
+                    # instead of leaving it at the tail.
                     logger.error('redirect: copy gone, old remains; '
                                  'degrading to unredirected')
-                    return abandon()
+                    return abandon_cleanup(
+                        playlist, repair_order=pending.get('acted'))
                 if pending.get('acted'):
                     # Both gone after our action: the next episode
                     # itself was deleted. Put the original back.
+                    restoring = pending.get('_restoring') or {}
+                    if restoring.get('purpose') == 'original_next' and (
+                            restoring.get('attempts', 0) >= 6
+                            or restore_tries >= 2):
+                        return 'remove_pending'
                     logger.error('redirect: copy and old both gone, '
                                  'restoring original next episode')
+                    restore_tries += 1
                     result = self._restore_redirect_entry(
                         mpv, pending, playlist,
-                        pending['ne_url'], restore_cmd(pending['ne_url']))
+                        pending['ne_url'], restore_cmd(pending['ne_url']),
+                        purpose='original_next')
                     if result == 'exit':
                         return 'exit'
                     if result == 'timeout':
@@ -1181,7 +1729,7 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                         if timeouts > 3:
                             return 'remove_pending'
                     continue
-                return abandon()
+                return abandon_cleanup(playlist)
 
             # Order repair: tracked entries displaced by a
             # misdirected move go back to their desired relative
@@ -1220,7 +1768,7 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 None)
             cu_order_key = key_of_tracked.get(id(cu_tracked)) \
                 if cu_tracked is not None else None
-            old_tracked = next(
+            old_tracked = None if pending.get('_old_absent') else next(
                 (t for t in desired
                  if identity_key(t.get('id')) is not None
                  and identity_key(t.get('id'))
@@ -1283,16 +1831,19 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                            if i >= len(current_keys)
                            or current_keys[i] != key)
                 wanted_key = desired_keys[pos]
-                if wanted_key == cu_order_key and pos < len(current_keys) \
-                        and entries[cu_index].get('playing'):
+                from_index = next(
+                    i for i in range(len(entries))
+                    if keys_by_index[i] == wanted_key)
+                if entries[from_index].get('playing') \
+                        and pos < len(current_keys):
                     # Never move the playing entry itself: move the
                     # displaced entry that sits in its place to that
                     # entry's desired position instead.
                     wanted_key = current_keys[pos]
                     pos = desired_keys.index(wanted_key)
-                from_index = next(
-                    i for i in range(len(entries))
-                    if keys_by_index[i] == wanted_key)
+                    from_index = next(
+                        i for i in range(len(entries))
+                        if keys_by_index[i] == wanted_key)
                 if pos == 0:
                     to_index = next(
                         i for i in range(len(entries))
@@ -1313,8 +1864,9 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                             return 'remove_pending'
                     elif result == 'rejected':
                         if move_rejected:
-                            return self._abandon_redirect_copy(
-                                mpv, next_ep, pending, playlist)
+                            return abandon_cleanup(
+                                playlist,
+                                repair_order=pending.get('acted'))
                         move_rejected = True
                     if result != 'rejected':
                         # Only a move that applied can oscillate; a
@@ -1350,10 +1902,13 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             if not use_ids and old_index != cu_index + 2:
                 # No-id old not right after the copy: do not guess a
                 # same-filename entry further down.
-                logger.error('redirect: no-id old not after copy, abandon')
-                return abandon()
+                logger.error('redirect: no-id old not after copy, '
+                             'cleaning up copy')
+                return abandon_cleanup(
+                    playlist, repair_order=pending.get('acted'))
             if entries[old_index].get('playing'):
-                return abandon()
+                return abandon_cleanup(
+                    playlist, repair_order=pending.get('acted'))
             result = self._redirect_action(
                 mpv, pending, 'playlist-remove', old_index)
             if result == 'exit':
@@ -1395,23 +1950,32 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             return 'rejected'
         return 'ok'
 
-    def _restore_redirect_entry(self, mpv, pending, playlist, filename, cmd):
+    def _restore_redirect_entry(self, mpv, pending, playlist, filename,
+                                cmd, purpose='legit'):
         """Loadfile a deleted episode back; verify on next snapshot."""
         from collections import Counter
         pending['acted'] = True
         restoring = pending.get('_restoring') or {}
+        # Attempts accumulate only for the same restore target;
+        # they are never reset by a handback, so total restore
+        # loadfiles for one episode stay bounded.
+        attempts = restoring.get('attempts', 0) \
+            if restoring.get('filename') == filename \
+            and restoring.get('purpose', 'legit') == purpose else 0
+        counts = Counter(item.get('filename') for item in playlist
+                         if isinstance(item, dict)
+                         and isinstance(item.get('filename'), str))
         pending['_restoring'] = {
             'filename': filename,
-            'before_id_keys': {self._entry_id_key(item)
-                               for item in playlist
-                               if isinstance(item, dict)},
-            'before_count': Counter(
-                item.get('filename') for item in playlist
-                if isinstance(item, dict)).get(filename, 0),
-            'before_counts': dict(Counter(
-                item.get('filename') for item in playlist
-                if isinstance(item, dict))),
-            'attempts': restoring.get('attempts', 0) + 1,
+            'purpose': purpose,
+            'before_id_keys': {key for key in
+                               (self._entry_id_key(item)
+                                for item in playlist
+                                if isinstance(item, dict))
+                               if key is not None},
+            'before_count': counts.get(filename, 0),
+            'before_counts': dict(counts),
+            'attempts': attempts + 1,
         }
         try:
             mpv.command(*cmd, timeout=10)
@@ -1448,18 +2012,24 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
         baseline = pending.get('_abandon_baseline')
         tracked = pending.get('_abandon_tracked')
         restore_attempts = pending.setdefault('_abandon_restores', {})
+        finalized = False
         for _attempt in range(16):
             playlist, error = self._redirect_snapshot(mpv)
             if error == 'exit':
                 return 'exit'
             if error:
+                pending['_last_error'] = 'snapshot'
                 return 'remove_pending'
+            self._note_snapshot(pending, playlist)
             if baseline is None:
-                baseline = Counter(item.get('filename') for item in playlist
-                                   if isinstance(item, dict))
+                baseline = Counter(
+                    item.get('filename') for item in playlist
+                    if isinstance(item, dict)
+                    and isinstance(item.get('filename'), str))
                 tracked = [{'id': self._entry_id(item),
                             'filename': item.get('filename')}
-                           for item in playlist if isinstance(item, dict)]
+                           for item in playlist if isinstance(item, dict)
+                           and isinstance(item.get('filename'), str)]
                 pending['_abandon_baseline'] = dict(baseline)
                 pending['_abandon_tracked'] = tracked
             else:
@@ -1492,28 +2062,65 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                         self._entry_id(entries[copy_index]) is not None:
                     pending['copy_id'] = self._entry_id(
                         entries[copy_index])
+            if copy_index is not None:
+                pending['_abandon_copy_seen'] = True
             current = Counter(item.get('filename') for item in entries)
-            # A restore that came back normalized (new filename) has
-            # satisfied its deficit: fold it into the baseline
-            # instead of restoring copies forever.
-            added_names = [name for name in current
-                           if current[name] > baseline[name]
-                           and name != pending.get('copy_filename')]
-            deficit = [name for name, count in baseline.items()
-                       if name is not None
-                       and name != pending.get('copy_filename')
-                       and current.get(name, 0) < count]
-            if deficit and added_names and any(
-                    restore_attempts.get(name) for name in deficit):
-                name = deficit[0]
+            # A restore that came back normalized (variant filename)
+            # has satisfied its deficit: fold it into the baseline
+            # instead of restoring copies forever. Only a plausible
+            # variant folds -- an external append during cleanup
+            # must not be folded in as the restored episode, moved
+            # to its slot, and the real episode lost.
+            known_names = {name for name
+                           in pending.get('known_filenames') or ()
+                           if isinstance(name, str)}
+            # Copy-filename quota: once our copy has been seen and
+            # removed, baseline count for that name drops by one;
+            # a deficit beyond that is a legit same-name episode.
+            copy_quota = 1 if pending.get('_abandon_copy_seen') \
+                and copy_index is None else 0
+
+            def expected_count(name):
+                quota = copy_quota \
+                    if name == pending.get('copy_filename') else 0
+                if name == pending.get('ne_url') \
+                        and pending.get('_abandon_old_removed'):
+                    quota += 1
+                return baseline.get(name, 0) - quota
+
+            deficit = [name for name in baseline
+                       if isinstance(name, str)
+                       and current.get(name, 0) < expected_count(name)]
+            folded = False
+            for name in deficit:
+                if not restore_attempts.get(name):
+                    continue
+                variants = [
+                    added for added in current
+                    if isinstance(added, str)
+                    and current[added] > baseline.get(added, 0)
+                    and added != pending.get('copy_filename')
+                    and added not in baseline
+                    and added not in known_names
+                    and self._filename_variant(added, name)]
+                if len(variants) != 1:
+                    continue
                 baseline[name] -= 1
-                baseline[added_names[0]] += 1
+                baseline[variants[0]] += 1
                 for t in tracked or []:
                     if t.get('filename') == name and \
                             self._find_entry_id(playlist, t.get('id')) is None:
-                        t['filename'] = added_names[0]
+                        t['filename'] = variants[0]
+                        break
+                # Keep the desired-order record in sync too.
+                for t in pending.get('_abandon_desired') or []:
+                    if t.get('filename') == name:
+                        t['filename'] = variants[0]
                         break
                 pending['_abandon_baseline'] = dict(baseline)
+                folded = True
+                break
+            if folded:
                 continue
             missing_tracked = [
                 t for t in tracked or []
@@ -1522,7 +2129,7 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 and identity_key(t.get('id')) != identity_key(
                     pending.get('copy_id'))
                 and current.get(t.get('filename'), 0)
-                < baseline.get(t.get('filename'), 0)]
+                < expected_count(t.get('filename'))]
             if deficit or missing_tracked:
                 filename = (missing_tracked[0].get('filename')
                             if missing_tracked else deficit[0])
@@ -1533,17 +2140,25 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 restore_attempts[filename] = \
                     restore_attempts.get(filename, 0) + 1
                 cmd = ['loadfile', filename, 'append']
-                for ep in getattr(self, 'playlist_data', {}).values():
+                playlist_data = getattr(self, 'playlist_data', {})
+                for ep in playlist_data.values() \
+                        if isinstance(playlist_data, dict) else ():
                     ep_cmd = ep.get('mpv_cmd') \
                         if isinstance(ep, dict) else None
-                    if ep_cmd and len(ep_cmd) > 1 \
+                    if isinstance(ep_cmd, (list, tuple)) \
+                            and len(ep_cmd) > 1 \
                             and ep_cmd[1] == filename:
                         cmd = list(ep_cmd)
                         break
                     if isinstance(ep, dict) and \
-                            ep.get('stream_url') == filename and ep_cmd:
+                            ep.get('stream_url') == filename \
+                            and isinstance(ep_cmd, (list, tuple)) \
+                            and ep_cmd:
                         cmd = list(ep_cmd)
                         break
+                if filename == pending.get('ne_url') \
+                        and pending.get('old_cmd'):
+                    cmd = list(pending['old_cmd'])
                 try:
                     mpv.command(*cmd, timeout=10)
                 except TimeoutError:
@@ -1553,6 +2168,29 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 except Exception:
                     return 'remove_pending'
                 continue
+            if copy_index is not None and entries[copy_index].get('playing') \
+                    and pending.get('copy_id') is not None:
+                # Copy became playing during cleanup: removing the
+                # old duplicate (by id) and finalizing is safe;
+                # abandoning would leave old behind forever.
+                old_index = self._find_entry_id(
+                    playlist, pending.get('old_next_id')) \
+                    if pending.get('old_next_id') is not None else None
+                if old_index is not None \
+                        and entries[old_index].get('filename') \
+                        == pending['ne_url'] \
+                        and not entries[old_index].get('playing'):
+                    pending['_abandon_old_removed'] = True
+                    result = self._redirect_action(
+                        mpv, pending, 'playlist-remove', old_index)
+                    if result == 'exit':
+                        return 'exit'
+                    continue
+                if old_index is None \
+                        and pending.get('old_next_id') is not None:
+                    finalized = True
+                # else: old identity ambiguous; fall through to
+                # order repair and leave the duplicate.
             if copy_index is not None and not entries[copy_index].get('playing'):
                 result = self._redirect_action(
                     mpv, pending, 'playlist-remove', copy_index)
@@ -1564,10 +2202,11 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             # tracked entries (restored ones were appended at the
             # tail). Keys: id where unique/present, else filename
             # occurrence; never move the playing entry.
-            desired = [t for t in tracked or []
-                       if identity_key(t.get('id')) != identity_key(
-                           pending.get('copy_id'))
-                       or pending.get('copy_id') is None]
+            desired_source = pending.get('_abandon_desired') or tracked
+            desired = [dict(t) for t in desired_source or []
+                       if pending.get('copy_id') is None
+                       or identity_key(t.get('id')) != identity_key(
+                           pending.get('copy_id'))]
             # Drop the copy's tracked entry (filename match, last
             # occurrence in baseline) when it has no id.
             if pending.get('copy_id') is None:
@@ -1647,6 +2286,11 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             return 'remove_pending'
         next_ep.pop('_redirect_pending_remove', None)
         next_ep.pop('_mpv_cmd_uncertain', None)
+        if finalized:
+            next_ep['mpv_cmd'] = pending['new_cmd']
+            next_ep['redirect_url'] = pending.get('copy_filename') \
+                or pending['ne_re_url']
+            return 'done'
         return 'failed_after_load'
 
     def redirect_next_ep_loop(self):
@@ -1670,6 +2314,47 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
             redirect_attempts[attempt_key] = \
                 redirect_attempts.get(attempt_key, 0) + 1
             return redirect_attempts[attempt_key]
+        def pending_exhausted(pending):
+            # Progress-aware pending retry: a pass that changed the
+            # playlist (e.g. 12 order-repair moves in a 50-entry
+            # rotation) or the pending state resets the no-progress
+            # counter; only passes with no progress count toward
+            # giving up. Snapshot-timeout pending (mpv busy, state
+            # unknown) gets a much larger no-progress budget than a
+            # stuck action. A total cap still bounds oscillation.
+            if not isinstance(pending, dict):
+                return True
+            restoring = pending.get('_restoring') or {}
+            signature = repr((
+                pending.get('_last_snapshot_sig'),
+                pending.get('acted'), pending.get('_abandoning'),
+                pending.get('cu_id'), pending.get('old_next_id'),
+                pending.get('copy_id'),
+                restoring.get('filename'), restoring.get('attempts'),
+                restoring.get('purpose'),
+                tuple(sorted(
+                    (pending.get('_abandon_restores') or {}).items())),
+                tuple((t.get('id'), t.get('filename'))
+                      for t in pending.get('tracked') or []
+                      if isinstance(t, dict)),
+                pending.get('_cu_restore_unresolved'),
+            ))
+            attempts = pending.get('attempts')
+            pending['attempts'] = attempts + 1 \
+                if isinstance(attempts, int) \
+                and not isinstance(attempts, bool) else 1
+            if signature != pending.get('_progress_sig'):
+                pending['_progress_sig'] = signature
+                pending['_no_progress'] = 0
+                return pending['attempts'] > 200
+            no_progress = pending.get('_no_progress')
+            pending['_no_progress'] = no_progress + 1 \
+                if isinstance(no_progress, int) \
+                and not isinstance(no_progress, bool) else 1
+            cap = 120 if pending.get('_last_error') == 'snapshot' else 12
+            return pending['_no_progress'] >= cap \
+                or pending['attempts'] > 200
+
         stop_sec_dict = prefetch_data['stop_sec_dict']
         prefetch_data['on'] = True
         while prefetch_data['on']:
@@ -1729,12 +2414,12 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                         logger.info('redirect_next_ep: mpv exception found, exit')
                         return
                     if result == 'remove_pending':
-                        attempts = pending.get('attempts')
-                        pending['attempts'] = attempts + 1 \
-                            if isinstance(attempts, int) else 1
+                        exhausted = pending_exhausted(pending)
                         logger.info(f"redirect_next_ep: remove retry "
-                                    f"{pending['attempts']}")
-                        if pending['attempts'] >= 3:
+                                    f"{pending['attempts']} "
+                                    f"no_progress="
+                                    f"{pending.get('_no_progress', 0)}")
+                        if exhausted:
                             next_ep.pop('_redirect_pending_remove', None)
                             done_list.append(key)
                         continue
@@ -1788,9 +2473,16 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 cu_mpv_list = [i for i in playlist if isinstance(i, dict) and i.get('playing')
                                and i.get('filename') in (cu_url, cu_re_url)]
                 if not cu_mpv_list:
-                    logger.info('redirect_next_ep: mpv cur playing filename not match playlist_data, may need check')
-                    # 可能是起播时，集进度超50，在未获取重定向就进入下一集了。导致 stop_sec_dict 有未完成的条目，未进入 done_list。
-                    done_list.append(key)
+                    # Cu temporarily not playing (transition, flag
+                    # not yet set, filename spelling settling) must
+                    # not kill this episode permanently on one pass:
+                    # defer bounded, like the cu-last case.
+                    attempt = counted(key, 'cu_not_playing')
+                    logger.info('redirect_next_ep: mpv cur playing '
+                                'filename not match playlist_data, '
+                                f'defer attempt {attempt}')
+                    if attempt >= 12:
+                        done_list.append(key)
                     continue
                 cu_mpv_index = playlist.index(cu_mpv_list[0])
                 if cu_mpv_index == (len(playlist) - 1):
@@ -1868,12 +2560,11 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                     continue
                 if result == 'remove_pending':
                     pending = next_ep.get('_redirect_pending_remove') or {}
-                    attempts = pending.get('attempts')
-                    pending['attempts'] = attempts + 1 \
-                        if isinstance(attempts, int) else 1
+                    exhausted = pending_exhausted(pending)
                     logger.info(f"redirect_next_ep: remove failed, retry "
-                                f"remove only, attempt {pending['attempts']}")
-                    if pending['attempts'] >= 3:
+                                f"remove only, attempt "
+                                f"{pending.get('attempts', 0)}")
+                    if exhausted:
                         next_ep.pop('_redirect_pending_remove', None)
                         done_list.append(key)
                     continue

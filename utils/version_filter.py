@@ -163,17 +163,24 @@ def episode_key(ep):
 # classic shapes -- a quantified group that itself contains a quantifier
 # or an optional atom (``(a+)+``, ``(aa?)+``) or overlapping alternation
 # branches (``(a|aa)+``, including nested/optional/escaped/verbose
-# spellings of it) -- and the match inputs are length-capped.  Polynomial
-# patterns (``a*a*a*b``), ambiguous alternation beyond a shared literal
-# prefix and quantified backreferences can still be slow; the rules come
-# from the user's own ini, so the residual risk is a self-inflicted
-# slowdown, bounded by the caps.  Branch prefixes are compared after
-# folding each character for case (honouring scoped ``(?-i:...)`` /
-# ``(?a:...)`` flags) and matching digit/space classes against the
-# literal characters they cover, so spellings such as ſ/s, ς/σ, ı/i
-# or ``\d`` against a fullwidth digit cannot hide an ambiguous
-# alternation; the guard's own work is budget-capped so a crafted
-# pattern cannot stall it either.
+# spellings of it) -- and the match inputs are length-capped.  It also
+# scores sequential ambiguity: a run of overlapping variable-length
+# elements (``a*a*a*b``, ``.*.*.*remux``, ``(a|aa)?`` repeated) is
+# polynomial in the input length, and at the 512-character prefer cap
+# three unbounded elements already take seconds, so runs past the
+# budget in _run_score are rejected even though no group is quantified.
+# Two unbounded elements (``.*remux.*``, ``\d+.*720p``) stay allowed:
+# quadratic, milliseconds at filename lengths.  Ambiguous alternation
+# beyond a shared literal prefix and quantified backreferences can
+# still be slow; the rules come from the user's own ini, so the
+# residual risk is a self-inflicted slowdown.  Branch prefixes are
+# compared after folding each character for case (honouring scoped
+# ``(?-i:...)`` / ``(?a:...)`` flags) and matching digit/space classes
+# against the literal characters they cover, so spellings such as ſ/s,
+# ς/σ, ı/i or ``\d`` against a fullwidth digit cannot hide an ambiguous
+# alternation; the guard's own work is globally budget-capped so a
+# crafted pattern cannot stall it either (past the budget the verdict
+# is conservatively dangerous).
 _MAX_TOKEN_TEXT = 2048
 _MAX_PREFER_NAME = 512
 _MAX_PATTERN_LEN = 2048
@@ -183,6 +190,7 @@ _MAX_PATTERN_LEN = 2048
 _RE_BRACE_QUANT = re.compile(r'\{([0-9]*)(?:,([0-9]*))?\}')
 _RE_OCTAL = re.compile(r'[0-7]{1,3}')
 _WILD = object()  # alternation branch that can start with (almost) anything
+_BACKREF = object()  # backreference atom: variable length, any alphabet
 
 
 def _quantifier_at(pattern, pos):
@@ -224,6 +232,26 @@ def _quantifier_at(pattern, pos):
             repeats = maximum is None or maximum > 1
             return match.end(), repeats, minimum, maximum
     return None
+
+
+def _quantifier_after(pattern, pos, flags):
+    """Quantifier following an atom/group, skipping verbose space.
+
+    In verbose mode ``aa ?`` quantifies the second ``a`` and
+    ``(aa) +`` quantifies the group, so peeking only at the very
+    next character would miss the quantifier (the lazy/possessive
+    suffix, by contrast, cannot be space-separated).
+    """
+    if 'x' in flags:
+        while pos < len(pattern):
+            if pattern[pos] in ' \t\n\r\f\v':
+                pos += 1
+            elif pattern[pos] == '#':
+                newline = pattern.find('\n', pos)
+                pos = len(pattern) if newline == -1 else newline + 1
+            else:
+                break
+    return _quantifier_at(pattern, pos)
 
 
 def _is_variable_repeat(quant):
@@ -279,6 +307,8 @@ _DIGIT_SENTINEL = '\ue000'
 _SPACE_SENTINEL = '\ue001'
 _ASCII_DIGIT_SENTINEL = '\ue002'
 _ASCII_SPACE_SENTINEL = '\ue003'
+_WORD_SENTINEL = '\ue005'
+_ASCII_WORD_SENTINEL = '\ue006'
 # A prefix ending in this marker is open-ended: the branch can
 # continue arbitrarily past the literal part (an unbounded repeat,
 # a wild atom, or a repetition too large to enumerate exactly).
@@ -306,8 +336,59 @@ _DIGIT_ATOM = frozenset({_CTX_EXACT + _DIGIT_SENTINEL})
 _SPACE_ATOM = frozenset({_CTX_EXACT + _SPACE_SENTINEL})
 _ASCII_DIGIT_ATOM = frozenset({_CTX_EXACT + _ASCII_DIGIT_SENTINEL})
 _ASCII_SPACE_ATOM = frozenset({_CTX_EXACT + _ASCII_SPACE_SENTINEL})
+_WORD_ATOM = frozenset({_CTX_EXACT + _WORD_SENTINEL})
+_ASCII_WORD_ATOM = frozenset({_CTX_EXACT + _ASCII_WORD_SENTINEL})
 _DIGIT_TOKENS = frozenset(_CTX_EXACT + char for char in _DIGITS)
 _WHITESPACE_TOKENS = frozenset(_CTX_EXACT + char for char in _WHITESPACE)
+# A negated class (``[^0-9]``) is one prefix token whose character is
+# in the supplementary private-use range; the guard state maps the
+# offset to the excluded token set, so ``[^0-9]x`` and ``720p`` read
+# as the disjoint prefixes they are instead of _WILD.  A literal
+# private-use character in a user pattern can collide with the
+# encoding -- conservative only, like the sentinels above.
+_COMPLEMENT_BASE = 0xF0000
+# Global guard-work budget, in rough units of prefix enumeration /
+# comparison work.  Per-group budgets alone let a pattern repeat a
+# just-under-budget group 130 times and stall the guard for ~1.4s;
+# past this total the verdict is conservatively dangerous.  Legit
+# rules, including a 200-branch alternation near the pattern cap,
+# stay well under it.
+_MAX_GUARD_WORK = 262144
+
+
+class _GuardBudgetExceeded(Exception):
+    """The guard's own work budget ran out; verdict is dangerous."""
+
+
+class _GuardState:
+    """Per-run guard bookkeeping: work budget and complement classes."""
+
+    __slots__ = ('work', 'complements', '_complement_ids')
+
+    def __init__(self):
+        self.work = 0
+        self.complements = []  # excluded-token frozenset per token
+        self._complement_ids = {}
+
+    def charge(self, units):
+        self.work += units
+        if self.work > _MAX_GUARD_WORK:
+            raise _GuardBudgetExceeded
+
+    def complement_token(self, excluded):
+        index = self._complement_ids.get(excluded)
+        if index is None:
+            index = len(self.complements)
+            self.complements.append(excluded)
+            self._complement_ids[excluded] = index
+        return _CTX_EXACT + chr(_COMPLEMENT_BASE + index)
+
+    def complement_excluded(self, token):
+        """Excluded set for a complement token, else ``None``."""
+        index = ord(token[1]) - _COMPLEMENT_BASE
+        if 0 <= index < len(self.complements):
+            return self.complements[index]
+        return None
 
 
 def _fold_i(char):
@@ -342,10 +423,11 @@ def _char_token(char, flags=frozenset({'i'})):
 # seconds of startup stall from a 261-character rule.  Past the budget
 # a repetition degrades to an open-ended prefix (see _OPEN_MARKER)
 # instead of a truncated literal one, and prefixes are truncated, so
-# two branches sharing their first 64 prefix tokens count as
-# overlapping even if they diverge later.
+# two branches sharing their first 128 prefix tokens count as
+# overlapping even if they diverge later (128 keeps exact branches
+# such as ``a{100}`` vs ``a{99}b`` from reading as overlapping).
 _MAX_PREFIX_VARIANTS = 1024
-_MAX_PREFIX_LEN = 128  # characters, i.e. 64 prefix tokens
+_MAX_PREFIX_LEN = 256  # characters, i.e. 128 prefix tokens
 _MAX_OVERLAP_CHARS = 65536
 _MAX_OVERLAP_VISITS = 262144
 
@@ -358,21 +440,62 @@ def _truncate_prefix(text):
     return text[:_MAX_PREFIX_LEN]
 
 
-def _chars_compatible(left, right):
+def _chars_compatible(state, left, right):
     """True when two prefix tokens can match a common character.
 
     Sentinels are compatible with the literal characters they cover
     and with a narrower sentinel of the same kind (``\\d`` and
-    ``(?a:\\d)`` share the ASCII digits).  Otherwise the flag
-    contexts decide: same-context tokens must agree after folding,
-    a case-sensitive token must lie in the other token's case
-    class, and an ASCII-restricted token overlaps a Unicode
+    ``(?a:\\d)`` share the ASCII digits).  A complement token
+    (negated class) is compatible with everything it does not
+    exclude: another complement always overlaps it, a digit/space
+    sentinel overlaps it unless the whole class is excluded, and a
+    literal overlaps it unless the literal is excluded.  Otherwise
+    the flag contexts decide: same-context tokens must agree after
+    folding, a case-sensitive token must lie in the other token's
+    case class, and an ASCII-restricted token overlaps a Unicode
     case-insensitive one exactly when their folds agree.
     """
     if left == right:
         return True
     left_ctx, left_char = left[0], left[1]
     right_ctx, right_char = right[0], right[1]
+    excluded = state.complement_excluded(left)
+    if excluded is not None or state.complement_excluded(right) is not None:
+        if excluded is None:
+            excluded, right_char, right = \
+                state.complement_excluded(right), left_char, left
+        state.charge(len(excluded))
+        if state.complement_excluded(right) is not None:
+            return True  # two finite exclusions always share a character
+        if right_char == _DIGIT_SENTINEL:
+            return _CTX_EXACT + _DIGIT_SENTINEL not in excluded
+        if right_char == _ASCII_DIGIT_SENTINEL:
+            return not {_CTX_EXACT + _DIGIT_SENTINEL,
+                        _CTX_EXACT + _ASCII_DIGIT_SENTINEL} & excluded
+        if right_char == _SPACE_SENTINEL:
+            return _CTX_EXACT + _SPACE_SENTINEL not in excluded
+        if right_char == _ASCII_SPACE_SENTINEL:
+            return not {_CTX_EXACT + _SPACE_SENTINEL,
+                        _CTX_EXACT + _ASCII_SPACE_SENTINEL} & excluded
+        if right_char == _WORD_SENTINEL:
+            return _CTX_EXACT + _WORD_SENTINEL not in excluded
+        if right_char == _ASCII_WORD_SENTINEL:
+            return not {_CTX_EXACT + _WORD_SENTINEL,
+                        _CTX_EXACT + _ASCII_WORD_SENTINEL} & excluded
+        return not any(_chars_compatible(state, token, right)
+                       for token in excluded)
+    for word_char, other_char in ((left_char, right_char),
+                                  (right_char, left_char)):
+        if word_char in (_WORD_SENTINEL, _ASCII_WORD_SENTINEL):
+            if other_char in (_WORD_SENTINEL, _ASCII_WORD_SENTINEL,
+                              _DIGIT_SENTINEL, _ASCII_DIGIT_SENTINEL):
+                return True
+            if other_char in (_SPACE_SENTINEL, _ASCII_SPACE_SENTINEL):
+                return False
+            if word_char == _ASCII_WORD_SENTINEL:
+                return other_char.isascii() and \
+                    (other_char.isalnum() or other_char == '_')
+            return other_char == '_' or other_char.isalnum()
     if left_char == _DIGIT_SENTINEL:
         return right_char.isdecimal() \
             or right_char == _ASCII_DIGIT_SENTINEL
@@ -411,7 +534,7 @@ def _chars_compatible(left, right):
     return _fold_i(ascii_char) == folded
 
 
-def _branches_overlap(branches):
+def _branches_overlap(state, branches):
     """True when two alternation branches can match a common prefix.
 
     A branch is a set of possible literal prefixes (an optional atom
@@ -426,15 +549,25 @@ def _branches_overlap(branches):
     missed exactly those); pairwise branch comparison was quadratic
     in the branch count (200 branches of ``aa[ab]{4}`` took ~0.6s,
     and prefer rules are checked on the playback-start path).  The
-    trie walk is visit-budgeted like everything else here.
+    trie walk is visit-budgeted like everything else here.  An
+    empty prefix is ignored: a branch that can match empty
+    (``a{0}``, ``(?=a)``, the empty side of ``a?``) does not by
+    itself repartition anything -- Python's repeat stops on an
+    empty iteration -- so ``(a{0}|b)+`` is not ambiguous, while
+    the consuming prefixes of ``(a?b|b)+`` still overlap.
     """
+    branches = [branch if branch is _WILD else branch - {''}
+                for branch in branches]
+    branches = [branch for branch in branches
+                if branch is _WILD or branch]
     if len(branches) < 2:
         return False
     total = sum(len(text) for branch in branches if branch is not _WILD
                 for text in branch)
+    state.charge(total // 2 + 16)
     if total > _MAX_OVERLAP_CHARS:
         return True  # over budget: conservative, never quadratic
-    if any(branch is _WILD or '' in branch for branch in branches):
+    if any(branch is _WILD for branch in branches):
         return True
     # Trie nodes: [children, a prefix ends here, an open prefix
     # starts here].  Only earlier branches are in the trie, so any
@@ -457,7 +590,9 @@ def _branches_overlap(branches):
                         visits += 1
                         if visits > _MAX_OVERLAP_VISITS:
                             return True  # over budget: conservative
-                        if _chars_compatible(char, key):
+                        if visits % 1024 == 0:
+                            state.charge(1024)
+                        if _chars_compatible(state, char, key):
                             nxt.add(child)
                 if not nxt:
                     frontier = set()
@@ -491,7 +626,7 @@ _ESCAPE_CHARS = {'n': '\n', 'r': '\r', 't': '\t', 'f': '\f',
                  'v': '\v', 'a': '\a'}
 
 
-def _escape_atom(pattern, pos, flags=frozenset({'i'})):
+def _escape_atom(state, pattern, pos, flags=frozenset({'i'})):
     """``(atom, end)`` for the escape at ``pos`` (a backslash).
 
     ``atom`` is a folded literal character (user rules compile
@@ -513,8 +648,15 @@ def _escape_atom(pattern, pos, flags=frozenset({'i'})):
         return (_ASCII_DIGIT_ATOM if 'a' in flags else _DIGIT_ATOM), pos + 2
     if nxt == 's':
         return (_ASCII_SPACE_ATOM if 'a' in flags else _SPACE_ATOM), pos + 2
-    if nxt in 'DwWS':
-        return _WILD, pos + 2
+    if nxt == 'w':
+        return (_ASCII_WORD_ATOM if 'a' in flags else _WORD_ATOM), pos + 2
+    if nxt in 'DWS':
+        # Negated classes are complement tokens, like [^...] classes.
+        excluded = {'D': _ASCII_DIGIT_ATOM if 'a' in flags else _DIGIT_ATOM,
+                    'W': _ASCII_WORD_ATOM if 'a' in flags else _WORD_ATOM,
+                    'S': _ASCII_SPACE_ATOM if 'a' in flags
+                    else _SPACE_ATOM}[nxt]
+        return frozenset({state.complement_token(excluded)}), pos + 2
     if nxt in 'xuU':
         width = {'x': 2, 'u': 4, 'U': 8}[nxt]
         digits = pattern[pos + 2:pos + 2 + width]
@@ -538,13 +680,14 @@ def _escape_atom(pattern, pos, flags=frozenset({'i'})):
         if nxt == '0' or (octal and len(octal.group(0)) == 3):
             return _char_token(chr(int(octal.group(0), 8)), flags), \
                 pos + 1 + len(octal.group(0))
-        return _WILD, pos + 2
+        return _BACKREF, pos + 2
     return _char_token(_ESCAPE_CHARS.get(nxt, nxt), flags), pos + 2
 
 
 # Frame layout for is_dangerous_regex:
 # [inner_repeat, branches, current_prefixes, ambiguous, danger_pending,
-#  kind, variable_length, flags]
+#  kind, variable_length, flags, current_branch_shapes,
+#  completed_branch_shapes]
 # kind is '', 'capture', 'atomic', 'lookaround' or 'conditional';
 # flags is the set of inline flag letters in effect inside the group
 # ('i' starts set because user rules compile with re.I; 'x' changes
@@ -554,10 +697,10 @@ def _escape_atom(pattern, pos, flags=frozenset({'i'})):
 # group that actually executes, so a ``{0}`` quantifier on an
 # enclosing group can still suppress it.
 _F_REPEAT, _F_BRANCHES, _F_CURRENT, _F_AMBIG, _F_DANGER, _F_KIND, \
-    _F_VARIABLE, _F_FLAGS = range(8)
+    _F_VARIABLE, _F_FLAGS, _F_SEQ, _F_BRANCH_SEQS = range(10)
 
 
-def _exact_reps(atoms, count):
+def _exact_reps(state, atoms, count):
     """The set of ``count``-fold concatenations of ``atoms``, or None.
 
     ``None`` means the enumeration exceeded the variant budget or
@@ -566,12 +709,14 @@ def _exact_reps(atoms, count):
     ``aaaa`` both hid ``(a{5}b|aaaaab)+`` and invented an overlap
     for ``(a{5}|a{4}b)+``).  Repetitions are truncated at the
     prefix-length cap, so a huge count of a single atom saturates
-    (``a{100000}`` is ``a`` * 64) instead of looping.
+    (``a{100000}`` saturates at the cap) instead of looping.
     """
     reps = {''}
     for _ in range(min(count, _MAX_PREFIX_LEN + 2)):
         if len(reps) * len(atoms) > _MAX_PREFIX_VARIANTS:
             return None
+        state.charge(sum(8 + len(rep) // 16 for rep in reps)
+                     * len(atoms))
         nxt = {_truncate_prefix(rep + one)
                for rep in reps for one in atoms}
         if nxt == reps:
@@ -580,7 +725,7 @@ def _exact_reps(atoms, count):
     return reps if count <= _MAX_PREFIX_LEN + 2 else None
 
 
-def _open_suffixes(atoms, minimum):
+def _open_suffixes(state, atoms, minimum):
     """Open-ended suffixes for a repetition that cannot be enumerated.
 
     The literal part is the shortest start the repetition can have
@@ -603,13 +748,13 @@ def _open_suffixes(atoms, minimum):
         # other repetitions may all match empty).
         starts = nonempty
     else:
-        starts = _exact_reps(nonempty, minimum) or nonempty
+        starts = _exact_reps(state, nonempty, minimum) or nonempty
     suffixes.update(_truncate_prefix(start + _OPEN_MARKER)
                     for start in starts)
     return suffixes
 
 
-def _rep_suffixes(atoms, minimum, maximum):
+def _rep_suffixes(state, atoms, minimum, maximum):
     """Possible suffixes one (possibly quantified) atom contributes.
 
     Bounded repetitions enumerate exactly -- every count from the
@@ -631,14 +776,16 @@ def _rep_suffixes(atoms, minimum, maximum):
                         for atom in atoms if atom)
         return suffixes
     if maximum is None:
-        return _open_suffixes(atoms, minimum)
+        return _open_suffixes(state, atoms, minimum)
     suffixes = {''} if minimum == 0 else set()
     reps = {''}
     for count in range(1, maximum + 1):
         if count > _MAX_PREFIX_LEN + 2:
-            return _open_suffixes(atoms, minimum)
+            return _open_suffixes(state, atoms, minimum)
         if len(reps) * len(atoms) > _MAX_PREFIX_VARIANTS:
-            return _open_suffixes(atoms, minimum)
+            return _open_suffixes(state, atoms, minimum)
+        state.charge(sum(8 + len(rep) // 16 for rep in reps)
+                     * len(atoms))
         nxt = {_truncate_prefix(rep + one)
                for rep in reps for one in atoms}
         if nxt == reps:
@@ -650,13 +797,13 @@ def _rep_suffixes(atoms, minimum, maximum):
         if count >= minimum:
             suffixes.update(reps)
             if len(suffixes) > _MAX_PREFIX_VARIANTS:
-                return _open_suffixes(atoms, minimum)
+                return _open_suffixes(state, atoms, minimum)
     # An inverted count (``a{5,2}``) is a compile error; stay
     # conservative rather than contributing no suffix at all.
-    return suffixes or _open_suffixes(atoms, minimum)
+    return suffixes or _open_suffixes(state, atoms, minimum)
 
 
-def _note_atom(stack, atom, quant=None):
+def _note_atom(state, stack, atom, quant=None):
     """Record an atom in the innermost group's current branch prefixes.
 
     ``quant`` is the ``(minimum, maximum)`` of a quantifier following
@@ -681,7 +828,11 @@ def _note_atom(stack, atom, quant=None):
         atoms = {_OPEN_MARKER}
     else:
         atoms = atom if isinstance(atom, (set, frozenset)) else {atom}
-    suffixes = _rep_suffixes(atoms, minimum, maximum)
+    suffixes = _rep_suffixes(state, atoms, minimum, maximum)
+    state.charge(sum(8 + len(prefix) // 16 for prefix in current)
+                 * len(suffixes)
+                 + sum(8 + len(suffix) // 16 for suffix in suffixes)
+                 * len(current))
     if len(current) * len(suffixes) > _MAX_PREFIX_VARIANTS:
         # Cross-multiplying would explode the prefix set; opening
         # every current prefix keeps their literal starts and
@@ -699,13 +850,13 @@ def _note_atom(stack, atom, quant=None):
     frame[_F_CURRENT] = variants
 
 
-def _note_atom_at(stack, pattern, atom, end):
+def _note_atom_at(state, stack, pattern, atom, end, flags):
     """Note an atom ending at ``end``, peeking at its quantifier."""
-    quant = _quantifier_at(pattern, end)
-    _note_atom(stack, atom, quant[2:] if quant else None)
+    quant = _quantifier_after(pattern, end, flags)
+    _note_atom(state, stack, atom, quant[2:] if quant else None)
 
 
-def _class_atom(pattern, pos, flags=frozenset({'i'})):
+def _class_atom(state, pattern, pos, flags=frozenset({'i'})):
     """``(atom, end)`` for the character class at ``pos`` (a ``[``).
 
     Small positive classes expand to their folded character set, so
@@ -713,10 +864,12 @@ def _class_atom(pattern, pos, flags=frozenset({'i'})):
     and ``[]a]`` really contains ``]`` (a ``]`` right after ``[`` or
     ``[^`` is a literal, not the closer).  Digit/space classes inside
     a class mean what they mean outside under the effective flags
-    (``[\\d]`` is the Unicode sentinel, ``[0-9]`` the ASCII one);
-    negated, huge or otherwise escape-
-    bearing classes stay ``_WILD`` (conservative: ``([!-~]|é)+`` and
-    ``([\\w]|a)+`` are rejected although they are safe).
+    (``[\\d]`` is the Unicode sentinel, ``[0-9]`` the ASCII one),
+    and hex/octal escapes decode like they do outside (``[\\x61]``
+    is ``a``).  A negated class becomes one complement token (see
+    _GuardState), so ``([^0-9]x|720p)+`` reads as disjoint; huge or
+    word-class-bearing classes stay ``_WILD`` (conservative:
+    ``([!-~]|é)+`` and ``([\\w]|a)+`` are rejected although safe).
     """
     end = pos + 1
     negated = pattern[end:end + 1] == '^'
@@ -729,7 +882,7 @@ def _class_atom(pattern, pos, flags=frozenset({'i'})):
         end += 2 if pattern[end] == '\\' else 1
     body = pattern[start:end]
     end = min(end + 1, len(pattern))
-    if negated or '[:' in body:
+    if '[:' in body:
         return _WILD, end
     # Tokenize the body into single characters and digit/space sets;
     # ranges only form between two single characters.  Items keep the
@@ -752,19 +905,47 @@ def _class_atom(pattern, pos, flags=frozenset({'i'})):
             if nxt == 'd':
                 items.append(('set', None, _ASCII_DIGIT_ATOM
                               if 'a' in flags else _DIGIT_ATOM))
+                i += 2
             elif nxt == 's':
                 items.append(('set', None, _ASCII_SPACE_ATOM
                               if 'a' in flags else _SPACE_ATOM))
-            elif nxt in _ESCAPE_CHARS:
-                raw = _ESCAPE_CHARS[nxt]
+                i += 2
+            elif nxt == 'w':
+                items.append(('set', None, _ASCII_WORD_ATOM
+                              if 'a' in flags else _WORD_ATOM))
+                i += 2
+            elif nxt in _ESCAPE_CHARS or nxt == 'b':
+                # Inside a class \b is the backspace character.
+                raw = _ESCAPE_CHARS.get(nxt, '\x08')
                 items.append(('esc', raw, _char_token(raw, flags)))
+                i += 2
+            elif nxt in 'xuU':
+                width = {'x': 2, 'u': 4, 'U': 8}[nxt]
+                digits = body[i + 2:i + 2 + width]
+                if len(digits) != width or not all(
+                        c in '0123456789abcdefABCDEF' for c in digits):
+                    return _WILD, end
+                try:
+                    raw = chr(int(digits, 16))
+                except ValueError:
+                    return _WILD, end
+                items.append(('esc', raw, _char_token(raw, flags)))
+                i += 2 + width
+            elif nxt and nxt.isdigit():
+                octal = _RE_OCTAL.match(body, i + 1)
+                if nxt != '0' and not (octal
+                                       and len(octal.group(0)) == 3):
+                    return _WILD, end  # backreference spelling: wild
+                raw = chr(int(octal.group(0), 8))
+                items.append(('esc', raw, _char_token(raw, flags)))
+                i += 1 + len(octal.group(0))
             elif nxt and nxt.isalnum():
-                return _WILD, end  # word/negated/hex escapes: stay wild
+                return _WILD, end  # word/negated classes: stay wild
             elif nxt:
                 items.append(('esc', nxt, _char_token(nxt, flags)))
+                i += 2
             else:
                 return _WILD, end
-            i += 2
         else:
             items.append(('char', char, _char_token(char, flags)))
             i += 1
@@ -776,6 +957,7 @@ def _class_atom(pattern, pos, flags=frozenset({'i'})):
             lo, hi = ord(items[i][1]), ord(items[i + 2][1])
             if hi < lo or hi - lo > 64:
                 return _WILD, end
+            state.charge(hi - lo + 1)
             chars.update(_char_token(chr(code), flags)
                          for code in range(lo, hi + 1))
             i += 3
@@ -796,7 +978,11 @@ def _class_atom(pattern, pos, flags=frozenset({'i'})):
     if _WHITESPACE_TOKENS <= chars:
         chars = (chars - _WHITESPACE_TOKENS) | {_CTX_EXACT
                                                  + _SPACE_SENTINEL}
-    return (frozenset(chars) if chars else _WILD), end
+    if not chars:
+        return _WILD, end
+    if negated:
+        return frozenset({state.complement_token(frozenset(chars))}), end
+    return frozenset(chars), end
 
 
 def _group_prefix(pattern, pos, flags):
@@ -851,36 +1037,632 @@ def _group_prefix(pattern, pos, flags):
     return pos + 2 + match.end(), '', new_flags
 
 
+# Sequential-ambiguity shapes.  A run is a maximal sequence of
+# overlapping variable-length elements with no anchoring separator
+# between them: ``u`` unbounded elements (``.*``, ``a+``) and ``b``
+# bits of bounded choice (``a?`` is 1, ``(a|aa)?`` is log2(3),
+# ``a{0,2}`` is log2(3)).  Searching a 512-character name for a run
+# explores roughly n^(u+1)/(u+1)! * 2^b boundary combinations --
+# the +1 is the search start -- so the score below is log2 of that
+# count.  Measured on 512 characters: two unbounded elements
+# (``a*a*b``, ``.*.*remux``) score 24.4 and take ~0.2-0.4s, three
+# score 31.4 and take seconds; ``a?`` x12 scores 21 (~0.07s) and
+# x16 scores 25 (~1s).  The budget keeps two unbounded elements and
+# common bounded runs, and rejects three unbounded elements and
+# long optional runs.  A mandatory separator containing a character
+# disjoint from the run's alphabet anchors the boundary and breaks
+# the run (``s\d+e\d+``), as does a disjoint variable element
+# (``\d+\s+``) or a possessive/atomic barrier; a separator the run
+# can consume does not (``.*remux.*720p.*`` is a run of three).
+_MAX_RUN_SCORE = 24.5
+_MAX_SHAPES = 16
+_MAX_ALPHA = 64
+
+
+def _run_score(unbounded, bits):
+    return 9 * (unbounded + 1) \
+        - math.lgamma(unbounded + 2) / math.log(2) + bits
+
+
+class _Run:
+    """One overlapping variable-length run: counts and last alphabet."""
+
+    __slots__ = ('u', 'b', 'alpha')
+
+    def __init__(self, u, b, alpha):
+        self.u = u
+        self.b = b
+        self.alpha = alpha
+
+
+class _Shape:
+    """Summary of one way a sequence element/branch can match.
+
+    ``lead``/``trail`` are the variable-length runs at the edges
+    (the same run when ``whole``), with ``lead_anchored`` /
+    ``trail_anchored`` recording a disjoint mandatory separator
+    next to the run inside this shape.  ``alpha``/``first``/``last``
+    are the alphabets the shape can consume / start / end with
+    (frozensets of prefix tokens, or _WILD).  ``fixed_atoms`` holds
+    the per-atom alphabets of a fixed-length shape, so a separator
+    such as ``ab`` can anchor a run of ``a`` (the ``b`` cannot be
+    consumed by it) while ``[ab]`` cannot.  ``max_u``/``max_b``/
+    ``mixed`` describe the worst run anywhere inside, for the
+    anchored-repeat check.  Shapes are treated as immutable.
+    """
+
+    __slots__ = ('alpha', 'first', 'last', 'min_len', 'max_len',
+                 'lengths', 'score', 'lead', 'trail', 'lead_anchored',
+                 'trail_anchored', 'whole', 'barrier', 'zero',
+                 'fixed_atoms', 'max_u', 'max_b', 'mixed')
+
+    def __init__(self, **fields):
+        for name in self.__slots__:
+            setattr(self, name, fields.get(name))
+        if self.alpha is None:
+            self.alpha = frozenset()
+        if self.first is None:
+            self.first = frozenset()
+        if self.last is None:
+            self.last = frozenset()
+        if self.min_len is None:
+            self.min_len = 0
+        if self.score is None:
+            self.score = 0.0
+        if self.fixed_atoms is None:
+            self.fixed_atoms = ()
+        if self.max_u is None:
+            self.max_u = 0
+        if self.max_b is None:
+            self.max_b = 0.0
+
+
+def _clone(shape, **changes):
+    fields = {name: getattr(shape, name) for name in _Shape.__slots__}
+    fields.update(changes)
+    return _Shape(**fields)
+
+
+def _zero_shape(score=0.0):
+    return _Shape(zero=True, whole=True, max_len=0,
+                  lengths=frozenset({0}), score=score)
+
+
+def _fixed_shape(alpha, length=1):
+    return _Shape(alpha=alpha, first=alpha, last=alpha,
+                  min_len=length, max_len=length,
+                  lengths=frozenset({length}),
+                  fixed_atoms=(alpha,) if length else ())
+
+
+def _flex_shape(alpha, u, b, first=None, last=None, min_len=0,
+                max_len=None, lengths=None, score=0.0, max_u=0,
+                max_b=0.0, mixed=False):
+    run = _Run(u, b, alpha)
+    return _Shape(alpha=alpha, first=alpha if first is None else first,
+                  last=alpha if last is None else last,
+                  min_len=min_len, max_len=max_len, lengths=lengths,
+                  score=max(score, _run_score(u, b)), lead=run,
+                  trail=run, whole=True, max_u=max(max_u, u),
+                  max_b=max(max_b, b), mixed=mixed or (u > 0 and b > 0))
+
+
+def _atom_shape(atom):
+    if atom is _WILD:
+        return _fixed_shape(_WILD)
+    alpha = atom if isinstance(atom, (set, frozenset)) else {atom}
+    return _fixed_shape(frozenset(alpha))
+
+
+def _alpha_overlap(state, left, right):
+    if not left or not right:
+        return False
+    if left is _WILD or right is _WILD:
+        return True
+    state.charge(len(left) * len(right) // 16 + 1)
+    return any(_chars_compatible(state, one, other)
+               for one in left for other in right)
+
+
+def _alpha_union(state, left, right):
+    if left is _WILD or right is _WILD:
+        return _WILD
+    if not left:
+        return right
+    if not right:
+        return left
+    state.charge(len(left) + len(right))
+    union = left | right
+    # Past the cap the alphabet degrades to wild: conservative for
+    # overlap (it can extend a run, never break one it should not).
+    return union if len(union) <= _MAX_ALPHA else _WILD
+
+
+def _anchored_by(state, fixed_atoms, alpha):
+    """True when a mandatory separator atom cannot be consumed by a run."""
+    return any(not _alpha_overlap(state, atom_alpha, alpha)
+               for atom_alpha in fixed_atoms)
+
+
+def _alpha_key(alpha):
+    return 'W' if alpha is _WILD else alpha
+
+
+def _run_key(run):
+    return None if run is None else (run.u, round(run.b, 3),
+                                     _alpha_key(run.alpha))
+
+
+def _shape_key(shape):
+    return (_alpha_key(shape.alpha), _alpha_key(shape.first),
+            _alpha_key(shape.last), shape.min_len, shape.max_len,
+            shape.lengths, round(shape.score, 3), _run_key(shape.lead),
+            _run_key(shape.trail), shape.lead_anchored,
+            shape.trail_anchored, shape.whole, shape.barrier,
+            shape.zero,
+            tuple(_alpha_key(atom) for atom in shape.fixed_atoms),
+            shape.max_u, round(shape.max_b, 3), shape.mixed)
+
+
+def _cap_shapes(state, shapes):
+    """Deduplicate shape alternatives, merging any excess conservatively."""
+    seen = {}
+    for shape in shapes:
+        seen.setdefault(_shape_key(shape), shape)
+    shapes = list(seen.values())
+    if len(shapes) <= _MAX_SHAPES:
+        return shapes
+    state.charge(len(shapes) * 16)
+    shapes.sort(key=lambda shape: shape.score, reverse=True)
+    kept, excess = shapes[:_MAX_SHAPES - 1], shapes[_MAX_SHAPES - 1:]
+    alpha = first = last = frozenset()
+    for shape in excess:
+        alpha = _alpha_union(state, alpha, shape.alpha)
+        first = _alpha_union(state, first, shape.first)
+        last = _alpha_union(state, last, shape.last)
+
+    def merged_run(runs):
+        runs = [run for run in runs if run is not None]
+        if not runs:
+            return None
+        run_alpha = frozenset()
+        for run in runs:
+            run_alpha = _alpha_union(state, run_alpha, run.alpha)
+        return _Run(max(run.u for run in runs),
+                    max(run.b for run in runs), run_alpha)
+
+    fixed_atoms = tuple(dict.fromkeys(
+        atom for shape in excess for atom in shape.fixed_atoms))
+    merged = _Shape(
+        alpha=alpha, first=first, last=last,
+        min_len=min(shape.min_len for shape in excess),
+        max_len=None if any(shape.max_len is None for shape in excess)
+        else max(shape.max_len for shape in excess),
+        score=max(shape.score for shape in excess),
+        lead=merged_run([shape.lead for shape in excess]),
+        trail=merged_run([shape.trail for shape in excess]),
+        lead_anchored=any(shape.lead_anchored for shape in excess),
+        trail_anchored=any(shape.trail_anchored for shape in excess),
+        whole=any(shape.whole for shape in excess),
+        barrier=all(shape.barrier for shape in excess),
+        fixed_atoms=fixed_atoms if len(fixed_atoms) <= 64 else (alpha,),
+        max_u=max(shape.max_u for shape in excess),
+        max_b=max(shape.max_b for shape in excess),
+        mixed=any(shape.mixed for shape in excess))
+    return kept + [merged]
+
+
+def _concat_shape(state, left, right):
+    if left.zero:
+        return _clone(right, score=max(left.score, right.score))
+    if right.zero:
+        return _clone(left, score=max(left.score, right.score))
+    merged = None
+    if left.trail is not None and right.lead is not None \
+            and not left.trail_anchored and not right.lead_anchored \
+            and _alpha_overlap(state, left.trail.alpha, right.lead.alpha):
+        merged = _Run(min(12, left.trail.u + right.lead.u),
+                      min(64.0, left.trail.b + right.lead.b),
+                      right.lead.alpha)
+    score = max(left.score, right.score,
+                _run_score(merged.u, merged.b) if merged else 0.0)
+    if left.lead is not None and left.whole and merged is not None:
+        lead, lead_anchored = merged, left.lead_anchored
+    elif left.lead is not None:
+        lead, lead_anchored = left.lead, left.lead_anchored
+    elif right.lead is not None:
+        lead = right.lead
+        lead_anchored = right.lead_anchored or left.barrier or \
+            _anchored_by(state, left.fixed_atoms, right.lead.alpha)
+    else:
+        lead, lead_anchored = None, False
+    if right.barrier:
+        trail, trail_anchored = None, False
+    elif right.trail is not None and right.whole and merged is not None:
+        trail, trail_anchored = merged, right.trail_anchored
+    elif right.trail is not None:
+        trail, trail_anchored = right.trail, right.trail_anchored
+    elif left.trail is not None:
+        trail = left.trail
+        trail_anchored = left.trail_anchored or \
+            _anchored_by(state, right.fixed_atoms, left.trail.alpha)
+    else:
+        trail, trail_anchored = None, False
+    lengths = None
+    if left.lengths is not None and right.lengths is not None \
+            and len(left.lengths) * len(right.lengths) <= 64:
+        sums = {one + other for one in left.lengths
+                for other in right.lengths}
+        if max(sums) <= 4096:
+            lengths = frozenset(sums)
+    alpha = _alpha_union(state, left.alpha, right.alpha)
+    fixed_atoms = ()
+    if lead is None and trail is None and not right.barrier \
+            and not left.barrier:
+        fixed_atoms = tuple(dict.fromkeys(
+            left.fixed_atoms + right.fixed_atoms))
+        if len(fixed_atoms) > 64:
+            fixed_atoms = (alpha,)
+    whole = lead is not None and trail is not None \
+        and lead.u == trail.u and lead.b == trail.b \
+        and lead.alpha == trail.alpha \
+        and not lead_anchored and not trail_anchored \
+        and score <= _run_score(lead.u, lead.b) + 1e-9
+    return _Shape(
+        alpha=alpha,
+        first=left.first if left.first else right.first,
+        last=right.last if right.last else left.last,
+        min_len=left.min_len + right.min_len,
+        max_len=None if left.max_len is None or right.max_len is None
+        else left.max_len + right.max_len,
+        lengths=lengths, score=score, lead=lead, trail=trail,
+        lead_anchored=lead_anchored, trail_anchored=trail_anchored,
+        whole=whole, fixed_atoms=fixed_atoms,
+        max_u=max(left.max_u, right.max_u, merged.u if merged else 0),
+        max_b=max(left.max_b, right.max_b, merged.b if merged else 0.0),
+        mixed=left.mixed or right.mixed
+        or bool(merged and merged.u > 0 and merged.b > 0))
+
+
+def _concat_shapes(state, left_shapes, right_shapes):
+    state.charge(len(left_shapes) * len(right_shapes) * 16)
+    return _cap_shapes(state, [_concat_shape(state, left, right)
+                                for left in left_shapes
+                                for right in right_shapes])
+
+
+def _quantified_lengths(shape, minimum, maximum):
+    if shape.lengths is None or maximum is None or maximum > 32:
+        return None
+    lengths = set()
+    reps = {0}
+    for count in range(maximum + 1):
+        if count >= minimum:
+            lengths.update(reps)
+            if len(lengths) > 64:
+                return None
+        reps = {rep + one for rep in reps for one in shape.lengths}
+        if len(reps) > 64 or (reps and max(reps) > 4096):
+            return None
+    return frozenset(lengths)
+
+
+def _quantify_present(state, shape, minimum, maximum):
+    """Shape of one present (non-skipped) quantified element."""
+    if shape.zero:
+        return shape
+    min_len = minimum * shape.min_len
+    max_len = None if maximum is None or shape.max_len is None \
+        else maximum * shape.max_len
+    lengths = _quantified_lengths(shape, minimum, maximum)
+    if minimum == maximum:
+        count = minimum
+        if count == 1:
+            return shape
+        result = _clone(shape, min_len=min_len, max_len=max_len,
+                        lengths=lengths)
+        if shape.whole and shape.lead is not None:
+            run = _Run(min(12, shape.lead.u * count),
+                       min(64.0, shape.lead.b * count), shape.lead.alpha)
+            result.lead = result.trail = run
+            result.score = max(shape.score, _run_score(run.u, run.b))
+            result.max_u = max(shape.max_u, run.u)
+            result.max_b = max(shape.max_b, run.b)
+            result.mixed = shape.mixed or (run.u > 0 and run.b > 0)
+        elif count >= 2 and shape.lead is not None \
+                and shape.trail is not None \
+                and not shape.lead_anchored and not shape.trail_anchored \
+                and _alpha_overlap(state, shape.trail.alpha,
+                                   shape.lead.alpha):
+            # Copies merge across the boundary: (a*ba*){2} contains
+            # the run a*a* in the middle.
+            merged_u = min(12, shape.trail.u + shape.lead.u)
+            merged_b = min(64.0, shape.trail.b + shape.lead.b)
+            result.score = max(shape.score,
+                               _run_score(merged_u, merged_b))
+            result.max_u = max(shape.max_u, merged_u)
+            result.max_b = max(shape.max_b, merged_b)
+            result.mixed = shape.mixed or (merged_u > 0 and merged_b > 0)
+        return result
+    if maximum is None:
+        # Repeating a fixed/barrier element is one unbounded flex
+        # element; repeating a flex element is judged by the
+        # quantified-group rules (and the anchored-repeat check),
+        # and reads as one unbounded element to its neighbours.
+        return _flex_shape(shape.alpha, 1, 0.0, first=shape.first,
+                           last=shape.last, min_len=min_len,
+                           score=shape.score, max_u=shape.max_u,
+                           max_b=shape.max_b, mixed=shape.mixed)
+    if shape.lead is None and shape.trail is None:
+        if shape.barrier and minimum == 0 and maximum == 1:
+            # An optional atomic group is not a free choice: it is
+            # present exactly when its committed match succeeds, so
+            # the present shape stays a barrier (the zero alternative
+            # added by the caller covers its absence).
+            return _clone(shape, min_len=0, max_len=max_len,
+                          lengths=lengths)
+        bits = math.log2(len(lengths)) if lengths \
+            else math.log2(maximum - minimum + 1)
+        u, b = (1, 0.0) if bits >= 8 else (0, bits)
+        return _flex_shape(shape.alpha, u, b, first=shape.first,
+                           last=shape.last, min_len=min_len,
+                           max_len=max_len, lengths=lengths,
+                           score=shape.score, max_u=shape.max_u,
+                           max_b=shape.max_b, mixed=shape.mixed)
+    if shape.whole and shape.lead is not None:
+        u = min(12, shape.lead.u * maximum)
+        b = min(64.0, shape.lead.b * maximum)
+        if u == 0:
+            # Distinct lengths are a floor, not the whole story:
+            # (a|aa)? has three lengths but also the branch choice,
+            # so the shape's own bits plus the count choice count too.
+            b = max(math.log2(len(lengths)) if lengths else 0.0,
+                    b + math.log2(maximum - minimum + 1))
+        run = _Run(u, b, shape.lead.alpha)
+        return _clone(shape, min_len=min_len, max_len=max_len,
+                      lengths=lengths, lead=run, trail=run,
+                      score=max(shape.score, _run_score(u, b)),
+                      max_u=max(shape.max_u, u),
+                      max_b=max(shape.max_b, b),
+                      mixed=shape.mixed or (u > 0 and b > 0))
+    # A non-whole flex shape repeated a bounded number of times,
+    # e.g. (a*b)? : edge runs stay, copies may merge in the middle.
+    result = _clone(shape, min_len=min_len, max_len=max_len,
+                    lengths=lengths)
+    if maximum >= 2 and shape.lead is not None \
+            and shape.trail is not None \
+            and not shape.lead_anchored and not shape.trail_anchored \
+            and _alpha_overlap(state, shape.trail.alpha, shape.lead.alpha):
+        merged_u = min(12, shape.trail.u + shape.lead.u)
+        merged_b = min(64.0, shape.trail.b + shape.lead.b)
+        result.score = max(shape.score, _run_score(merged_u, merged_b))
+        result.max_u = max(shape.max_u, merged_u)
+        result.max_b = max(shape.max_b, merged_b)
+    return result
+
+
+def _quantify_shapes(state, shapes, minimum, maximum, possessive=False):
+    """Element shapes for a quantified atom/group.
+
+    A minimum of zero adds a zero-width alternative, so an optional
+    separator does not break a run it may simply skip
+    (``a*a*(b)?a*`` is a run of three).  A possessive quantifier
+    commits, so its element is a barrier that breaks runs.
+    """
+    if maximum == 0:
+        return [_zero_shape()]
+    present = [_quantify_present(state, shape, minimum, maximum)
+               for shape in shapes]
+    if minimum == 0 and maximum == 1 and not possessive and shapes \
+            and any(not shape.zero for shape in shapes) \
+            and all(shape.zero or (shape.whole
+                                   and shape.lead is not None
+                                   and shape.lead.u == 0 and shape.lengths)
+                    for shape in shapes):
+        # An optional ambiguous group chooses among its distinct
+        # lengths plus absence: (a|aa)? is log2(3) bits, not the
+        # branch bits plus a full optional bit.
+        total = math.log2(len(set().union(
+            *(shape.lengths for shape in shapes)) | {0}))
+        adjusted = []
+        for shape in present:
+            if shape.lead is None:
+                adjusted.append(shape)
+                continue
+            run = _Run(0, total, shape.lead.alpha)
+            score = _run_score(0, total) \
+                if shape.score <= _run_score(0, shape.lead.b) + 1e-9 \
+                else shape.score
+            adjusted.append(_clone(
+                shape, lead=run, trail=run, score=score,
+                max_b=total if shape.max_b == shape.lead.b
+                else shape.max_b))
+        present = adjusted
+    if possessive:
+        return _cap_shapes(state, [
+            _clone(shape, lead=None, trail=None, whole=False,
+                   barrier=True, fixed_atoms=())
+            for shape in present])
+    if minimum == 0:
+        present.append(_zero_shape())
+    return _cap_shapes(state, present)
+
+
+def _ambiguous_adjust(shape, bits=1.0):
+    """Add branch-choice ambiguity bits to a branch shape."""
+    if shape.zero or shape.barrier:
+        return shape
+    if shape.lead is None and shape.trail is None:
+        return _flex_shape(shape.alpha, 0, bits, first=shape.first,
+                           last=shape.last, min_len=shape.min_len,
+                           max_len=shape.max_len, lengths=shape.lengths,
+                           score=shape.score)
+    lead = _Run(shape.lead.u, shape.lead.b + bits, shape.lead.alpha) \
+        if shape.lead is not None else None
+    trail = lead if shape.whole else (
+        _Run(shape.trail.u, shape.trail.b + bits, shape.trail.alpha)
+        if shape.trail is not None else None)
+    score = shape.score
+    for run in (lead, trail):
+        if run is not None:
+            score = max(score, _run_score(run.u, run.b))
+    return _clone(shape, lead=lead, trail=trail, score=score,
+                  max_b=shape.max_b + bits,
+                  mixed=shape.mixed or shape.max_u > 0)
+
+
+def _anchored_repeat_safe(state, branch_shapes, ambiguous):
+    """True when repeating this group cannot repartition the input.
+
+    Every run inside must be a single deterministic flex element
+    (one unbounded element, or at most one bit of bounded choice,
+    never both -- ``(a*a?b)+`` and ``(a?a?c)+`` multiply choices
+    across iterations), the branches must not overlap, and each
+    edge run must be anchored: by a disjoint separator inside the
+    branch, or by the neighbouring iteration's edge alphabet being
+    disjoint from it.  ``(s\\d+e\\d+|special)+`` and ``(a?b|c)+``
+    qualify; ``([a-z]+|[0-9]+)+`` does not, because a letter run
+    can split across iterations, and neither does ``(a+)+``.
+    """
+    if ambiguous:
+        return False
+    shapes = [shape for branch in branch_shapes for shape in branch]
+    if any(shape.score > _run_score(1, 0) + 1e-9 or shape.max_u > 1
+           or shape.max_b > 1 or shape.mixed for shape in shapes):
+        return False
+    firsts = [shape.first for shape in shapes if shape.first]
+    lasts = [shape.last for shape in shapes if shape.last]
+    for shape in shapes:
+        if shape.lead is not None and not shape.lead_anchored and any(
+                _alpha_overlap(state, shape.lead.alpha, last)
+                for last in lasts):
+            return False
+        if shape.trail is not None and not shape.trail_anchored and any(
+                _alpha_overlap(state, shape.trail.alpha, first)
+                for first in firsts):
+            return False
+    return True
+
+
+def _prefix_covers(state, cover, prefix):
+    """True when an exact atomic branch prefix makes ``prefix`` unreachable.
+
+    Only a closed, untruncated prefix can cover: an open-ended one
+    (``a*+b`` reading as ``a`` + open) may still fail on inputs the
+    later branch would match, so it covers nothing.
+    """
+    if _OPEN_MARKER in cover or len(cover) >= _MAX_PREFIX_LEN:
+        return False
+    literal = prefix.partition(_OPEN_MARKER)[0]
+    if len(cover) > len(literal):
+        return False
+    state.charge(len(cover) // 2 + 1)
+    return all(_chars_compatible(state, cover[k:k + 2], literal[k:k + 2])
+               for k in range(0, len(cover), 2))
+
+
+def _atomic_prefixes(state, branches):
+    """Branch prefixes of an atomic group, minus unreachable branches.
+
+    ``(?>a|aa)b`` can only match ``ab``: the ``a`` branch always
+    succeeds when ``aa`` would, and the group commits to it, so the
+    ``aa`` prefix must not invent an overlap with a sibling ``aab``
+    branch.  ``(?>aa|a)b`` keeps both prefixes, because ``a`` is
+    reached exactly when ``aa`` fails.
+    """
+    total = sum(len(branch) for branch in branches)
+    state.charge(total * 4)
+    if total > 64:
+        return set().union(*branches)  # conservative: keep everything
+    kept, covering = [], []
+    for branch in branches:
+        branch_kept = [prefix for prefix in branch
+                       if not any(_prefix_covers(state, cover, prefix)
+                                  for cover in covering)]
+        kept.extend(branch_kept)
+        covering.extend(branch_kept)
+    return set(kept)
+
+
 def _is_dangerous_regex(pattern):
     """Heuristic catastrophic-backtracking check for user regexes.
 
     Returns True for quantified groups containing a variable quantifier,
     an optional atom (``(aa?)+`` repartitions like ``(a+)+``), or
-    overlapping alternation branches, and for patterns over the length
-    cap (which also keeps ``re.compile`` away from deep-nesting
-    recursion in most cases).  Ambiguity and variable length propagate
-    outward through nesting, so ``((a|aa))+$`` and ``((aa?))+$`` are
-    caught just like their flat spellings.  Atomic groups and possessive
-    quantifiers commit their match, so their insides are not flagged,
-    wherever they sit: ``(a++)+`` is as safe as ``(a|aa)++`` -- but a
+    overlapping alternation branches; for sequential runs of
+    overlapping variable-length elements past the _run_score budget
+    (``a*a*a*b``, ``.*.*.*remux``, ``(a|aa)?`` repeated -- no
+    quantified group is needed for those to hang); and for patterns
+    over the length cap (which also keeps ``re.compile`` away from
+    deep-nesting recursion in most cases).  Ambiguity and variable
+    length propagate outward through nesting, so ``((a|aa))+$`` and
+    ``((aa?))+$`` are caught just like their flat spellings, and a
+    sequential run inside a group, lookahead or alternation branch
+    counts where it sits.  A fixed-count quantifier is just that
+    many copies -- ``(a|aa){2}`` and ``(a+){2}`` are allowed, while
+    ``(a+){3}`` is a run of three unbounded elements and is not.
+    A repeated group whose every run is anchored by a disjoint
+    separator or by the neighbouring iteration (see
+    _anchored_repeat_safe) cannot repartition, so
+    ``(s\\d+e\\d+|special)+`` and ``(a?b|c)+`` are allowed, while
+    ``([a-z]+|[0-9]+)+`` stays rejected: a letter run really can
+    split across iterations, exponentially.  Atomic groups and
+    possessive quantifiers commit their match, so their insides are
+    not flagged for ambiguity, wherever they sit: ``(a++)+`` is as
+    safe as ``(a|aa)++`` -- but a sequential run inside an atomic
+    group still backtracks before the commit, and a
     possessive/atomic branch still overlaps a sibling branch it can
-    also match (``(a++b|aaab)+`` backtracks over the branch choice),
-    which the open-ended branch prefixes catch.  A ``{0}`` group never
-    executes, so neither its insides nor its own ambiguity count.
-    Verbose mode and scoped case/ASCII flags are tracked (global and
-    scoped), so ``(?x)(a |aa)+`` cannot hide its branches behind
-    ignored whitespace or comments, and ``((?-i:A|a)x)+`` /
-    ``((?a:\\d)x|５x)+`` are seen as the disjoint branches they are.
-    Conservative: a few safe patterns (e.g. ``(ab?c)+``,
-    ``(1080p?|720p)+``) are rejected too, which the caller logs.
+    also match (``(a++b|aaab)+`` backtracks over the branch
+    choice), which the open-ended branch prefixes catch.  A ``{0}``
+    group never executes, so neither its insides nor its own
+    ambiguity count.  Verbose mode and scoped case/ASCII flags are
+    tracked (global and scoped), so ``(?x)(a |aa)+`` cannot hide
+    its branches behind ignored whitespace or comments, and
+    ``((?-i:A|a)x)+`` / ``((?a:\\d)x|５x)+`` are seen as the
+    disjoint branches they are.  Conservative: a few safe patterns
+    (e.g. ``(\\ba|aa)+``, whose boundary assertion the prefix
+    comparison ignores) are rejected too, which the caller logs.
+    The guard's own work is globally budgeted; past the budget the
+    verdict is conservatively dangerous rather than a stall.
     """
     if not pattern:
         return False
     if not isinstance(pattern, str) or len(pattern) > _MAX_PATTERN_LEN:
         return True
+    try:
+        return _is_dangerous_regex_inner(_GuardState(), pattern)
+    except _GuardBudgetExceeded:
+        return True
+
+
+def _is_dangerous_regex_inner(state, pattern):
     stack = []
     flags = {'i'}  # user rules compile with re.I
+    root_shapes = [_zero_shape()]
     pos, end = 0, len(pattern)
+
+    def feed(element_shapes):
+        """Add an element to the current sequence; True if dangerous."""
+        nonlocal root_shapes
+        if stack:
+            frame = stack[-1]
+            frame[_F_SEQ] = _concat_shapes(state, frame[_F_SEQ],
+                                           element_shapes)
+            if any(shape.score > _MAX_RUN_SCORE
+                   for shape in frame[_F_SEQ]):
+                frame[_F_DANGER] = True
+            return False
+        root_shapes = _concat_shapes(state, root_shapes, element_shapes)
+        return any(shape.score > _MAX_RUN_SCORE for shape in root_shapes)
+
+    def feed_atom(shape, atom_end, atom_flags):
+        quant = _quantifier_after(pattern, atom_end, atom_flags)
+        if quant is None:
+            return feed([shape])
+        possessive = pattern[quant[0]:quant[0] + 1] == '+'
+        return feed(_quantify_shapes(state, [shape], quant[2], quant[3],
+                                     possessive))
+
     while pos < end:
         char = pattern[pos]
         current_flags = stack[-1][_F_FLAGS] if stack else flags
@@ -896,13 +1678,21 @@ def _is_dangerous_regex(pattern):
                 pos = end if newline == -1 else newline + 1
                 continue
         if char == '\\':
-            atom, pos = _escape_atom(pattern, pos, current_flags)
+            atom, pos = _escape_atom(state, pattern, pos, current_flags)
             if atom is not None:
-                _note_atom_at(stack, pattern, atom, pos)
+                _note_atom_at(state, stack, pattern,
+                              _WILD if atom is _BACKREF else atom, pos,
+                              current_flags)
+                shape = _flex_shape(_WILD, 1, 0.0) if atom is _BACKREF \
+                    else _atom_shape(atom)
+                if feed_atom(shape, pos, current_flags):
+                    return True
             continue
         if char == '[':
-            atom, pos = _class_atom(pattern, pos, current_flags)
-            _note_atom_at(stack, pattern, atom, pos)
+            atom, pos = _class_atom(state, pattern, pos, current_flags)
+            _note_atom_at(state, stack, pattern, atom, pos, current_flags)
+            if feed_atom(_atom_shape(atom), pos, current_flags):
+                return True
             continue
         if char == '(':
             parsed = _group_prefix(pattern, pos, current_flags)
@@ -910,7 +1700,7 @@ def _is_dangerous_regex(pattern):
                 # Unrecognized (? construct; treat as a plain group so
                 # scanning stays roughly aligned (compile rejects it).
                 stack.append([False, [], {''}, False, False, '',
-                              False, current_flags])
+                              False, current_flags, [_zero_shape()], []])
                 pos += 1
                 continue
             pos, kind, new_flags = parsed
@@ -925,18 +1715,23 @@ def _is_dangerous_regex(pattern):
             if kind == 'backref':
                 # A named backreference matches whatever the group
                 # captured, exactly like a numeric one.
-                _note_atom_at(stack, pattern, _WILD, pos)
+                _note_atom_at(state, stack, pattern, _WILD, pos, current_flags)
+                if feed_atom(_flex_shape(_WILD, 1, 0.0), pos, current_flags):
+                    return True
                 continue
             stack.append([False, [], {''}, False, False, kind,
-                          False, new_flags])
+                          False, new_flags, [_zero_shape()], []])
             continue
         if char == ')':
             if not stack:
                 return False  # unbalanced; re.compile will reject it anyway
             frame = stack.pop()
             branches = frame[_F_BRANCHES] + [frame[_F_CURRENT]]
+            branch_shapes = frame[_F_BRANCH_SEQS] + [frame[_F_SEQ]]
             pos += 1
-            quant = _quantifier_at(pattern, pos)
+            quant = _quantifier_after(
+                pattern, pos,
+                stack[-1][_F_FLAGS] if stack else flags)
             possessive = False
             if quant:
                 pos = quant[0]
@@ -949,24 +1744,26 @@ def _is_dangerous_regex(pattern):
             never = quant is not None and quant[3] == 0
             # Ambiguity inside this group makes every enclosing group
             # ambiguous too, quantified or not: ((a|aa))+$ must not slip
-            # past by hiding the alternation one level down.  Only
-            # compute it when it can matter (this group is repeat-
-            # quantified or an enclosing group might be), and never
-            # for a {0} group, which matches empty without executing.
-            ambiguous = frame[_F_AMBIG]
-            if not ambiguous and not never \
-                    and (stack or (quant and quant[1])):
-                ambiguous = _branches_overlap(branches)
+            # past by hiding the alternation one level down.  It is
+            # computed for every alternation, because an unquantified
+            # ambiguous group still adds a bit of sequential choice
+            # ((a|aa) repeated), and never for a {0} group, which
+            # matches empty without executing.
+            ambiguous_raw = frame[_F_AMBIG]
+            if not ambiguous_raw and not never and len(branches) > 1:
+                ambiguous_raw = _branches_overlap(state, branches)
             inner_repeat = frame[_F_REPEAT]
             variable = frame[_F_VARIABLE]
             danger = frame[_F_DANGER]
+            ambiguous = ambiguous_raw
             if frame[_F_KIND] in ('atomic', 'lookaround'):
                 # An atomic group commits to its first match, and a
                 # lookaround consumes nothing, so neither one's
                 # ambiguity nor inner repeats/variable length can be
                 # repartitioned from outside.  (A quantified ambiguous
                 # group INSIDE a lookaround, ``(?=(a|aa)+)``, still
-                # executes and stays pending as danger.)
+                # executes and stays pending as danger, as does a
+                # sequential run inside either.)
                 inner_repeat = ambiguous = variable = False
             if never:
                 # ((a+){0}b|ab)+ is as safe as (a{0}b|ab)+: the group
@@ -974,9 +1771,35 @@ def _is_dangerous_regex(pattern):
                 inner_repeat = ambiguous = variable = danger = False
             elif quant and quant[1] and not possessive \
                     and (inner_repeat or ambiguous or variable):
-                danger = True
+                # A fixed count is just that many copies, scored as
+                # a sequential run below; a varying count is safe
+                # only when every run is anchored (see
+                # _anchored_repeat_safe).
+                if quant[2] != quant[3] and not _anchored_repeat_safe(
+                        state, branch_shapes, ambiguous_raw):
+                    danger = True
+            # The group's element shapes for the enclosing sequence.
+            if never or frame[_F_KIND] == 'lookaround':
+                element_shapes = [_zero_shape()]
+            else:
+                shapes = [shape for branch in branch_shapes
+                          for shape in branch]
+                if ambiguous_raw and frame[_F_KIND] in ('', 'capture'):
+                    bits = math.log2(len(branch_shapes))
+                    shapes = [_ambiguous_adjust(shape, bits)
+                              for shape in shapes]
+                if frame[_F_KIND] == 'atomic':
+                    shapes = [_clone(shape, lead=None, trail=None,
+                                     whole=False, barrier=True,
+                                     fixed_atoms=())
+                              for shape in shapes]
+                minimum, maximum = quant[2:] if quant else (1, 1)
+                element_shapes = _quantify_shapes(
+                    state, shapes, minimum, maximum, possessive)
             if not stack:
                 if danger:
+                    return True
+                if feed(element_shapes):
                     return True
                 continue
             parent = stack[-1]
@@ -1003,17 +1826,29 @@ def _is_dangerous_regex(pattern):
             if frame[_F_KIND] == 'lookaround' or never:
                 pass
             elif any(branch is _WILD for branch in branches):
-                _note_atom(stack, _WILD, quant[2:] if quant else None)
+                _note_atom(state, stack, _WILD,
+                           quant[2:] if quant else None)
+            elif frame[_F_KIND] == 'atomic':
+                _note_atom(state, stack,
+                           _atomic_prefixes(state, branches),
+                           quant[2:] if quant else None)
             else:
                 group_prefixes = set().union(*branches)
-                _note_atom(stack, group_prefixes,
+                _note_atom(state, stack, group_prefixes,
                            quant[2:] if quant else None)
+            feed(element_shapes)
             continue
         if char == '|':
             if stack:
                 frame = stack[-1]
                 frame[_F_BRANCHES].append(frame[_F_CURRENT])
                 frame[_F_CURRENT] = {''}
+                frame[_F_BRANCH_SEQS].append(frame[_F_SEQ])
+                frame[_F_SEQ] = [_zero_shape()]
+            else:
+                # A top-level branch's run was already scored as it
+                # was fed; the next branch starts a fresh sequence.
+                root_shapes = [_zero_shape()]
             pos += 1
             continue
         quant = _quantifier_at(pattern, pos)
@@ -1032,10 +1867,11 @@ def _is_dangerous_regex(pattern):
         if char in '^$':
             pos += 1
             continue
-        _note_atom_at(stack, pattern,
-                      _WILD if char == '.' else _char_token(char,
-                                                           current_flags),
-                      pos + 1)
+        atom = _WILD if char == '.' else _char_token(char, current_flags)
+        _note_atom_at(state, stack, pattern, atom, pos + 1,
+                      current_flags)
+        if feed_atom(_atom_shape(atom), pos + 1, current_flags):
+            return True
         pos += 1
     return False
 

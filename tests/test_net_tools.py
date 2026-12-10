@@ -411,6 +411,12 @@ class _FakeReply:
         self._offset += len(chunk)
         return chunk
 
+    def isclosed(self):
+        # Like http.client: fp closes once the body is fully read.
+        # (Without this, the pooled fp_closed gate was bypassed and
+        # removing it passed every test -- false green.)
+        return self._offset >= len(self.body)
+
 
 class _FakeConn:
     def __init__(self, reply=None, error=None, close_error=None):
@@ -2185,9 +2191,15 @@ class SeventhReviewNetTest(_NetToolsServerBase):
 
             read1 = read
 
+        # length>0 so the read loop (not the length==0 branch) is
+        # exercised: swallowing ValueError in the loop must fail.
+        reply = _ValueReply(status=404, body=b'x' * 10)
         with self.assertRaises(ValueError):
-            net_tools._read_pooled_body(_ValueReply(status=404, body=b''),
-                                        404, True)
+            net_tools._read_pooled_body(reply, 404, True)
+        reply = _ValueReply(status=404, body=b'x' * 10)
+        reply.length = None
+        with self.assertRaises(ValueError):
+            net_tools._read_pooled_body(reply, 404, True)
 
     def test_begin_request_idempotent_preserves_preset(self):
         # M5：_begin_request 双调（http_request + _follow_redirect）
@@ -2375,8 +2387,10 @@ class SeventhReviewNetTest(_NetToolsServerBase):
         left, right = socket.socketpair()
         try:
             def conn_with(pending, fileno):
-                conn = _FakeConn()
-                conn.sock = mock.Mock()
+                # SimpleNamespace, not _FakeConn: no socketpair fds
+                # are created (and leaked) per case.
+                import types
+                conn = types.SimpleNamespace(sock=mock.Mock())
                 if isinstance(pending, BaseException):
                     conn.sock.pending.side_effect = pending
                 else:
@@ -2418,8 +2432,8 @@ class SeventhReviewNetTest(_NetToolsServerBase):
             right.sendall(b'EXTRA')
             self.assertTrue(net_tools._connection_has_unread_data(
                 conn_with(0, empty_fd)))
-            conn = _FakeConn()
-            conn.sock = left
+            import types
+            conn = types.SimpleNamespace(sock=left)
             self.assertTrue(net_tools._connection_has_unread_data(conn))
             left.recv(5)
             self.assertFalse(net_tools._connection_has_unread_data(conn))
@@ -2545,10 +2559,14 @@ class SeventhReviewNetTest(_NetToolsServerBase):
                 self.assertEqual(len(data), min(size, cap))
                 self.assertEqual(consumed, size <= cap)
                 # 每次读取都带上限（全量 read() 的 amt=None 在此
-                # 显形），保留量已被上面的 len 断言界住。
+                # 显形），且读取总量也被界住：逐次 amt 合法但循环
+                # drain 全量 body 的实现必须在此失败。
                 self.assertTrue(all(
                     a is not None and a <= cap for a in reply.read_amts),
                     reply.read_amts)
+                self.assertLessEqual(sum(reply.read_amts), cap,
+                                     reply.read_amts)
+                self.assertLessEqual(reply._offset, cap)
                 reply = _FakeReply(status=404, body=b'x' * size)
                 reply.length = None
                 data, consumed = net_tools._read_pooled_body(
@@ -2558,6 +2576,10 @@ class SeventhReviewNetTest(_NetToolsServerBase):
                 self.assertTrue(all(
                     a is not None and a <= cap + 1
                     for a in reply.read_amts), reply.read_amts)
+                # Total bytes actually read is bounded (a final
+                # 1-byte EOF probe may make sum(read_amts) exceed
+                # the cap by one without reading more data).
+                self.assertLessEqual(reply._offset, cap + 1)
 
     def test_credential_header_seventh_family_stripped(self):
         # 跨主机剥离与 configs.is_sensitive_header_name 共用判断：
@@ -2589,6 +2611,530 @@ class SeventhReviewNetTest(_NetToolsServerBase):
             self.assertNotIn(name.lower(), received, name)
         for name in keep:
             self.assertIn(name.lower(), received, name)
+
+class EighthReviewNetTest(_NetToolsServerBase):
+    """Eighth-review regression tests (should fail on old code)."""
+
+    _raw_server = SeventhReviewNetTest._raw_server
+    _OK = SeventhReviewNetTest._OK
+    _CHUNKED_HELLO = b'5\r\nhello\r\n0\r\n\r\n'
+
+    def _pooled(self, base, method='GET', body=None, **kwargs):
+        kwargs.setdefault('timeout', 1)
+        kwargs.setdefault('retry', 1)
+        return net_tools._pooled_request(base + '/x', method, body, {}, **kwargs)
+
+    def _assert_second_ok(self, base, requests, same_conn):
+        data = net_tools._pooled_request(base + '/y', 'POST', b'{"b":2}', {}, timeout=1, retry=1)
+        self.assertEqual(data, b'{}')
+        cids = [cid for cid, _, _ in requests]
+        self.assertEqual(len(set(cids)), 1 if same_conn else 2, requests)
+        bodies = [b for _, _, b in requests if b]
+        self.assertEqual(bodies.count(b'{"b":2}'), 1)
+
+    def test_interim_1xx_skipped_pooled_real_wire(self):
+        for code in (100, 102, 103, 199):
+            with self.subTest(code=code):
+                net_tools.close_http_pool()
+                base, requests = self._raw_server([
+                    f'HTTP/1.1 {code} Interim\r\nLink: </style.css>; rel=preload\r\n\r\n'.encode()
+                    + b'HTTP/1.1 404 NF\r\nContent-Length: 15\r\n\r\n{"which":"one"}',
+                    self._OK])
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    self._pooled(base)
+                self.assertEqual(raised.exception.code, 404)
+                self.assertEqual(raised.exception.read(), b'{"which":"one"}')
+                raised.exception.close()
+                self._assert_second_ok(base, requests, same_conn=True)
+                self.assertEqual(len(requests), 2)
+
+    def test_interim_1xx_multiple_and_before_redirect_transient(self):
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 103 Hints\r\nLink: </a>\r\n\r\n'
+            b'HTTP/1.1 102 Processing\r\n\r\n'
+            b'HTTP/1.1 302 F\r\nContent-Length: 0\r\nLocation: /final\r\n\r\n',
+            self._OK, self._OK])
+        self.assertEqual(self._pooled(base), b'{}')
+        self._assert_second_ok(base, requests, same_conn=True)
+        self.assertEqual([line.split(b' ')[1] for _, line, _ in requests],
+                         [b'/x', b'/final', b'/y'])
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 103 Hints\r\n\r\n'
+            b'HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nRetry-After: 0\r\n\r\n',
+            self._OK])
+        self.assertEqual(self._pooled(base, retry=2), b'{}')
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(len({cid for cid, _, _ in requests}), 1)
+
+    def test_interim_1xx_urllib_path_and_101_preserved(self):
+        base, requests = self._raw_server([
+            b'HTTP/1.1 103 Hints\r\nLink: </a>\r\n\r\n'
+            b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}'])
+        response = net_tools.requests_urllib(base + '/x', res_only=True, timeout=2, retry=1)
+        try:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(), b'{}')
+        finally:
+            response.close()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 103 Hints\r\n\r\n'
+            b'HTTP/1.1 404 NF\r\nContent-Length: 2\r\n\r\n{}'])
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            net_tools.requests_urllib(base + '/x', res_only=True, timeout=2, retry=1)
+        self.assertEqual(raised.exception.code, 404)
+        raised.exception.close()
+        for kwargs in ({'get_json': True}, {'res_only': True}):
+            net_tools.close_http_pool()
+            base, requests = self._raw_server([
+                b'HTTP/1.1 103 Hints\r\n\r\n'
+                b'HTTP/1.1 101 Switching\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n',
+                self._OK])
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                net_tools.requests_urllib(base + '/x', timeout=2, retry=1, **kwargs)
+            self.assertEqual(raised.exception.code, 101, kwargs)
+            raised.exception.close()
+            self.assertEqual(net_tools._http_pool, {})
+
+    def test_interim_1xx_abuse_limits(self):
+        net_tools.close_http_pool()
+        many = b'HTTP/1.1 103 Hints\r\n\r\n' * 40 + self._OK
+        base, requests = self._raw_server([many, self._OK])
+        with self.assertRaises(ConnectionError):
+            self._pooled(base, method='POST', body=b'{}', retry=3)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(net_tools._http_pool, {})
+        net_tools.close_http_pool()
+        big = b'HTTP/1.1 103 Hints\r\n' + b''.join(
+            b'X-Pad-%d: ' % i + b'x' * 8000 + b'\r\n' for i in range(12)) + b'\r\n' + self._OK
+        base, requests = self._raw_server([big, self._OK])
+        with self.assertRaises(ConnectionError):
+            self._pooled(base, method='POST', body=b'{}', retry=3)
+        self.assertEqual(len(requests), 1)
+
+    def test_transfer_encoding_token_list_real_wire(self):
+        cases = [
+            b'Transfer-Encoding: chunked ',
+            b'Transfer-Encoding: gzip, chunked',
+            b'Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked',
+            b'Transfer-Encoding: Chunked',
+            b'Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked',
+            b'Transfer-Encoding: chunked; ext=1',
+            b'Transfer-Encoding: chunked\r\nContent-Length: 999',
+            b'Transfer-Encoding: chunked\r\nContent-Length: 0\r\nContent-Length: 5',
+        ]
+        for headers in cases:
+            with self.subTest(headers=headers):
+                net_tools.close_http_pool()
+                base, requests = self._raw_server([
+                    b'HTTP/1.1 200 OK\r\n' + headers + b'\r\n\r\n' + self._CHUNKED_HELLO,
+                    self._OK])
+                self.assertEqual(self._pooled(base), b'hello')
+                self._assert_second_ok(base, requests, same_conn=True)
+
+    def test_content_length_validation_real_wire(self):
+        for headers in (b'Content-Length: 5\r\nContent-Length: 5',
+                        b'Content-Length: 5, 5',
+                        b'Content-Length: 05'):
+            with self.subTest(headers=headers):
+                net_tools.close_http_pool()
+                base, requests = self._raw_server([
+                    b'HTTP/1.1 200 OK\r\n' + headers + b'\r\n\r\nhello', self._OK])
+                self.assertEqual(self._pooled(base), b'hello')
+                self._assert_second_ok(base, requests, same_conn=True)
+        for headers in (b'Content-Length: abc', b'Content-Length: -5',
+                        b'Content-Length: +5', b'Content-Length: 5.0',
+                        b'Content-Length:',
+                        b'Content-Length: 0\r\nContent-Length: 5',
+                        b'Content-Length: 5\r\nContent-Length: 0',
+                        b'Content-Length: 5, 6'):
+            with self.subTest(headers=headers):
+                net_tools.close_http_pool()
+                base, requests = self._raw_server([
+                    b'HTTP/1.1 404 NF\r\n' + headers + b'\r\n\r\nhello', self._OK])
+                start = time.monotonic()
+                with self.assertRaises(ConnectionError):
+                    self._pooled(base, method='POST', body=b'{}', retry=3)
+                self.assertLess(time.monotonic() - start, 0.8)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(net_tools._http_pool, {})
+                self._assert_second_ok(base, requests, same_conn=False)
+
+    def test_non_chunked_transfer_encoding_framing(self):
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\n\r\nhello',
+            self._OK])
+        self.assertEqual(self._pooled(base), b'hello')
+        self._assert_second_ok(base, requests, same_conn=False)
+        for headers in (b'Transfer-Encoding: chunked, gzip',
+                        b'Transfer-Encoding: not a token!',
+                        b'Transfer-Encoding:'):
+            with self.subTest(headers=headers):
+                net_tools.close_http_pool()
+                base, requests = self._raw_server([
+                    b'HTTP/1.1 200 OK\r\n' + headers + b'\r\n\r\n' + self._CHUNKED_HELLO,
+                    self._OK])
+                start = time.monotonic()
+                with self.assertRaises(ConnectionError):
+                    self._pooled(base, method='POST', body=b'{}', retry=3)
+                self.assertLess(time.monotonic() - start, 0.8)
+                self.assertEqual(len(requests), 1)
+                self._assert_second_ok(base, requests, same_conn=False)
+
+    def test_no_body_status_framing_and_connect(self):
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 204 NC\r\nTransfer-Encoding: chunked\r\n\r\n' + self._CHUNKED_HELLO,
+            self._OK])
+        self.assertEqual(self._pooled(base), b'')
+        self._assert_second_ok(base, requests, same_conn=False)
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 304 NM\r\nTransfer-Encoding: chunked\r\n\r\n' + self._CHUNKED_HELLO,
+            self._OK])
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            self._pooled(base)
+        self.assertEqual(raised.exception.code, 304)
+        raised.exception.close()
+        self._assert_second_ok(base, requests, same_conn=False)
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 204 NC\r\nContent-Length: 5\r\n\r\n', self._OK])
+        self.assertEqual(self._pooled(base), b'')
+        self._assert_second_ok(base, requests, same_conn=False)
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}', self._OK])
+        self.assertEqual(self._pooled(base, method='CONNECT'), b'')
+        self._assert_second_ok(base, requests, same_conn=False)
+
+    def test_invalid_timeout_rejected_before_pool_or_network(self):
+        invalid = (float('inf'), float('-inf'), float('nan'), 0, -1,
+                   None, '5', True, 86401, 1e100)
+        result = net_tools.requests_urllib(f'{self.base}/json', get_json=True)
+        self.assertEqual(result['path'], '/json')
+        self.assertEqual(_Handler.connections, 1)
+        for timeout in invalid:
+            with self.subTest(timeout=timeout):
+                with self.assertRaises(ValueError):
+                    net_tools.requests_urllib(f'{self.base}/json', get_json=True, timeout=timeout)
+                with self.assertRaises(ValueError):
+                    net_tools.requests_urllib(f'{self.base}/json', res_only=True, timeout=timeout)
+                with self.assertRaises(ValueError):
+                    net_tools._pooled_request(f'{self.base}/json', 'GET', None, {}, timeout=timeout, retry=1)
+                with self.assertRaises(ValueError):
+                    net_tools._take_http_connection(net_tools._pool_key(f'{self.base}/json'), timeout=timeout)
+        self.assertEqual(_Handler.connections, 1)
+        self.assertEqual(sum(len(b) for b in net_tools._http_pool.values()), 1)
+        result = net_tools.requests_urllib(f'{self.base}/json', get_json=True)
+        self.assertEqual(result['path'], '/json')
+        self.assertEqual(_Handler.connections, 1)
+
+    def test_cross_origin_strips_referer_origin_forwarded(self):
+        headers = {
+            'Referer': 'http://a.example/?token=SECRET',
+            'Referrer': 'http://a.example/',
+            'Origin': 'http://a.example',
+            'X-Forwarded-For': '203.0.113.9',
+            'X-Forwarded-Host': 'a.example',
+            'X-Forwarded-Proto': 'https',
+            'Forwarded': 'for=203.0.113.9',
+            'Via': '1.1 proxy',
+            'X-Real-IP': '203.0.113.9',
+            'X_Forwarded_For': '203.0.113.9',
+            'Host': 'a.example',
+            'Authorization': 'Bearer x',
+            'X-Custom': 'keep',
+        }
+        for old, new in (('http://a.example/x', 'http://b.example/x'),
+                         ('http://a.example:8080/x', 'http://a.example:9090/x'),
+                         ('https://a.example/x', 'http://a.example/x')):
+            with self.subTest(old=old, new=new):
+                self.assertEqual(net_tools._headers_for_redirect(old, new, headers),
+                                 {'X-Custom': 'keep'})
+        for old, new in (('http://a.example/x', 'http://a.example/y'),
+                         ('http://a.example/x', 'https://a.example/y')):
+            self.assertEqual(net_tools._headers_for_redirect(old, new, headers), headers)
+        result = net_tools.requests_urllib(f'{self.base}/redirect-cross-host',
+                                           headers=dict(headers), get_json=True)
+        received = result['headers']
+        for name in ('referer', 'referrer', 'origin', 'x-forwarded-for',
+                     'x-forwarded-host', 'x-forwarded-proto', 'forwarded',
+                     'via', 'authorization'):
+            self.assertNotIn(name, received, name)
+        self.assertEqual(received['x-custom'], 'keep')
+        self.assertNotEqual(received.get('host'), 'a.example')
+        result = net_tools.requests_urllib(f'{self.base}/redirect',
+                                           headers=dict(headers), get_json=True)
+        self.assertEqual(result['headers']['referer'], 'http://a.example/?token=SECRET')
+        self.assertEqual(result['headers']['origin'], 'http://a.example')
+
+    def test_reused_request_object_new_chain_each_open(self):
+        handler = net_tools.FollowHTTPRedirectHandler()
+        opener = net_tools._build_http_opener('', handler)
+        req = net_tools._make_request(f'{self.base}/redirect', method='GET')
+        for _ in range(12):
+            response = opener.open(req, timeout=5)
+            try:
+                result = json.loads(response.read().decode())
+            finally:
+                response.close()
+            self.assertEqual(result['path'], '/json')
+            self.assertEqual(handler.state.redirects, 1)
+        req = net_tools._make_request(f'{self.base}/loop-a', method='GET')
+        for _ in range(2):
+            _Handler.hits = {}
+            with self.assertRaises(ConnectionError):
+                opener.open(req, timeout=5)
+            self.assertEqual(_Handler.hits.get('/loop-a', 0), 6)
+
+    def test_begin_request_fake_object_hardening(self):
+        handler = net_tools.FollowHTTPRedirectHandler()
+
+        class _RaisingProperty:
+            @property
+            def _etlp_chain_state(self):
+                raise RuntimeError('boom')
+
+            @property
+            def _etlp_redirect_state(self):
+                raise TypeError('boom')
+
+            def __setattr__(self, name, value):
+                raise RuntimeError('frozen')
+
+        state = handler._begin_request(_RaisingProperty())
+        self.assertIsInstance(state, net_tools._RedirectState)
+        self.assertEqual(state.redirects, 0)
+
+        class _Frozen:
+            __slots__ = ()
+
+        state = handler._begin_request(_Frozen())
+        self.assertIsInstance(state, net_tools._RedirectState)
+        for garbage in (-5, 'x', None, True, 1.5, float('nan')):
+            self.assertEqual(net_tools._RedirectState(redirects=garbage).redirects, 0, garbage)
+        self.assertEqual(net_tools._RedirectState(redirects=3).redirects, 3)
+        state = net_tools._RedirectState()
+        handler = net_tools._SafeRedirectHandler(state)
+        req = net_tools._make_request(f'{self.base}/a', method='GET')
+        handler._begin_request(req)
+        state.redirects = 'x'
+        fp = mock.Mock()
+        fp.read.return_value = b''
+        with self.assertRaises(ConnectionError):
+            handler.redirect_request(req, fp, 302, 'found', {}, f'{self.base}/b')
+
+    def test_preset_consumed_on_explicit_first_chain(self):
+        preset = net_tools._RedirectState(redirects=net_tools._MAX_REDIRECTS)
+        handler = net_tools._SafeRedirectHandler(preset)
+        opener = net_tools._build_http_opener('', handler)
+        external = net_tools._RedirectState(redirects=net_tools._MAX_REDIRECTS - 1)
+        req = net_tools._make_request(f'{self.base}/redirect', method='GET')
+        req._etlp_redirect_state = external
+        response = opener.open(req, timeout=5)
+        response.read()
+        response.close()
+        self.assertEqual(external.redirects, net_tools._MAX_REDIRECTS)
+        response = opener.open(f'{self.base}/redirect', timeout=5)
+        try:
+            result = json.loads(response.read().decode())
+        finally:
+            response.close()
+        self.assertEqual(result['path'], '/json')
+        self.assertEqual(handler.state.redirects, 1)
+        self.assertIsNot(handler.state, preset)
+
+    def test_state_lock_is_used_for_redirect_count(self):
+        state = net_tools._RedirectState()
+        handler = net_tools._SafeRedirectHandler(state)
+        req = net_tools._make_request(f'{self.base}/a', method='GET')
+        handler._begin_request(req)
+        real_lock = state._lock
+        acquired = []
+
+        class _RecordingLock:
+            def __enter__(self):
+                acquired.append(True)
+                return real_lock.__enter__()
+
+            def __exit__(self, *args):
+                return real_lock.__exit__(*args)
+
+        state._lock = _RecordingLock()
+        fp = mock.Mock()
+        fp.read.return_value = b''
+        new = handler.redirect_request(req, fp, 302, 'found', {}, f'{self.base}/b')
+        self.assertIsNotNone(new)
+        self.assertEqual(acquired, [True])
+        self.assertEqual(state.redirects, 1)
+
+    def test_unread_check_non_callable_pending(self):
+        import types
+        left, right = socket.socketpair()
+        try:
+            for pending in (5, None, 'x', True):
+                conn = types.SimpleNamespace(sock=types.SimpleNamespace(
+                    pending=pending, fileno=left.fileno))
+                self.assertTrue(net_tools._connection_has_unread_data(conn), pending)
+            conn = types.SimpleNamespace(sock=left)
+            self.assertFalse(net_tools._connection_has_unread_data(conn))
+        finally:
+            left.close()
+            right.close()
+
+    def test_fp_closed_gate_variants(self):
+        class _NotClosed(_FakeReply):
+            def isclosed(self):
+                return False
+
+        class _RaisingClosed(_FakeReply):
+            @property
+            def isclosed(self):
+                raise RuntimeError('boom')
+
+        for reply in (_NotClosed(), _RaisingClosed()):
+            net_tools.close_http_pool()
+            conn = _FakeConn(reply=reply)
+            with mock.patch.object(net_tools, '_take_http_connection',
+                                   return_value=(conn, False, time.monotonic())):
+                data = net_tools._pooled_request('http://example.com/x', 'GET', None, {},
+                                                 timeout=1, retry=1)
+            self.assertEqual(data, b'{}')
+            self.assertTrue(conn.closed)
+            self.assertEqual(net_tools._http_pool, {})
+        net_tools.close_http_pool()
+        reply = _FakeReply()
+        reply.isclosed = 5
+        conn = _FakeConn(reply=reply)
+        with mock.patch.object(net_tools, '_take_http_connection',
+                               return_value=(conn, False, time.monotonic())):
+            data = net_tools._pooled_request('http://example.com/x', 'GET', None, {},
+                                             timeout=1, retry=1)
+        self.assertEqual(data, b'{}')
+        self.assertTrue(conn.closed)
+        self.assertEqual(net_tools._http_pool, {})
+        net_tools.close_http_pool()
+        conn = _FakeConn()
+        with mock.patch.object(net_tools, '_take_http_connection',
+                               return_value=(conn, False, time.monotonic())):
+            net_tools._pooled_request('http://example.com/x', 'GET', None, {},
+                                      timeout=1, retry=1)
+        self.assertFalse(conn.closed)
+        self.assertEqual(sum(len(b) for b in net_tools._http_pool.values()), 1)
+        net_tools.close_http_pool()
+
+    def test_generic_body_read_error_preserves_status(self):
+        import http.client as http_client
+        for error in (OSError('boom'), http_client.HTTPException('boom'),
+                      http_client.BadStatusLine('boom')):
+            with self.subTest(error=type(error).__name__):
+                net_tools.close_http_pool()
+
+                class _ErrorReply(_FakeReply):
+                    def read(self, amt=None):
+                        raise error
+
+                    read1 = read
+
+                reply = _ErrorReply(status=404, body=b'x' * 10)
+                conn = _FakeConn(reply=reply)
+                take = mock.Mock(return_value=(conn, False, time.monotonic()))
+                with mock.patch.object(net_tools, '_take_http_connection', take):
+                    with self.assertRaises(urllib.error.HTTPError) as raised:
+                        net_tools._pooled_request('http://example.com/x', 'POST', b'{}', {},
+                                                  timeout=1, retry=3)
+                self.assertEqual(raised.exception.code, 404)
+                raised.exception.close()
+                self.assertEqual(take.call_count, 1)
+                self.assertTrue(conn.closed)
+        net_tools.close_http_pool()
+
+        class _RedirectErrorReply(_FakeReply):
+            def read(self, amt=None):
+                raise OSError('boom')
+
+            read1 = read
+
+        first = _FakeConn(reply=_RedirectErrorReply(
+            status=302, body=b'x' * 10, headers={'Location': '/final'}))
+        second = _FakeConn()
+        born = time.monotonic()
+        with mock.patch.object(net_tools, '_take_http_connection',
+                               side_effect=[(first, False, born), (second, False, born)]):
+            data = net_tools._pooled_request('http://example.com/x', 'GET', None, {},
+                                             timeout=1, retry=1)
+        self.assertEqual(data, b'{}')
+        net_tools.close_http_pool()
+
+
+    def test_proxy_tunnel_interim_1xx_skipped(self):
+        listener = socket.socket()
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        seen = []
+
+        def serve():
+            conn, _ = listener.accept()
+            conn.settimeout(5)
+            try:
+                buf = b''
+                while b'\r\n\r\n' not in buf:
+                    buf += conn.recv(4096)
+                seen.append(buf.split(b'\r\n')[0])
+                conn.sendall(b'HTTP/1.1 103 Hints\r\nLink: </a>\r\n\r\n'
+                             b'HTTP/1.1 200 Established\r\n\r\n')
+                buf = b''
+                while b'\r\n\r\n' not in buf:
+                    buf += conn.recv(4096)
+                seen.append(buf.split(b'\r\n')[0])
+                conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}')
+            finally:
+                conn.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        conn = net_tools._HTTPConnection(
+            '127.0.0.1', listener.getsockname()[1], timeout=5)
+        conn.set_tunnel('example.com', 80)
+        try:
+            conn.request('GET', '/x')
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(), b'{}')
+        finally:
+            conn.close()
+        self.assertEqual(seen, [b'CONNECT example.com:80 HTTP/1.1',
+                                b'GET /x HTTP/1.1'])
+
+    def test_close_http_pool_during_in_flight_not_repopulated(self):
+        net_tools.close_http_pool()
+        conn = _FakeConn()
+        born = net_tools._born_now()
+        original_getresponse = conn.getresponse
+
+        def getresponse_and_close():
+            net_tools.close_http_pool()
+            return original_getresponse()
+
+        conn.getresponse = getresponse_and_close
+        with mock.patch.object(net_tools, '_take_http_connection',
+                               return_value=(conn, False, born)):
+            data = net_tools._pooled_request('http://example.com/x', 'GET', None, {},
+                                             timeout=1, retry=1)
+        self.assertEqual(data, b'{}')
+        self.assertTrue(conn.closed)
+        self.assertEqual(net_tools._http_pool, {})
+        conn = _FakeConn()
+        with mock.patch.object(net_tools, '_take_http_connection',
+                               return_value=(conn, False, time.monotonic())):
+            net_tools._pooled_request('http://example.com/x', 'GET', None, {},
+                                      timeout=1, retry=1)
+        self.assertFalse(conn.closed)
+        self.assertEqual(sum(len(b) for b in net_tools._http_pool.values()), 1)
+        net_tools.close_http_pool()
 
 
 if __name__ == '__main__':

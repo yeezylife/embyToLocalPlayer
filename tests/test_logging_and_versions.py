@@ -75,9 +75,14 @@ class LogRotationTest(unittest.TestCase):
                 log.write('even-more')
             finally:
                 log.close()
+            # 轮转失败后 written 与磁盘实况同步：下一次写重试
+            # 轮转成功，history-data 进 .1 而不是丢弃。
             with open(path, encoding='utf-8') as file:
                 content = file.read()
-            self.assertIn('history-data', content)
+            with open(path + '.1', encoding='utf-8') as file:
+                history = file.read()
+            self.assertIn('history-data', history)
+            self.assertIn('more', history)
             self.assertIn('even-more', content)
 
     def test_write_failure_never_raises(self):
@@ -1195,15 +1200,10 @@ class SeventhReviewLoggingTest(unittest.TestCase):
                     stdout.write('\n')
                 self.assertEqual(stdout._deadlines, {})
                 self.assertIn('line-49\n', raw.getvalue())
-                from utils import configs as configs_module
                 with mock.patch.object(
                         MyLogger, 'mix_args_str',
                         wraps=MyLogger.mix_args_str) as mix:
-                    configs_module.Stdout._pre_masked.active = True
-                    try:
-                        stdout.write('pre-masked-line\n')
-                    finally:
-                        configs_module.Stdout._pre_masked.active = False
+                    stdout.write('pre-masked-line\n', _pre_masked=True)
                     mix.assert_not_called()
             finally:
                 cleanup()
@@ -1258,6 +1258,551 @@ class SeventhReviewLoggingTest(unittest.TestCase):
             self.assertIn('old2\n', contents)
             self.assertIn('old1\n', contents)
 
+
+
+class EighthReviewLoggingTest(unittest.TestCase):
+    """第八轮审查修复回归：按变体族覆盖，中性标记防假绿。"""
+
+    SECRET = 'ZQXW9876ABCD1234'
+
+    def assert_masked(self, cases):
+        for text in cases:
+            with self.subTest(text=text[:70]):
+                masked = mask_sensitive_text(text)
+                self.assertNotIn(self.SECRET, masked)
+                self.assertIn('_hide', masked)
+
+    def _stdout_with_mix(self, folder):
+        stdout, raw, log_path, cleanup = _make_stdout(folder)
+        MyLogger.need_mix = True
+        return stdout, raw, log_path, cleanup
+
+    def test_first_char_encoded_and_concatenated_names(self):
+        s = self.SECRET
+        names = ('%74oken', '%70assword', '\\u0074oken',
+                 '\\u0070assword', '&#116;oken', 'verificationcode',
+                 'activationcode', 'pairingcode', 'devicecode',
+                 'usercode', 'onetimecode', 'twofactorcode',
+                 'recoverycode', 'backupcode', 'invitecode',
+                 'logincode', 'securitycode', 'resetcode', 'smscode',
+                 'emailcode', 'confirmationcode', 'totpcode',
+                 'mfacode', 'seedphrase', 'mnemonicphrase', 'psk',
+                 'remember_me', 'rememberme', 'magiclink',
+                 'magic_link', 'authblob', 'keyblob', 'keyraw',
+                 'keyhex', 'keypem', 'keydigest', 'authfingerprint',
+                 'passdigest', 'authuser', 'keyuser', 'passblob',
+                 'seed_phrase', 'reset_link')
+        self.assert_masked([f'{n}={s}' for n in names])
+        self.assert_masked([f'{n}: {s}' for n in
+                            ('%74oken', 'verificationcode', 'psk')])
+        for text in ('statuscode=200', 'zipcode=10001',
+                     'unicode=utf8', 'barcode=123456',
+                     'response_code=200', 'response_type=code',
+                     'monkey=banana', 'seedling=green',
+                     'author=someone', 'keyboard=qwerty'):
+            with self.subTest(text=text):
+                self.assertEqual(mask_sensitive_text(text), text)
+
+    def test_userinfo_terminators_and_bare_forms(self):
+        s = self.SECRET
+        self.assert_masked([
+            f'http://user:{s}@example.com{{x',
+            f'http://user:{s}@example.com[x',
+            f'http://user:{s}@[::1]:8080{{x',
+            f'http://user:{s}@[::1]:8080[x',
+            f'http://user:{s}@example.com\x0bnext',
+            f'http://user:{s}@example.com\x0cnext',
+            f'http://user:{s}@example.com\u00a0next',
+            f'http://user:{s}@example.com\u3000next',
+            f'http://user:{s}@example.com\u200bnext',
+            f'http://user:{s}@example.com\ufeffnext',
+            f'http://user:{s}@example.com\u2028next',
+            f'http://user:{s}@example.com:8080.',
+            f'http://user:{s}@example.com:8080%',
+            f'http://user:{s}@example.com:8080%20x',
+            f'http://user:{s}@example\uff0ecom/x',
+            f'user:{s}@db/x', f'user:{s}@h/f',
+            f'curl -u user:{s}', f'curl --user=user:{s} http://h/',
+            f'bot123456789:{s}', f'123456789:{s}',
+            f'http://user:{s}', f'user:{s}',
+        ])
+        for text in ('http://example.com:8080/x',
+                     'note: alice@example.com',
+                     'meeting 12:30@cafe', 'login: failed'):
+            self.assertEqual(mask_sensitive_text(text), text)
+
+    def test_space_scheme_path_bracket_empty_families(self):
+        s = self.SECRET
+        self.assert_masked([
+            f'code {s}', f'access {s}', f'refresh {s}',
+            f'client {s}', f'code\n{s}', f'access\n{s}',
+            f'verificationcode {s}', f'magiclink {s}',
+            f'Digest response="{s}"', f'response={s}',
+            f'Digest {s}', f'Negotiate {s}', f'NTLM {s}',
+            f'Digest\n{s}',
+            f'/refresh_token/{s}/x', f'/client_secret/{s}/x',
+            f'/key/{s}', f'/pin/{s}', f'/sig/{s}', f'/seed/{s}',
+            f'/mnemonic/{s}', f'/totp/{s}', f'/psk/{s}',
+            f'/user-token/{s}', f'/token-value/{s}',
+            f'/token%2F{s}', f'/token%2f{s}',
+            f'/refresh%5Ftoken/{s}',
+            f'Bearer [{s}] end', f'token [{s}] end',
+            f'password [{s}] end',
+            f'https://h/verify/{s}', f'/reset/{s}', f'/invite/{s}',
+            f'cvv={s}', f'ssn={s}', f'creditcard={s}',
+            f'assertion={s}', f'code_verifier={s}',
+            'ghp_' + s, 'sk-' + s, 'AKIA' + s, 'xoxb-' + s,
+            f'sshpass -p {s}', f'mysql -p{s}',
+            '-----BEGIN RSA PRIVATE KEY-----\n' + s
+            + '\n-----END RSA PRIVATE KEY-----',
+            f'token=""{s} end', f"token=''{s}", f'token=(){s}',
+            f'token=<>{s}', f'token=<{s} end', f'token=[]'+s,
+            f'token={{}}{s}', f'password=""{s} end',
+        ])
+        for text in ('NTLM authentication failed',
+                     'access denied for user', 'code review done',
+                     'client connected ok', 'refresh page now',
+                     'token="" status ok'):
+            with self.subTest(text=text):
+                self.assertEqual(mask_sensitive_text(text), text)
+
+    def test_unicode_entity_confusable_blankline_family(self):
+        s = self.SECRET
+        self.assert_masked([
+            f'token\x0b{s}', 'Bearer\u2003' + s,
+            f'&#116;oken={s}', f'token&#61;{s}',
+            f'token&#58;{s}', 'tok\u200ben=' + s,
+            't\ufeffoken=' + s, 't\u043eken=' + s,
+            '\u24e3oken=' + s, f'token:\n\n{s}', f'token=\n\n{s}',
+            f'password:\n\n{s}',
+        ])
+
+    def test_split_chunk_family_never_leaks(self):
+        s = self.SECRET
+        jwt = ('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.'
+               'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV')
+        constructs = [
+            (f'/token/{s}/x', s), (f'token/{s}', s),
+            (f'/api_key/{s}/x', s),
+            (f'/bot123456789:{s}/sendMessage', s),
+            (f'/bot123456:{s}/send', s), (jwt, jwt),
+            (f't%6fken={s}', s), ('tok\\u0065n=' + s, s),
+            (f'123456:{s}', s), (f'ftp://user:{s}@h/f', s),
+            (f'token={s}', s), (f'Bearer {s}', s),
+            (f'code {s}', s), (f'Digest {s}', s),
+            (f'/refresh_token/{s}/x', s), (f'%74oken={s}', s),
+            (f'verificationcode={s}', s),
+        ]
+        for text, secret in constructs:
+            with self.subTest(text=text[:40]):
+                with tempfile.TemporaryDirectory() as folder:
+                    stdout, raw, log_path, cleanup = \
+                        self._stdout_with_mix(folder)
+                    try:
+                        stdout._PARTIAL_FLUSH_SEC = None
+                        for i in range(1, len(text)):
+                            stdout.write(text[:i])
+                            stdout.flush()
+                            stdout.write(text[i:] + '\n')
+                            stdout.flush()
+                            self.assertNotIn(secret, raw.getvalue())
+                            # 复位缓冲/上下文，下一切分点独立测
+                            stdout._buffers.clear()
+                            stdout._buffer_lens.clear()
+                            stdout._buffer_masked.clear()
+                            stdout._contexts.clear()
+                            stdout._suppressed.clear()
+                    finally:
+                        cleanup()
+                    with open(log_path, encoding='utf-8') as file:
+                        self.assertNotIn(secret, file.read())
+        # 逐字 write+flush 与 \r 分片
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = self._stdout_with_mix(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = None
+                for char in f'/token/{s}/x':
+                    stdout.write(char)
+                    stdout.flush()
+                stdout.write('\n')
+                for i in range(1, len(f'token={s}')):
+                    stdout.write(f'token={s}'[:i] + '\r')
+                    stdout.write(f'token={s}'[i:] + '\n')
+                    stdout._buffers.clear()
+                    stdout._buffer_lens.clear()
+                    stdout._contexts.clear()
+                self.assertNotIn(s, raw.getvalue())
+            finally:
+                cleanup()
+
+    def test_over_cap_chunked_values_real_buffer_max(self):
+        s = self.SECRET
+        cases = [
+            'token=' + 'A' * 9000 + s + ' end\n',
+            'Bearer ' + 'A' * 9000 + s + ' end\n',
+            'http://user:' + 'A' * 9000 + s + '@host/x\n',
+            '/token/' + 'A' * 9000 + s + '/x\n',
+            'password=' + 'A' * 9000 + ' ' + s + '\n',
+            'Digest ' + 'A' * 9000 + s + ' end\n',
+            'token="' + 'A' * 9000 + s + '"\n',
+            '<api_key>' + 'A' * 9000 + s + '</api_key>\n',
+            'eyJ' + 'A' * 9000 + '.' + s + '.' + 'B' * 100 + '\n',
+        ]
+        for text in cases:
+            with self.subTest(text=text[:30]):
+                with tempfile.TemporaryDirectory() as folder:
+                    stdout, raw, log_path, cleanup = \
+                        self._stdout_with_mix(folder)
+                    try:
+                        stdout._PARTIAL_FLUSH_SEC = None
+                        # 真实 _BUFFER_MAX=8192，不缩小
+                        for i in range(0, len(text), 1000):
+                            stdout.write(text[i:i + 1000])
+                        stdout.write('after-line\n')
+                    finally:
+                        cleanup()
+                    self.assertNotIn(s, raw.getvalue())
+                    self.assertNotIn('A' * 100, raw.getvalue())
+                    self.assertIn('after-line', raw.getvalue())
+        # 单写超长路径 token 值
+        self.assertNotIn(s, mask_sensitive_text(
+            '/token/' + 'A' * 9000 + s))
+
+    def test_pre_masked_per_chunk_dead_thread_sweep(self):
+        import threading
+        s = self.SECRET
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = self._stdout_with_mix(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = None
+                dead = threading.Thread(
+                    target=lambda: stdout.write(f'token={s}'))
+                dead.start()
+                dead.join(2)
+                # 打印线程的已打码行触发死线程清扫：残余未打码，
+                # 不能被已打码标记连带放行。
+                stdout.write('[12-10 00:00:00.0] hello\n',
+                             _pre_masked=True)
+                self.assertIn('hello', raw.getvalue())
+                self.assertNotIn(s, raw.getvalue())
+            finally:
+                cleanup()
+            with open(log_path, encoding='utf-8') as file:
+                self.assertNotIn(s, file.read())
+
+    def test_flush_only_clears_own_suppression(self):
+        import threading
+        s = self.SECRET
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = self._stdout_with_mix(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = None
+                stdout._BUFFER_MAX = 16
+                gate = threading.Event()
+
+                def writer():
+                    stdout.write('token=' + 'A' * 20)
+                    gate.wait(2)
+                    stdout.write(s + '\n')
+
+                thread = threading.Thread(target=writer)
+                thread.start()
+                for _ in range(200):
+                    if stdout._suppressed:
+                        break
+                    threading.Event().wait(0.01)
+                self.assertTrue(stdout._suppressed)
+                stdout.flush()  # 无关线程 flush 不能放行续段
+                gate.set()
+                thread.join(2)
+                self.assertNotIn(s, raw.getvalue())
+            finally:
+                cleanup()
+
+    def test_close_races_inflight_and_second_close(self):
+        import io
+        import threading
+        from utils import configs as configs_module
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = _make_stdout(folder)
+            entered = threading.Event()
+            release = threading.Event()
+
+            class BlockingRaw(io.StringIO):
+                def write(self, text):
+                    entered.set()
+                    release.wait(5)
+                    return super().write(text)
+
+            blocking = BlockingRaw()
+            configs_module.raw_stdout = blocking
+            try:
+                stdout._PARTIAL_FLUSH_SEC = None
+                writer = threading.Thread(
+                    target=lambda: stdout.write('inflight-line\n'))
+                writer.start()
+                self.assertTrue(entered.wait(2))
+                close_done = []
+                closer = threading.Thread(
+                    target=lambda: (stdout.close(),
+                                    close_done.append(1)))
+                second = threading.Thread(
+                    target=lambda: (stdout.close(),
+                                    close_done.append(2)))
+                closer.start()
+                second.start()
+                threading.Event().wait(0.3)
+                # writer 还在 _emit、日志未关：两个 close 都不能返回
+                self.assertEqual(close_done, [])
+                self.assertFalse(stdout.log_file.closed)
+                release.set()
+                writer.join(2)
+                closer.join(2)
+                second.join(2)
+                self.assertEqual(sorted(close_done), [1, 2])
+                self.assertTrue(stdout.log_file.closed)
+                # close 后 write 丢弃且不搁浅缓冲
+                stdout.write('after-close\n')
+                self.assertEqual(stdout._buffers, {})
+            finally:
+                release.set()
+                cleanup()
+            with open(log_path, encoding='utf-8') as file:
+                self.assertIn('inflight-line', file.read())
+
+    def test_safe_cut_and_flush_not_quadratic(self):
+        import time
+        from utils.configs import _safe_cut
+        start = time.monotonic()
+        _safe_cut('token=' * 1365)
+        self.assertLess(time.monotonic() - start, 0.3)
+        start = time.monotonic()
+        mask_sensitive_text('ｔｏｋｅｎ＝ｘ' * 5714)
+        _safe_cut('ａ' * 8192)
+        self.assertLess(time.monotonic() - start, 0.5)
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = self._stdout_with_mix(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = None
+                stdout.write('token=' * 1000)
+                start = time.monotonic()
+                for _ in range(5):
+                    stdout.flush()
+                self.assertLess(time.monotonic() - start, 0.5)
+            finally:
+                cleanup()
+
+    def test_rotating_copytruncate_append_symlink_two_instances(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'etlp.log')
+            log = RotatingLogFile(path, max_bytes=10, max_files=3)
+            log.write('0123456789')
+            with open(path, 'w', encoding='utf-8'):
+                pass  # 外部 copytruncate
+            log.write('new\n')
+            log.close()
+            with open(path, encoding='utf-8') as file:
+                self.assertEqual(file.read(), 'new\n')
+            self.assertFalse(os.path.exists(path + '.1'))
+            # 外部追加计入 written，下一次写触发轮转
+            log = RotatingLogFile(path, max_bytes=10, max_files=3)
+            with open(path, 'a', encoding='utf-8') as file:
+                file.write('external-append-data')
+            log.write('next\n')
+            log.close()
+            with open(path, encoding='utf-8') as file:
+                self.assertEqual(file.read(), 'next\n')
+            with open(path + '.1', encoding='utf-8') as file:
+                self.assertIn('external-append-data', file.read())
+            # 符号链接：轮转目标文件，链接保持
+            target = os.path.join(folder, 'real.log')
+            link = os.path.join(folder, 'link.log')
+            with open(target, 'w', encoding='utf-8'):
+                pass
+            os.symlink(target, link)
+            log = RotatingLogFile(link, max_bytes=10, max_files=3)
+            log.write('0123456789')
+            log.write('next\n')
+            log.close()
+            self.assertTrue(os.path.islink(link))
+            with open(target, encoding='utf-8') as file:
+                self.assertEqual(file.read(), 'next\n')
+            with open(target + '.1', encoding='utf-8') as file:
+                self.assertEqual(file.read(), '0123456789')
+            # 同路径双实例共用锁/计数同步，暂存名不碰撞
+            path2 = os.path.join(folder, 'two.log')
+            first = RotatingLogFile(path2, max_bytes=10, max_files=3)
+            second = RotatingLogFile(path2, max_bytes=10, max_files=3)
+            first.write('aaaaaaaaaa')
+            second.write('bbbb\n')
+            first.write('cccc\n')
+            first.close()
+            second.close()
+            with open(path2, encoding='utf-8') as file:
+                self.assertEqual(file.read(), 'bbbb\ncccc\n')
+            with open(path2 + '.1', encoding='utf-8') as file:
+                self.assertEqual(file.read(), 'aaaaaaaaaa')
+            self.assertFalse(any('.rot' in name
+                                 for name in os.listdir(folder)))
+
+    def test_rotating_commit_failure_rolls_back(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'etlp.log')
+            for suffix, content in (('', 'current\n'),
+                                    ('.1', 'old1\n'), ('.2', 'old2\n')):
+                with open(path + suffix, 'w', encoding='utf-8') as file:
+                    file.write(content)
+            log = RotatingLogFile(path, max_bytes=1, max_files=3)
+            real_replace = os.replace
+            failed = []
+
+            def flaky_replace(src, dst):
+                if dst == path + '.2' and not failed:
+                    failed.append(True)
+                    raise OSError('locked')
+                return real_replace(src, dst)
+
+            try:
+                with mock.patch('os.replace', side_effect=flaky_replace):
+                    log.write('trigger\n')
+                # 提交阶段失败完整回滚：布局不变、trigger 续写
+                contents = {}
+                for suffix in ('', '.1', '.2'):
+                    with open(path + suffix, encoding='utf-8') as file:
+                        contents[suffix] = file.read()
+                self.assertEqual(contents['.1'], 'old1\n')
+                self.assertEqual(contents['.2'], 'old2\n')
+                self.assertIn('current\n', contents[''])
+                self.assertIn('trigger\n', contents[''])
+                log.write('after\n')
+            finally:
+                log.close()
+            all_contents = ''
+            for suffix in ('', '.1', '.2'):
+                if os.path.exists(path + suffix):
+                    with open(path + suffix, encoding='utf-8') as file:
+                        all_contents += file.read()
+            self.assertIn('old1\n', all_contents)
+            self.assertIn('current\n', all_contents)
+            self.assertFalse(any('.rot' in name
+                                 for name in os.listdir(folder)))
+
+    def test_stdout_write_type_errors(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = _make_stdout(folder)
+            try:
+                with self.assertRaises(TypeError):
+                    stdout.write(b'bytes-line\n')
+                with self.assertRaises(TypeError):
+                    stdout.write(None)
+                self.assertEqual(stdout.write('ok\n'), 3)
+            finally:
+                cleanup()
+
+    def test_single_scheduler_thread_count(self):
+        import threading
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = _make_stdout(folder)
+            before = {t.ident for t in threading.enumerate()}
+            try:
+                stdout._PARTIAL_FLUSH_SEC = 0.05
+                for i in range(50):
+                    stdout.write(f'partial-{i}')
+                    stdout.write('\n')
+                stdout.write('.')
+                new_threads = [t for t in threading.enumerate()
+                               if t.ident not in before and t.is_alive()]
+                self.assertEqual(len(new_threads), 1)
+                self.assertIs(new_threads[0], stdout._timer_thread)
+            finally:
+                cleanup()
+
+    def test_fork_reset_discards_residual_locks_and_stderr(self):
+        import threading
+        if not hasattr(os, 'fork'):
+            self.skipTest('no os.fork')
+        s = self.SECRET
+        with tempfile.TemporaryDirectory() as folder:
+            rotating_path = os.path.join(folder, 'rotating.log')
+            rotating = RotatingLogFile(rotating_path, max_bytes=1000)
+            rotating.write('parent-line\n')
+            rotating.file.write('parent-buffered\n')  # 未落盘缓冲
+            stdout, raw, log_path, cleanup = self._stdout_with_mix(folder)
+            stdout._PARTIAL_FLUSH_SEC = None
+            stdout.write(f'token={s}')  # 父进程残余半行
+            old_stdout, old_stderr = sys.stdout, sys.stderr
+            sys.stdout = stdout
+            sys.stderr = stdout
+            read_fd, write_fd = os.pipe()
+            stdout._buffer_lock.acquire()  # fork 时锁被持有
+            try:
+                import warnings
+                with warnings.catch_warnings():
+                    # fork 警告会写 sys.stderr（即被锁的 Stdout），
+                    # 不抑制会自死锁，与被测的锁重置无关。
+                    warnings.simplefilter('ignore')
+                    pid = os.fork()
+                if pid == 0:
+                    try:
+                        os.close(read_fd)
+                        ok = sys.stderr is stdout \
+                            and stdout._buffers == {} \
+                            and stdout._deadlines == {} \
+                            and stdout._timer_thread is None
+                        # 锁已换新：父进程持有的锁不阻塞子进程
+                        acquired = stdout._buffer_lock.acquire(
+                            blocking=False)
+                        if acquired:
+                            stdout._buffer_lock.release()
+                        ok = ok and acquired
+                        if not acquired:
+                            os.write(write_fd, b'bad')
+                            os._exit(0)
+                        sys.stdout.write('child-line\n')
+                        sys.stdout.flush()
+                        rotating._reset_after_fork()
+                        rotating.write('child-rotating\n')
+                        rotating.close()
+                        os.write(write_fd, b'ok' if ok else b'bad')
+                    finally:
+                        os._exit(0)
+                stdout._buffer_lock.release()
+                os.close(write_fd)
+                deadline = 100
+                while True:
+                    done_pid, status = os.waitpid(pid, os.WNOHANG)
+                    if done_pid:
+                        break
+                    deadline -= 1
+                    if deadline <= 0:
+                        os.kill(pid, 9)
+                        os.waitpid(pid, 0)
+                        self.fail('fork child hung (lock not reset)')
+                    threading.Event().wait(0.05)
+                result = os.read(read_fd, 10)
+                os.close(read_fd)
+            finally:
+                sys.stdout, sys.stderr = old_stdout, old_stderr
+                cleanup()
+                rotating.close()
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+            self.assertEqual(result, b'ok')
+            with open(log_path, encoding='utf-8') as file:
+                content = file.read()
+            self.assertIn('child-line', content)
+            self.assertNotIn(s, content)
+            with open(rotating_path, encoding='utf-8') as file:
+                rotating_content = file.read()
+            self.assertIn('parent-line\n', rotating_content)
+            self.assertIn('child-rotating\n', rotating_content)
+            # 父进程未落盘缓冲不能在子进程被 flush 出来；
+            # 它只可能在父进程自己 close 时出现（cleanup 已关，
+            # 且在 child-rotating 之后），不能出现在其之前。
+            self.assertLess(
+                rotating_content.index('child-rotating'),
+                rotating_content.index('parent-buffered')
+                if 'parent-buffered' in rotating_content
+                else len(rotating_content))
 
 
 if __name__ == '__main__':
