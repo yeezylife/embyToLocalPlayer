@@ -11,7 +11,7 @@ from html.parser import HTMLParser
 from utils.configs import configs, MyLogger
 from utils.data_parser import list_episodes
 from utils.net_tools import requests_urllib, save_sub_file
-from utils.python_mpv_jsonipc import MPV
+from utils.python_mpv_jsonipc import MPV, MPVError
 from utils.tools import activate_window_by_pid
 from utils.version_filter import paths_equal
 
@@ -60,22 +60,25 @@ def get_pipe_or_port_str(get_pipe=False):
 
 
 # 起播时尽快连上播放器，失败再退避重试。语义（deadline 为总预算，默认 12s）：
-# - 尝试只在 deadline 之前开始；退避睡眠若会吃掉全部剩余预算就直接放弃，
-#   不在 deadline 时刻再无条件发起一次尝试。
+# - 至少尝试一次：预算再小（甚至为 0）也跑第一次尝试，调用方不必担心
+#   timeout 设小了连试都不试；此后尝试只在 deadline 之前开始，退避睡眠
+#   若会吃掉全部剩余预算就直接放弃。
 # - 快速失败（Unix socket 连接被拒、VLC HTTP 未起）按退避表重试，能早连上。
 # - 慢失败不再一律放弃：Windows pipe 轮询约 5s、mpv property-list 超时 2s、
-#   MPC 等 web 接口约 5s，都是"内层已等待过"的尝试。只要剩余预算还够再跑
-#   一次同等时长的尝试就重试（pipe 在第 6 秒出现时第二次尝试能连上）；
-#   不够就停，避免内层重试被外层放大到远超预算。
-# - 总耗时上界 = timeout + 单次尝试时长；已知构造函数的单次尝试都有界
-#   （pipe 5s + property/command 各 2s、MPC 5s、VLC 0.5s），且慢尝试的
-#   重试门槛保证后续尝试预计在 deadline 内结束。
+#   MPC 等 web 接口约 5s，都是"内层已等待过"的尝试。重试门槛按单次尝试
+#   的已知上界 attempt_budget 估算（而非上次实际时长：尝试时长会变，
+#   第一次 pipe 轮询 5s 失败、第二次连上后 property 静默 2s + 清理 join，
+#   单次可达约 9s），剩余预算够跑完一次上界尝试才重试。
+# - 总耗时上界 = timeout + attempt_budget（一次在 deadline 前开始的尝试
+#   最多再跑 attempt_budget）；慢失败后的重试则保证在 deadline 内结束。
+#   已知上界：MPV 约 9s（pipe 5s + property/command 各 2s）、MPC 约 5.5s、
+#   VLC 约 1s，由各调用点传入。
 _PLAYER_INIT_DELAYS = (0.05, 0.1, 0.15, 0.3, 0.5, 1.0, 1.0, 1.0, 1.0)
 _PLAYER_INIT_TIMEOUT = 12.0
 _PLAYER_INIT_SLOW_ATTEMPT = 1.0
 
 
-def init_player_instance(function, timeout=_PLAYER_INIT_TIMEOUT, **kwargs):
+def init_player_instance(function, timeout=_PLAYER_INIT_TIMEOUT, attempt_budget=None, **kwargs):
     deadline = time.monotonic() + timeout
     delay_index = 0
 
@@ -84,16 +87,20 @@ def init_player_instance(function, timeout=_PLAYER_INIT_TIMEOUT, **kwargs):
 
     init_times = 0
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
         delay = next_delay()
         delay_index += 1
-        if delay >= remaining:
-            # Sleeping would consume the whole budget; an attempt started
-            # at (or after) the deadline is exactly what we must not do.
-            return None
-        time.sleep(delay)
+        if init_times == 0:
+            # First attempt is guaranteed even for a tiny/zero budget;
+            # only sleep the initial delay when the budget covers it.
+            if delay < timeout:
+                time.sleep(delay)
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or delay >= remaining:
+                # Sleeping would consume the whole budget; an attempt
+                # started at (or after) the deadline is what we must not do.
+                return None
+            time.sleep(delay)
         init_times += 1
         started = time.monotonic()
         try:
@@ -107,10 +114,11 @@ def init_player_instance(function, timeout=_PLAYER_INIT_TIMEOUT, **kwargs):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
-            if duration > _PLAYER_INIT_SLOW_ATTEMPT and remaining < duration + next_delay():
-                # The constructor already waited/retried internally for
-                # `duration`; another such attempt (plus its backoff)
-                # would overshoot the budget, so this slow failure is final.
+            # Gate on the known single-attempt upper bound, not the last
+            # duration: attempt durations vary, and a retry estimated from
+            # a short attempt can overshoot the budget badly.
+            bound = attempt_budget if attempt_budget is not None else duration
+            if duration > _PLAYER_INIT_SLOW_ATTEMPT and remaining < bound + next_delay():
                 return None
 
 
@@ -177,7 +185,7 @@ def mpv_player_start(cmd, start_sec=None, sub_file=None, media_title=None, get_s
     player = subprocess.Popen(cmd, env=os.environ)
     activate_window_by_pid(player.pid)
 
-    mpv = init_player_instance(MPV, start_mpv=False, ipc_socket=pipe_name)
+    mpv = init_player_instance(MPV, attempt_budget=9.0, start_mpv=False, ipc_socket=pipe_name)
     if not mpv:
         if not get_stop_sec:
             return
@@ -201,12 +209,7 @@ def mpv_player_start(cmd, start_sec=None, sub_file=None, media_title=None, get_s
                 mpv.command('set_property', 'chapter-list', chapter_list)
                 logger.info('opening scene found, add to chapters')
             else:
-                callbacks = mpv.event_bindings[event_name]
-                if len(callbacks) == 1:
-                    del mpv.event_bindings[event_name]
-                else:
-                    callbacks = {i for i in callbacks if 'fist_ep_intro_adder' not in str(i)}
-                    mpv.event_bindings[event_name] = callbacks
+                mpv.unbind_event(event_name, fist_ep_intro_adder)
 
     @mpv.on_event('client-message')
     def cache_intro_start(msg):
@@ -246,24 +249,44 @@ title=Main
     return chap_path
 
 
-def _identity_key(value):
+def identity_key(value):
     """Normalize an id for comparison: 101, '101' and ' 101 ' are one id.
 
     Plex exposes numeric ids, Emby/Jellyfin strings, and flattened episode
     data may mix both; a type mismatch must not look like a different
-    episode. Non-numeric ids compare as stripped strings.
+    episode. Leading zeros are significant, though: '0101' is a different
+    id from 101 (it may be a zero-padded string id), while '101.0' is the
+    float spelling of 101 and matches it. Non-numeric ids compare as
+    stripped strings; None/''/bool mean "no id".
     """
     if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, float) and value.is_integer():
-        value = int(value)
+    if isinstance(value, int):
+        return ('num', value)
+    if isinstance(value, float):
+        return ('num', int(value)) if value.is_integer() else ('str', repr(value))
     text = str(value).strip()
     if not text:
         return None
     try:
-        return ('num', int(text))
+        number = int(text)
+    except ValueError:
+        number = None
+    if number is not None:
+        # Canonical integer spelling only: '0101'/'+0101' stay strings.
+        if text in (str(number), f'+{number}'):
+            return ('num', number)
+        return ('str', text)
+    try:
+        as_float = float(text)
     except ValueError:
         return ('str', text)
+    if as_float.is_integer() and text in (f'{int(as_float)}.0', f'+{int(as_float)}.0'):
+        return ('num', int(as_float))
+    return ('str', text)
+
+
+_identity_key = identity_key
 
 
 def locate_current_index(episodes, data):
@@ -276,67 +299,73 @@ def locate_current_index(episodes, data):
     episode from another season and another version of this episode from
     shadowing the entry that is actually playing.
 
-    ``index``/``basename`` are weak fallbacks. A weak candidate is rejected
-    only on positive evidence it is a different episode: an identity field
-    present on the candidate itself mismatches, or some identity field is
-    present on *every* episode and matched none (the playing episode is
-    then conclusively absent). Partial data -- the playing entry missing a
-    field its siblings have -- must not seal off the fallback.
+    ``index``/``basename`` are weak fallbacks, tried in that order; a vetoed
+    index candidate does not block the basename candidate. A weak candidate
+    is rejected only on positive evidence it is a different episode: an id
+    field (``media_source_id``/``item_id``) present on the candidate itself
+    mismatches, or such a field is present on *every* episode and matched
+    none (the playing episode is then conclusively absent). ``file_path``
+    never seals off the fallback: the same file legitimately appears under
+    different representations (drive letter vs mount path), so a path
+    mismatch is not positive evidence. Partial data -- the playing entry
+    missing a field its siblings have -- must not seal it off either.
     """
     def matches(field, ep_value, wanted):
         if field == 'file_path':
             return bool(ep_value) and paths_equal(ep_value, wanted)
-        ep_key, wanted_key = _identity_key(ep_value), _identity_key(wanted)
+        ep_key, wanted_key = identity_key(ep_value), identity_key(wanted)
         return ep_key is not None and ep_key == wanted_key
+
+    def present(value):
+        return value is not None and value is not False and value != ''
 
     conclusively_absent = False
     for field in ('media_source_id', 'file_path', 'item_id'):
         wanted = data.get(field)
-        if not wanted:
+        if not present(wanted):
             continue
         present_everywhere = bool(episodes)
         for i, ep in enumerate(episodes):
             value = ep.get(field)
-            if not value:
+            if not present(value):
                 present_everywhere = False
                 continue
             if matches(field, value, wanted):
                 return i
-        conclusively_absent = conclusively_absent or present_everywhere
+        if field != 'file_path':
+            conclusively_absent = conclusively_absent or present_everywhere
     if conclusively_absent:
         return None
 
+    def vetoed(candidate):
+        ep = episodes[candidate]
+        return any(present(data.get(field)) and present(ep.get(field))
+                   and not matches(field, ep.get(field), data.get(field))
+                   for field in ('media_source_id', 'item_id'))
+
+    candidates = []
     # Plex playback data exposes ``index`` directly; Emby/Jellyfin expose it
     # through ``main_ep_info`` only.
     index = data.get('index')
     if index is None:
         index = (data.get('main_ep_info') or {}).get('IndexNumber')
-    candidate = None
-    if index is not None:
+    if identity_key(index) is not None:
         parent = (data.get('main_ep_info') or {}).get('ParentIndexNumber')
         found = [i for i, ep in enumerate(episodes)
-                 if _identity_key(ep.get('index')) == _identity_key(index)
-                 and (parent is None
-                      or _identity_key(ep.get('ParentIndexNumber')) == _identity_key(parent))]
+                 if identity_key(ep.get('index')) == identity_key(index)
+                 and (parent is None or ep.get('ParentIndexNumber') is None
+                      or identity_key(ep.get('ParentIndexNumber')) == identity_key(parent))]
         if len(found) == 1:
-            candidate = found[0]
-    if candidate is None:
-        basename = data.get('basename')
-        if not basename:
-            return None
+            candidates.append(found[0])
+    basename = data.get('basename')
+    if basename:
         found = [i for i, ep in enumerate(episodes) if ep.get('basename') == basename]
-        if len(found) != 1:
-            return None
-        candidate = found[0]
-
-    # Veto: the candidate carries an identity field that positively
-    # mismatches the playing episode, so it is a lookalike, not the start.
-    ep = episodes[candidate]
-    for field in ('media_source_id', 'file_path', 'item_id'):
-        wanted, value = data.get(field), ep.get(field)
-        if wanted and value and not matches(field, value, wanted):
-            return None
-    return candidate
+        if len(found) == 1 and found[0] not in candidates:
+            candidates.append(found[0])
+    for candidate in candidates:
+        if not vetoed(candidate):
+            return candidate
+    return None
 
 
 def is_pre_start_episode(episodes, ep_index):
@@ -416,7 +445,14 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
                 # 消歧后缀来自父目录名，目录名含 "（Linux/macOS 合法）或
                 # 标题/路径含逗号时，未转义会把选项串拆坏、标题错位。
                 def _q(value):
-                    return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"') + '"'
+                    # Control characters (a newline in a title/path) have no
+                    # known-safe spelling in mpv's string options parser --
+                    # unverified against a real old mpv -- so flatten them
+                    # to spaces instead of emitting a bare newline that
+                    # could split the option string.
+                    text = ''.join(ch if ch >= ' ' and ch != '\x7f' else ' '
+                                   for ch in str(value))
+                    return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
                 if rotate_sub:
                     sub_cmd = f',sub-files-remove={_q(main_ep_sub)}' \
@@ -445,6 +481,11 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
                         break
                 mpv.command(*mpv_cmd)
                 ep['mpv_cmd'] = mpv_cmd
+            except MPVError as e:
+                # One rejected loadfile (e.g. old mpv refusing the string
+                # options) must not silently drop every remaining episode.
+                logger.error(f'playlist loadfile rejected, skip episode: {basename=} {e}')
+                continue
             except OSError:
                 logger.error('mpv exit: by playlist_add_mpv: except OSError')
                 return {}
@@ -464,9 +505,12 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
     # 改它的 media_title，loop_episodes 的 force-media-title 才会与键一致。
     # 起播集已经在播、标题改不了，所以优先保留它的原标题，其余版本让路。
     # IINA 限制：loop_episodes 对 IINA 不发 loadfile（非读盘靠 IINA 自己连播，
-    # 读盘回报 basename），消歧后的后缀键没有任何途径让 IINA 回报。此时后缀
-    # 键的作用只是"宁可查不到、不可串版本"：兄弟版本的进度会被跳过而非记到
-    # 起播版本头上。这是已知限制，不要为了让键能命中而去掉后缀。
+    # 读盘回报 basename），消歧后的后缀键没有任何途径让 IINA 回报。更关键
+    # 的是：兄弟版本若真的在 IINA 里播起来（手动切换、文件夹连播），回报的
+    # 仍是 plain title/basename。若起播版保留 plain 键，兄弟版进度会命中它
+    # 并覆盖起播版的真实进度——那是串版本，不是跳过。所以 IINA 同名冲突
+    # 时 plain 键整体废弃、冲突组全部加后缀：两版进度都跳过，真正 safe
+    # degrade。不要为了让键能命中而给任何一版保留 plain 键。
     for _ep in episodes:
         _ep.pop('is_start_file', None)
         _ep.pop('mpv_cmd', None)
@@ -485,22 +529,26 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
         parent = path.rsplit('/', 2)[-2] if '/' in path else ''
         return parent or str(_ep.get('media_source_id') or 'alt')[-6:]
 
+    _base_counts = {}
+    for _ep in episodes:
+        _base_counts[_base_key(_ep)] = _base_counts.get(_base_key(_ep), 0) + 1
+    _iina_colliding = {_k for _k, _n in _base_counts.items() if _n > 1} if is_iina else set()
+    if _iina_colliding:
+        logger.warn(f'playlist: IINA same-title versions {_iina_colliding!r}: '
+                    'plain key abolished, progress of all versions will be skipped, not misattributed')
     _unique_keys = {}
     _used_keys = set()
     _assign_order = sorted(range(len(episodes)), key=lambda i: i != start_index)
     for _index in _assign_order:
         _ep = episodes[_index]
         _key = _base_key(_ep)
-        if _key in _used_keys:
+        if _key in _used_keys or _key in _iina_colliding:
             _candidate = f'{_key} [{_version_suffix(_ep)}]'
             _n = 2
             while _candidate in _used_keys:
                 _candidate = f'{_key} [{_version_suffix(_ep)} #{_n}]'
                 _n += 1
             logger.warn(f'playlist: duplicate title disambiguated: {_key!r} -> {_candidate!r}')
-            if is_iina:
-                logger.warn('playlist: IINA cannot report the disambiguated title; '
-                            'sibling version progress will be skipped, not misattributed')
             _key = _candidate
         _used_keys.add(_key)
         _unique_keys[_index] = _key
@@ -521,14 +569,20 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
         try:
             if configs.raw.getboolean('dev', 'mpv_ipc_playlist_data', fallback=False):
                 mpv.command('script-message', 'etlp-playlist-data', json.dumps(playlist_data, ensure_ascii=False))
-            mpv.wait_for_property('time-pos')  # 太早添加可能会导致播放第一个文件，而不是命令行指定文件。#193
+            try:
+                # 太早添加可能会导致播放第一个文件，而不是命令行指定文件。#193
+                # 但暂停起播时 time-pos 可能长时间不变：超时后照样添加
+                # （文件早已加载），而不是让 adding 线程和 redirect 无限等。
+                mpv.wait_for_property('time-pos', timeout=30)
+            except TimeoutError:
+                logger.warn('playlist: time-pos did not change in 30s (paused?), adding anyway')
             suf_thread = threading.Thread(target=loop_episodes, args=(suf_list,))
             pre_thread = threading.Thread(target=loop_episodes, args=(reversed(pre_list), True))
             _ = [suf_thread.start(), pre_thread.start()]
             _ = [suf_thread.join(), pre_thread.join()]
             mpv.command('script-message', 'etlp-playlist-done')
-        except OSError:
-            logger.info('mpv adding_thread OSError found, exit')
+        except (OSError, MPVError):
+            logger.info('mpv adding_thread OSError/MPVError found, exit')
         finally:
             # mpv_cmd 的赋值到此为止：redirect 循环据此区分"下一集还没
             # loadfile 完（延后重试）"与"永远不会有 mpv_cmd（跳过）"。
@@ -661,7 +715,7 @@ def vlc_player_start(cmd: list, start_sec=None, sub_file=None, get_stop_sec=True
     if not get_stop_sec:
         return
 
-    vlc = init_player_instance(VLCHttpApi, port=port, passwd='embyToLocalPlayer', exe=cmd[0])
+    vlc = init_player_instance(VLCHttpApi, attempt_budget=1.0, port=port, passwd='embyToLocalPlayer', exe=cmd[0])
     return dict(vlc=vlc, pid=player.pid)
 
 
@@ -783,7 +837,7 @@ def mpc_player_start(cmd, start_sec=None, sub_file=None, media_title=None, get_s
     if not get_stop_sec:
         return
 
-    mpc = init_player_instance(MPCHttpApi, port=port, pid=player.pid)
+    mpc = init_player_instance(MPCHttpApi, attempt_budget=5.5, port=port, pid=player.pid)
     return dict(mpc=mpc, mpc_path=cmd[0])
 
 
@@ -815,43 +869,50 @@ class MPCHttpApi:
         self.is_running = lambda: process_is_running_by_pid_window_exist(pid)
         _test = self.get('version', _wait_for_start=bool(pid))
 
-    def get(self, key, timeout=0.5, return_list=False, retry=3, _wait_for_start=False):
-        # key: str -> value
-        # key: iterable object -> value dict
-        if _wait_for_start:
-            # 只在构造期等 web 接口起来，预算有界；播放中的每次 get()
-            # 不再重复这段等待，MPC 退出后立即报错让上层收尾。
-            deadline = time.monotonic() + self._START_WAIT
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError('MPCHttpApi Connection timeout') from None
-                try:
-                    # 单次请求超时也不越过 deadline。
-                    context = requests_urllib(self.url, decode=True,
-                                              timeout=min(1, remaining), retry=1, silence=True)
-                    break
-                except Exception:
-                    if not self.is_running():
-                        raise ConnectionAbortedError('mpc is not running') from None
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError('MPCHttpApi Connection timeout') from None
-                    print('.', end='')
-                    # 睡满剩余预算后循环顶部直接抛错，不再多发一次请求。
-                    time.sleep(min(0.5, remaining))
-        else:
-            context = requests_urllib(self.url, decode=True, timeout=timeout, retry=retry)
+    def _parse(self, context):
         # 解析器字典是类属性共享的，清掉旧值避免读到上一轮/上一实例的数据。
         self.parser.id_value_dict = {}
         self.parser.feed(context)
-        data = self.parser.id_value_dict
+        return self.parser.id_value_dict
+
+    @staticmethod
+    def _extract(data, key, return_list):
         if isinstance(key, str):
             return data[key]
         elif return_list:
             return [data[k] for k in key]
         else:
             return {k: data[k] for k in key}
+
+    def get(self, key, timeout=0.5, return_list=False, retry=3, _wait_for_start=False):
+        # key: str -> value
+        # key: iterable object -> value dict
+        if not _wait_for_start:
+            context = requests_urllib(self.url, decode=True, timeout=timeout, retry=retry)
+            return self._extract(self._parse(context), key, return_list)
+        # 只在构造期等 web 接口起来，预算有界；播放中的每次 get()
+        # 不再重复这段等待，MPC 退出后立即报错让上层收尾。接口已起但
+        # 页面缺字段（半初始化页面）同样算"还没好"，继续等而不是
+        # KeyError 崩掉构造、靠外层 init 重试拖满预算。
+        deadline = time.monotonic() + self._START_WAIT
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('MPCHttpApi Connection timeout') from None
+            try:
+                # 单次请求超时也不越过 deadline。
+                context = requests_urllib(self.url, decode=True,
+                                          timeout=min(1, remaining), retry=1, silence=True)
+                return self._extract(self._parse(context), key, return_list)
+            except Exception:
+                if not self.is_running():
+                    raise ConnectionAbortedError('mpc is not running') from None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('MPCHttpApi Connection timeout') from None
+                print('.', end='')
+                # 睡满剩余预算后循环顶部直接抛错，不再多发一次请求。
+                time.sleep(min(0.5, remaining))
 
 
 def playlist_add_mpc(mpc_path, data, eps_data=None, limit=4, **_):

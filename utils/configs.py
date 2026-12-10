@@ -87,24 +87,30 @@ class RotatingLogFile:
         with self.lock:
             if self.closed:
                 return  # close() 后不再复活重开
-            for attempt in range(2):  # write 本身失败时重开 append 再试一次
-                try:
-                    if self.written >= self.max_bytes:
-                        self._rotate()
-                    if self.file is None and not self._open('a'):
-                        return
-                    self.file.write(text)
-                except (OSError, ValueError):
-                    self._close_file()
-                    continue
-                # write 已接受这条文本：之后 flush 失败也不能整条重写，
-                # 否则同一行会出现两次。关掉文件让下一条重新 append。
-                self.written += len(text.encode('utf-8', errors='replace'))
-                try:
-                    self.file.flush()
-                except (OSError, ValueError):
-                    self._close_file()
+            try:
+                if self.written >= self.max_bytes:
+                    self._rotate()
+            except (OSError, ValueError):
+                self._close_file()
+            # 文件被外部关闭时在写之前就重开；write 本身一旦抛错，
+            # 可能已经部分落盘，整条重写会造成重复——宁可丢这一条
+            # （或只剩已落盘的部分），关掉文件让下一条重新 append。
+            if self.file is None or getattr(self.file, 'closed', False):
+                self._close_file()
+                if not self._open('a'):
+                    return
+            try:
+                self.file.write(text)
+            except (OSError, ValueError):
+                self._close_file()
                 return
+            # write 已接受这条文本：之后 flush 失败也不能整条重写，
+            # 否则同一行会出现两次。关掉文件让下一条重新 append。
+            self.written += len(text.encode('utf-8', errors='replace'))
+            try:
+                self.file.flush()
+            except (OSError, ValueError):
+                self._close_file()
 
     def close(self):
         with self.lock:
@@ -223,17 +229,23 @@ class MyLogger:
         # about 之类正常词打成占位符汤。用户名过短（如 "an"）子串
         # 替换误伤面太大，仍跳过；用户名与 netloc 大小写不敏感
         # （路径/主机名里大小写不一），api_key 本身大小写敏感，按原样。
-        # (secret, replacement, case_insensitive, min_len)
-        secrets = [(cls.api_key, '_hide_api_key_', False, 1),
-                   (cls.netloc, cls.netloc_replace, True, 1)]
-        secrets += [(name, '_hide_user_', True, 3) for name in cls.user_names()]
-        secrets = [(str(s), r, ci) for s, r, ci, min_len in secrets
+        # (secret, replacement, case_insensitive, min_len, boundary_only)
+        # 用户名只按非字母数字边界打码：malice/alice2 不是 alice，
+        # 子串替换会误伤正常词；api_key/netloc 是真凭据，保持子串。
+        secrets = [(cls.api_key, '_hide_api_key_', False, 1, False),
+                   (cls.netloc, cls.netloc_replace, True, 1, False)]
+        secrets += [(name, '_hide_user_', True, 3, True)
+                    for name in cls.user_names()]
+        secrets = [(str(s), r, ci, boundary)
+                   for s, r, ci, min_len, boundary in secrets
                    if s and len(str(s)) >= min_len]
         masked = []
         for value in args:
-            value = str(value)
-            for secret, replacement, case_insensitive in secrets:
-                if len(secret) < 3:
+            # URL userinfo（http://user:pass@host）一律打码，与具体
+            # 凭据名单无关。
+            value = re.sub(r'(://)[^/@\s]+@', r'\1_hide_userinfo_@', str(value))
+            for secret, replacement, case_insensitive, boundary in secrets:
+                if boundary or len(secret) < 3:
                     pattern = r'(?<![A-Za-z0-9])' + re.escape(secret) \
                         + r'(?![A-Za-z0-9])'
                     flags = re.IGNORECASE if case_insensitive else 0

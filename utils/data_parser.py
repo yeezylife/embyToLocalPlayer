@@ -14,15 +14,23 @@ logger = MyLogger()
 
 
 def _sort_number(value):
-    """Int season/episode number, or ``None`` when not plainly numeric."""
+    """Int season/episode number, or ``None`` when not plainly numeric.
+
+    Absurd magnitudes count as malformed (``None`` anchors the entry in
+    place) instead of tripping Python's int digit limit.
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value
+        return value if abs(value) <= 10 ** 18 else None
     if isinstance(value, float):
-        return int(value) if value.is_integer() else None
-    if isinstance(value, str) and re.fullmatch(r'[+-]?\d+', value.strip()):
-        return int(value)
+        return int(value) if value.is_integer() \
+            and abs(value) <= 10 ** 18 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r'[+-]?\d+', text) \
+                and len(text.lstrip('+-').lstrip('0')) <= 18:
+            return int(text)
     return None
 
 
@@ -37,8 +45,9 @@ def _sort_episodes_preserving_specials(episodes):
     playlist at the mercy of an unspecified default (Jellyfin has no
     version_filter pass to correct it).  So sort client-side instead:
     regular numbered episodes are stable-sorted by (season, episode) into
-    the slots they already occupy, while unnumbered entries and -- when
-    regular seasons are present -- S0 specials keep their exact positions.
+    the slots they already occupy, while unnumbered entries and S0
+    specials keep their exact positions -- also in a pure S0 season, where
+    the server order may be air-date order rather than index order.
     Stability preserves the server order among versions of one episode,
     which the first-source fallback relies on.
     """
@@ -47,9 +56,7 @@ def _sort_episodes_preserving_specials(episodes):
         index = _sort_number(ep.get('IndexNumber'))
         return (parent, index) if parent is not None and index is not None else None
 
-    has_regular = any((n := numbers(ep)) and n[0] > 0 for ep in episodes)
-    sortable = [bool((n := numbers(ep))) and not (has_regular and n[0] == 0)
-                for ep in episodes]
+    sortable = [bool((n := numbers(ep))) and n[0] > 0 for ep in episodes]
     ordered = iter(sorted(
         (ep for ep, flag in zip(episodes, sortable) if flag), key=numbers))
     return [next(ordered) if flag else ep
@@ -485,7 +492,12 @@ def list_episodes(data: dict):
     def strm_file_name_sync(file_path, episodes_data):
         if is_strm and not is_http_source:
             for i in episodes_data:
-                i['Path'] = i['MediaSources'][0]['Path']
+                sources = i.get('MediaSources') or []
+                source_path = sources[0].get('Path') if sources else None
+                # A pathless alternate keeps its constructed Path (and
+                # container extension); only a real source path syncs.
+                if source_path:
+                    i['Path'] = source_path
 
         return episodes_data
 
@@ -536,7 +548,9 @@ def list_episodes(data: dict):
 
     def parse_item(item, order):
         source_info = item['MediaSources'][0]
-        media_source_id = source_info["Id"]
+        # A default source without Id is identified by its item id (the
+        # alternate case is skipped during flattening instead).
+        media_source_id = source_info.get('Id') or item['Id']
         # A flattened alternate may have no Path of its own; it is still
         # streamable by item/media-source id, so fall back to the source
         # container/name instead of assuming a path exists.
@@ -544,8 +558,10 @@ def list_episodes(data: dict):
         source_path = source_info.get('Path') or ''
         fake_name = os.path.splitdrive(file_path)[1].replace('/', '__').replace('\\', '__')
         item_id = item['Id']
-        container = os.path.splitext(file_path)[-1] or (
-            f".{source_info['Container']}" if source_info.get('Container') else '')
+        container = os.path.splitext(file_path)[-1] \
+            or os.path.splitext(source_path)[-1] or (
+                f".{source_info['Container']}"
+                if source_info.get('Container') else '')
         stream_url = f'{scheme}://{netloc}{extra_str}/videos/{item_id}/{stream_name}{container}' \
                      f'?DeviceId={device_id}&MediaSourceId={media_source_id}' \
                      f'&PlaySessionId={play_session_id}&api_key={api_key}&Static=true'
@@ -584,7 +600,7 @@ def list_episodes(data: dict):
 
         sub_file = None
         if sub_dict and sub_inner_idx == 0:
-            sub_file = f'{scheme}://{netloc}/Videos/{item_id}/{source_info["Id"]}/Subtitles' \
+            sub_file = f'{scheme}://{netloc}/Videos/{item_id}/{media_source_id}/Subtitles' \
                        f'/{sub_dict["Index"]}/Stream{os.path.splitext(sub_dict.get("Path") or "")[-1]}'
 
         result = data.copy()
@@ -654,20 +670,17 @@ def list_episodes(data: dict):
         # else:
         episodes = emby_thin.list_season_eps(season_id=season_id, params=params)
     # dump_json_file(episodes, 'z_playlist_movie.json')
-    eps_error = [i for i in episodes['Items'] if 'Path' not in i or 'RunTimeTicks' not in i]
-    path_error = [i for i in eps_error if 'Path' not in i]
+    eps_error = [i for i in episodes['Items']
+                 if 'Path' not in i or 'RunTimeTicks' not in i]
     if eps_error:
-        # total_sec 没有，不方便判断进度。
-        ids_error = [i['MediaSources'][0]['Id'] for i in path_error]
-        try:
-            eps_error = [f"E{i['IndexNumber']}-{i['Name']}-id={i['Id']}" for i in eps_error]
-        except KeyError:
-            logger.error('disable playlist, IndexNumber miss')
-            return [fill_data_type_provider_ids()]
-        logger.error(f'some ep miss path or runtime data, may leak error\n{eps_error[:10]}...{len(eps_error)=}')
-        if data['media_source_id'] in ids_error:
-            logger.error(f'disable playlist, Path miss')
-            return [fill_data_type_provider_ids()]
+        # 只记录不禁用：缺 Path 的条目靠 MediaSources 展开/按 source id
+        # 串流（正在播放的 alternate 也一样），缺 Name/IndexNumber 的
+        # 条目按无编号特典保留；真正无源的条目在下面过滤，全部无源时
+        # 才禁用播放列表。
+        summary = [f"E{i.get('IndexNumber')}-{i.get('Name') or '?'}"
+                   f"-id={i.get('Id')}" for i in eps_error]
+        logger.error(f'some ep miss path or runtime data, may leak error\n'
+                     f'{summary[:10]}...{len(summary)=}')
 
     def fill_miss_eps_item(episodes_data):
         if playlist_info:
@@ -704,14 +717,17 @@ def list_episodes(data: dict):
             if not ep_so:
                 continue
             df_so = ep_so[0]
+            # 父条目缺 Path 时用默认源的 Path 补齐，alternate 的拼路径
+            # 也以此为基准，正在播放的 alternate 不会整集消失。
+            base_path = ep.get('Path') or df_so.get('Path') or ''
             if not already_seen(ep_id, df_so.get('Id')):
                 new_item = ep.copy()
+                new_item['Path'] = base_path
                 new_item['MediaSources'] = [df_so]
                 remember(ep_id, df_so.get('Id'))
                 flat_eps.append(new_item)
             if len(ep_so) == 1:
                 continue
-            base_path = ep.get('Path', '')
             base_tag = df_so.get('Name', '')
             # 靠 base_tag 拼路径只是 Path 缺失时的补救：本地 alternate
             # 优先用自己的 Path，不能因默认源改名被整批跳过；远程源优先
@@ -725,11 +741,12 @@ def list_episodes(data: dict):
                 # media source id，缺 ItemId 时用父条目 Id（与起播时
                 # alternate 源的串流方式一致），缺 Path 时 parse_item
                 # 会回退串流。正在播放的版本绝不能因此被换成默认源。
+                # 只按 source id 去重：ItemId 与已有条目相同（或两个
+                # alternate 共用 ItemId）不是丢弃理由，同集重复条目由
+                # version_filter 按集 key 折叠。
                 if not source_id or already_seen(so.get('ItemId'), source_id):
                     continue
                 so_id = so.get('ItemId') or ep_id
-                if so.get('ItemId') and so_id != ep_id and so_id in id_set:
-                    continue
                 so_name = so.get('Name') or ''
                 constructed = f'{path_parts[0]}{so_name}{path_parts[1]}' \
                     if path_parts and so_name else ''
@@ -753,7 +770,9 @@ def list_episodes(data: dict):
     # params.update({'Ids': ','.join(all_ep_ids), }) # 4.9.5 无效，非管理员无法查询多版本的id
 
 
-    episodes = [i for i in episodes['Items'] if 'Path' in i]
+    # 缺 Path 但有源的条目保留（展开/串流靠 source id）；无源条目无法
+    # 播放，直接丢弃。
+    episodes = [i for i in episodes['Items'] if i.get('MediaSources')]
     for _ in episodes:
         _['MediaSources'] = sorted(_.get('MediaSources') or [],
                                    key=lambda x: x.get('Type') != 'Default')
@@ -800,6 +819,9 @@ def list_episodes(data: dict):
             version_prefer_enabled=configs.raw.getboolean(
                 'dev', 'version_prefer_for_playlist', fallback=True),
         )
+    if not episodes:
+        logger.error('disable playlist, no playable episode data')
+        return [fill_data_type_provider_ids()]
     episodes = [parse_item(i, o) for (o, i) in enumerate(episodes)]
 
     if title_intro_map_fail:

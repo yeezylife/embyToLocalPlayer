@@ -1,4 +1,5 @@
 import atexit
+import base64
 import http.client
 import io
 import ipaddress
@@ -50,12 +51,18 @@ _SENSITIVE_HEADERS = frozenset((
     'x-api-key', 'api-key', 'apikey', 'x-auth-token', 'x-access-token'))
 _SENSITIVE_HEADER_RE = re.compile(
     r'(^|[-_])(token|auth|authorization|cookie|secret|password|passwd|'
-    r'credential|session|apikey|api[-_]?key|key)([-_]|$)', re.IGNORECASE)
+    r'credential|credentials|session|signature|apikey|api[-_]?key|key)'
+    r'([-_]|$)', re.IGNORECASE)
+# camelCase 拼接名（X-AccessToken、X-CSRFToken、ClientSecret）先拆词段
+# 再匹配；按词段而非子串判断，Author/Monkey 这类正常头不会被误伤。
+_CAMEL_BOUNDARY_RE = re.compile(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])')
 
 
 def _is_sensitive_header(name):
-    name = str(name).lower()
-    return name in _SENSITIVE_HEADERS or bool(_SENSITIVE_HEADER_RE.search(name))
+    name = str(name)
+    if name.lower() in _SENSITIVE_HEADERS:
+        return True
+    return bool(_SENSITIVE_HEADER_RE.search(_CAMEL_BOUNDARY_RE.sub('-', name)))
 
 
 class _RetryBudget:
@@ -108,8 +115,8 @@ class _NotPoolable(Exception):
         body = self.body
         if body is None and self.method in ('POST', 'PUT', 'PATCH'):
             body = b''
-        return urllib.request.Request(self.url, data=body, method=self.method,
-                                      headers=dict(self.headers))
+        return _make_request(self.url, data=body, method=self.method,
+                             headers=self.headers)
 
 
 # Redirect URL cache: key -> (target_url, inserted_at). TTL is evaluated
@@ -181,12 +188,12 @@ def _parse_inet_aton(host):
 
     ``socket``/urllib resolve these as addresses, so the bypass decision
     must see the same address; otherwise a LAN target written this way
-    would be sent to the proxy. Only dotted forms are parsed here: a bare
-    number is more likely a hostname and keeps the no-dot rule below.
-    Returns an ``IPv4Address`` or ``None``.
+    would be sent to the proxy (and a public bare-integer address such as
+    ``134744072`` for 8.8.8.8 would wrongly bypass it via the no-dot
+    hostname rule). Returns an ``IPv4Address`` or ``None``.
     """
     parts = host.split('.')
-    if not 2 <= len(parts) <= 4:
+    if not 1 <= len(parts) <= 4:
         return None
     values = []
     for part in parts:
@@ -239,11 +246,11 @@ def _is_bypass_host(url):
         pass
     if (ip := _parse_inet_aton(host)) is not None:
         return _ip_bypasses_proxy(ip)
-    # localhost、mDNS（.local）、家用路由的 .lan/.home.arpa、无点主机名
-    # （nas、emby）与 Plex 直连域名。
+    # localhost、mDNS（.local）、家用路由的 .lan/.home/.home.arpa、
+    # 无点主机名（nas、emby）与 Plex 直连域名。
     return host == 'localhost' or host == 'plex.direct' \
-        or host.endswith(('.localhost', '.local', '.lan', '.home.arpa',
-                          '.plex.direct')) \
+        or host.endswith(('.localhost', '.local', '.lan', '.home',
+                          '.home.arpa', '.plex.direct')) \
         or ('.' not in host and ':' not in host)
 
 
@@ -332,6 +339,8 @@ def _take_http_connection(key, timeout):
         while idle:
             entry = idle.pop()
             if _pool_entry_alive(entry, now):
+                if not idle:
+                    del _http_pool[key]  # 取空不留空桶
                 conn = entry[0]
                 conn.timeout = timeout
                 try:
@@ -340,6 +349,8 @@ def _take_http_connection(key, timeout):
                     pass
                 return conn, True, entry[2]
             expired.append(entry[0])
+        if idle is not None and not idle:
+            _http_pool.pop(key, None)
     _close_connections(expired)
     return _new_http_connection(key, timeout), False, now
 
@@ -404,7 +415,8 @@ def _retry_delay(response_headers, attempt):
     服务端给的畸形值（nan/inf/负数/乱码）一律当作没给，绝不能让
     ``time.sleep(nan)`` 把请求崩成 ValueError；HTTP-date 形式也认。
     """
-    fallback = min(0.1 * 2 ** max(attempt - 1, 0), 1.0)
+    # 指数先封顶：attempt 极大时 2 ** attempt 会 OverflowError 穿透契约。
+    fallback = min(0.1 * 2 ** min(max(attempt - 1, 0), 4), 1.0)
     try:
         raw = response_headers.get('Retry-After')
     except AttributeError:
@@ -438,6 +450,52 @@ def _origin(url):
         return None
 
 
+_USERINFO_RE = re.compile(r'(://)[^/@\s]+@')
+
+
+def _mask_url_userinfo(url):
+    """日志/异常信息里的 URL 绝不带 userinfo 密码。"""
+    return _USERINFO_RE.sub(r'\1_hide_userinfo_@', str(url))
+
+
+def _extract_userinfo(url, headers=None, override=False):
+    """把 URL 里的 userinfo 提取为 Authorization 头并从 URL 剥离。
+
+    标准库 urllib 不处理 userinfo（会把 ``user:pass@host`` 当主机名
+    解析而 DNS 失败），池化路径也无法表达；提取后两条路径行为一致，
+    且后续日志/异常里只剩干净 URL。已有 Authorization 时默认保留
+    调用方的（显式头优先于 URL），重定向目标自带 userinfo 时传
+    ``override=True`` 让目标凭据生效。返回 ``(url, headers)``，
+    无 userinfo 时原样返回。
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        username, password = parts.username, parts.password
+        if username is None and password is None:
+            return url, headers
+        host = parts.hostname or ''
+        port = parts.port
+    except ValueError:
+        return url, headers  # 畸形 URL 交给 _validate_http_url 报错
+    credentials = urllib.parse.unquote_to_bytes(username or '') + b':' \
+        + urllib.parse.unquote_to_bytes(password or '')
+    auth = 'Basic ' + base64.b64encode(credentials).decode('ascii')
+    headers = dict(headers or {})
+    existing = [k for k in headers if k.lower() == 'authorization']
+    if override:
+        for key in existing:
+            del headers[key]
+        headers['Authorization'] = auth
+    elif not existing:
+        headers['Authorization'] = auth
+    netloc = f'[{host}]' if ':' in host else host
+    if port:
+        netloc += f':{port}'
+    clean = urllib.parse.urlunsplit(
+        (parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return clean, headers
+
+
 def _validate_http_url(url):
     """只允许 http/https 且主机/端口合法，否则抛契约内的 ConnectionError。
 
@@ -451,10 +509,11 @@ def _validate_http_url(url):
         host = parts.hostname
         port = parts.port  # 畸形/超范围端口在这里抛 ValueError
     except ValueError as e:
-        raise ConnectionError(f'invalid url: {url!r} ({e})') from None
+        raise ConnectionError(
+            f'invalid url: {_mask_url_userinfo(url)!r} ({e})') from None
     if scheme not in ('http', 'https') or not host \
             or any(c.isspace() for c in host) or port == 0:
-        raise ConnectionError(f'invalid url: {url!r}')
+        raise ConnectionError(f'invalid url: {_mask_url_userinfo(url)!r}')
     return url
 
 
@@ -470,21 +529,83 @@ def _headers_for_redirect(old_url, new_url, headers):
     return {k: v for k, v in headers.items() if not _is_sensitive_header(k)}
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """urllib 路径的重定向：只跟随 http/https，跨主机/降级剥离凭据头。
+class _CaseInsensitiveHeaders(dict):
+    """保留头名原始大小写，但查找大小写不敏感。
 
-    标准库默认会把 Authorization 等头原样复制到新主机、还允许跳到
-    ftp://；这里与池化路径用同一套 ``_headers_for_redirect`` 规则。
+    urllib 内部用 ``has_header('Content-type')`` 这类 capitalize 后
+    的名字查 headers；原始大小写（``Content-Type``）若查不到，
+    它会再补一个默认头造成重复。查找不敏感、存储原样，两全。
+    """
+
+    def _find(self, name):
+        lowered = name.lower()
+        return next((k for k in self if k.lower() == lowered), None)
+
+    def __contains__(self, name):
+        return self._find(name) is not None
+
+    def get(self, name, default=None):
+        key = self._find(name)
+        return self[key] if key is not None else default
+
+    def __getitem__(self, name):
+        key = self._find(name)
+        if key is None:
+            raise KeyError(name)
+        return super().__getitem__(key)
+
+
+def _make_request(url, data=None, method=None, headers=None, **kwargs):
+    """构造 Request 并保留头名原始大小写。
+
+    ``Request.add_header`` 会把 ``X-AccessToken`` 压成
+    ``X-accesstoken``，camelCase 词段信息丢失后凭据头识别就漏了；
+    直接赋值 headers dict 绕过它（http.client 按原样发送）。
+    """
+    req = urllib.request.Request(url, data=data, method=method, **kwargs)
+    if headers:
+        req.headers = _CaseInsensitiveHeaders(headers)
+    return req
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """urllib 路径的重定向，与池化路径同一套语义。
+
+    标准库默认会把 Authorization 等头原样复制到新主机、允许跳到
+    ftp://、HEAD 跳转后变 GET、POST 的 307 直接报错；这里只跟随
+    http/https，跨主机/降级剥离凭据头，301/302/303 时 GET/HEAD 保持
+    方法、POST 转 GET、其余方法不跟随，307/308 保留方法与 body。
+    畸形目标（:0、空格主机等）在预检就抛 ConnectionError，与池化
+    路径一致，不真去 connect 再按预算重试。
     """
 
     def redirect_request(self, req, fp, code, msg, hdrs, newurl):
         if urllib.parse.urlsplit(newurl).scheme.lower() not in ('http', 'https'):
             return None  # 交给默认错误处理抛 HTTPError，绝不跟随
-        new = super().redirect_request(req, fp, code, msg, hdrs, newurl)
-        if new is None:
+        _validate_http_url(newurl)
+        method = req.get_method()
+        if code in (301, 302, 303):
+            if method not in ('GET', 'HEAD', 'POST'):
+                return None
+            new_method = 'GET' if method == 'POST' else method
+            body = None
+            drop = ('content-type', 'content-length', 'transfer-encoding')
+        elif code in (307, 308):
+            new_method = method
+            body = req.data
+            if body is None and method in ('POST', 'PUT', 'PATCH'):
+                body = b''  # 保留 Content-Length: 0 语义
+            drop = ('content-length',)  # 由 http.client 按 body 重算
+        else:
             return None
-        keep = _headers_for_redirect(req.full_url, newurl, dict(new.headers))
-        new.headers = keep
+        headers = {k: v for k, v in req.headers.items()
+                   if k.lower() not in drop}
+        newurl, userinfo_headers = _extract_userinfo(newurl, override=True)
+        headers = _headers_for_redirect(req.full_url, newurl, headers)
+        headers.update(userinfo_headers or {})
+        new = _make_request(
+            newurl, data=body, headers=headers, method=new_method,
+            origin_req_host=req.origin_req_host, unverifiable=True)
         # 重定向响应体没人需要：限量读掉并关闭，避免标准库 fp.read()
         # 把大 body 全量读入内存。走到这里说明方法/状态允许跟随。
         try:
@@ -546,18 +667,30 @@ def _read_pooled_body(response, status, need_body):
         return response.read(), True
     if 200 <= status < 300 and not need_body:
         if length is not None and length <= _HTTP_POOL_REUSE_MAX_BODY:
-            return response.read(), True
+            data = response.read()
+            # 短读说明连接已断，不能当作读完把死连接回池。
+            return data, len(data) == length
         return b'', False
     # 错误/重定向/瞬时：限量保留。length 未知时多读 1 字节判截断。
+    # 循环读满目标或 EOF：单次 read 可能只返回一个 chunk，短读
+    # （声明长度未到就 EOF）绝不能误判 consumed 把死连接回池。
+    limit = min(length, _ERROR_BODY_MAX) if length is not None \
+        else _ERROR_BODY_MAX + 1
+    chunks, received = [], 0
+    while received < limit:
+        chunk = response.read(limit - received)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        received += len(chunk)
+    data = b''.join(chunks)
     if length is not None:
-        data = response.read(min(length, _ERROR_BODY_MAX))
-        return data, length <= _ERROR_BODY_MAX
-    data = response.read(_ERROR_BODY_MAX + 1)
+        return data, length <= _ERROR_BODY_MAX and len(data) == length
     return data[:_ERROR_BODY_MAX], len(data) <= _ERROR_BODY_MAX
 
 
 def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
-                    need_body=True, budget=None):
+                    need_body=True, budget=None, http_proxy=''):
     """Perform one request over a pooled keep-alive connection.
 
     异常契约：HTTP 状态错误（含重试耗尽的瞬时错误）抛 ``HTTPError``，
@@ -577,6 +710,7 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
     保守不重试，避免重复提交。stale 连接的免费重试仅限幂等方法。
     """
     budget = budget or _RetryBudget(retry, timeout)
+    url, headers = _extract_userinfo(url, headers)
     redirects = 0
     while True:
         key = _pool_key(url)
@@ -610,14 +744,14 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                 _close_connections([conn])
                 logger.error(f'urllib {url}\n{str(e)[:100]}', silence=silence)
                 if not budget.can_retry():
-                    raise ConnectionError(f'{url} \n{str(e)[:100]}') from None
+                    raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
                 budget.note_failure()
                 continue
             except socket.timeout:
                 _close_connections([conn])
                 logger.error(f'urllib timeout {url=}', silence=silence)
                 if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
-                    raise TimeoutError(f'{url=}') from None
+                    raise TimeoutError(f'url={_mask_url_userinfo(url)!r}') from None
                 budget.note_failure()
                 continue
             except (http.client.RemoteDisconnected, BrokenPipeError) as e:
@@ -631,20 +765,20 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                     continue
                 logger.error(f'urllib {url}\n{str(e)[:100]}', silence=silence)
                 if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
-                    raise ConnectionError(f'{url} \n{str(e)[:100]}') from None
+                    raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
                 budget.note_failure()
                 continue
             except (OSError, http.client.HTTPException) as e:
                 _close_connections([conn])
                 logger.error(f'urllib {url}\n{str(e)[:100]}', silence=silence)
                 if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
-                    raise ConnectionError(f'{url} \n{str(e)[:100]}') from None
+                    raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
                 budget.note_failure()
                 continue
             except (ValueError, UnicodeError) as e:
                 # 畸形头值/主机名编码失败：重试也不会好，统一契约异常。
                 _close_connections([conn])
-                raise ConnectionError(f'{url} \n{str(e)[:100]}') from None
+                raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
             if status in _TRANSIENT_STATUSES and budget.can_retry() \
                     and (status == 429 or method in _IDEMPOTENT_METHODS):
                 logger.error(f'urllib {status=} {url=}', silence=silence)
@@ -662,7 +796,7 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                                                  io.BytesIO(data))
                 redirects += 1
                 if redirects > 10:
-                    raise ConnectionError(f'too many redirects: {url}')
+                    raise ConnectionError(f'too many redirects: {_mask_url_userinfo(url)}')
                 new_url = safe_url(urllib.parse.urljoin(url, location))
                 if urllib.parse.urlsplit(new_url).scheme.lower() not in ('http', 'https'):
                     # file://、ftp:// 等绝不跟随，也不交给 urllib 回退。
@@ -670,11 +804,18 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                         url, status, f'redirect to non-http(s) url refused: {new_url}',
                         response_headers, io.BytesIO(data))
                 headers = _headers_for_redirect(url, new_url, headers)
-                url = new_url
+                url, userinfo_headers = _extract_userinfo(new_url, override=True)
+                headers.update(userinfo_headers or {})
                 if status in (301, 302, 303) and method == 'POST':
                     method, body = 'GET', None
                     headers = {k: v for k, v in headers.items()
                                if k.lower() not in ('content-type', 'content-length', 'transfer-encoding')}
+                if http_proxy and not _is_bypass_host(url):
+                    # 初始 LAN 直连池化、重定向跳到公网：池化没有代理
+                    # 通道，必须回退 urllib 走代理（预算随 budget 携带），
+                    # 不能直连绕过代理策略/泄漏真实 IP。
+                    _validate_http_url(url)
+                    raise _NotPoolable(url, method, body, headers)
                 if _pool_key(url) is None:
                     _validate_http_url(url)  # 畸形目标报错，合法才回退 urllib
                     raise _NotPoolable(url, method, body, headers)
@@ -687,6 +828,28 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
         return data
 
 
+def _cap_http_error(error):
+    """把 HTTPError 的响应体限量读入内存后替换 fp，保留 status/headers。
+
+    与池化路径同一上限：错误体够看信息即可，绝不让大 body 全量
+    占内存；调用方 ``e.read()`` 拿到的是截断后的内容。
+    """
+    try:
+        data = error.read(_ERROR_BODY_MAX)
+    except Exception as e:  # IncompleteRead 等：保留已读到的部分
+        data = getattr(e, 'partial', b'') or b''
+    try:
+        error.close()
+    except Exception:
+        pass
+    # 不能只换 error.fp：addinfourl 会把旧 fp 的 read 等方法缓存进
+    # 实例 __dict__，换 fp 后 read() 仍读已关闭的旧流。构造新
+    # HTTPError 保留 url/code/msg/headers。
+    return urllib.error.HTTPError(error.url, error.code, error.msg,
+                                  error.headers,
+                                  io.BytesIO(data[:_ERROR_BODY_MAX]))
+
+
 def _urllib_request(url, method, body, headers, timeout, budget, silence, proxy):
     """urllib 路径的一次逻辑请求，与池化路径同一异常/重试契约。
 
@@ -696,12 +859,12 @@ def _urllib_request(url, method, body, headers, timeout, budget, silence, proxy)
     避免代理/重定向对 Request 的原地修改污染重试。
     """
     opener = _build_http_opener(proxy)
+    url, headers = _extract_userinfo(url, headers)
     while True:
         data = body
         if data is None and method in ('POST', 'PUT', 'PATCH'):
             data = b''  # 让 urllib 发 Content-Length: 0
-        req = urllib.request.Request(url, data=data, method=method,
-                                     headers=dict(headers))
+        req = _make_request(url, data=data, method=method, headers=headers)
         try:
             return opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
@@ -713,36 +876,38 @@ def _urllib_request(url, method, body, headers, timeout, budget, silence, proxy)
                 e.close()
                 budget.sleep_before_retry(delay_headers, budget.failures)
                 continue
-            raise
+            raise _cap_http_error(e)
+        except ConnectionError:
+            raise  # 重定向预检等契约异常，不按传输失败重试
         except (socket.timeout, TimeoutError):
             logger.error(f'urllib timeout {url=}', silence=silence)
             if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
-                raise TimeoutError(f'{url=}') from None
+                raise TimeoutError(f'url={_mask_url_userinfo(url)!r}') from None
             budget.note_failure()
         except urllib.error.URLError as e:
             reason = e.reason
             if isinstance(reason, (socket.timeout, TimeoutError)):
                 logger.error(f'urllib timeout {url=}', silence=silence)
                 if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
-                    raise TimeoutError(f'{url=}') from None
+                    raise TimeoutError(f'url={_mask_url_userinfo(url)!r}') from None
             elif isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
                 # 连接/DNS 阶段失败，请求确证未送达，所有方法可重试。
                 logger.error(f'urllib {url}\n{str(e)[:100]}', silence=silence)
                 if not budget.can_retry():
-                    raise ConnectionError(f'{url} \n{str(e)[:100]}') from None
+                    raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
             else:
                 logger.error(f'urllib {url}\n{str(e)[:100]}', silence=silence)
                 if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
-                    raise ConnectionError(f'{url} \n{str(e)[:100]}') from None
+                    raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
             budget.note_failure()
         except http.client.InvalidURL as e:
-            raise ConnectionError(f'invalid url: {url!r} ({e})') from None
+            raise ConnectionError(f'invalid url: {_mask_url_userinfo(url)!r} ({e})') from None
         except (ValueError, UnicodeError) as e:
-            raise ConnectionError(f'{url} \n{str(e)[:100]}') from None
+            raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
         except (OSError, http.client.HTTPException) as e:
             logger.error(f'urllib {url}\n{str(e)[:100]}', silence=silence)
             if method not in _IDEMPOTENT_METHODS or not budget.can_retry():
-                raise ConnectionError(f'{url} \n{str(e)[:100]}') from None
+                raise ConnectionError(f'{_mask_url_userinfo(url)} \n{str(e)[:100]}') from None
             budget.note_failure()
 
 
@@ -750,23 +915,37 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
                     http_proxy='', get_json=False, save_path='', retry=5, silence=False, res_only=False,
                     method=None):
     _json = json.dumps(_json).encode('utf-8') if _json else None
+    # 旧语义：带 _json 时即便显式 method='GET' 也发 POST（无调用方
+    # 依赖 GET 带 JSON body，恢复旧行为避免静默行为变化）。
+    if _json and (method is None or method.upper() == 'GET'):
+        method = 'POST'
     params = urllib.parse.urlencode(params) if params else None
     host = host + '?' + params if params else host
     host = safe_url(host)
     _validate_http_url(host)
-    req = urllib.request.Request(host, method=method)
+    host, headers = _extract_userinfo(host, headers)
     http_proxy = http_proxy or configs.script_proxy
     use_proxy = bool(http_proxy) and not _is_bypass_host(host)
-    req.add_header('User-Agent', 'embyToLocalPlayer/1.1')
-    headers and [req.add_header(k, v) for k, v in headers.items()]
-    if _json or get_json:
-        req.add_header('Content-Type', 'application/json; charset=utf-8')
-        req.add_header('Accept', 'application/json')
-    if req_only:
-        return req
+    # 合并头并保留原始大小写（camelCase 凭据头识别依赖它），
+    # 同名头后写覆盖先写、大小写不敏感去重，与旧 add_header 一致。
+    request_headers = {}
 
-    request_method = (method or ('POST' if _json else 'GET')).upper()
-    request_headers = dict(req.header_items())
+    def _set_header(name, value):
+        for existing in [k for k in request_headers
+                         if k.lower() == name.lower()]:
+            del request_headers[existing]
+        request_headers[name] = value
+
+    _set_header('User-Agent', 'embyToLocalPlayer/1.1')
+    for name, value in (headers or {}).items():
+        _set_header(name, value)
+    if _json or get_json:
+        _set_header('Content-Type', 'application/json; charset=utf-8')
+        _set_header('Accept', 'application/json')
+    if req_only:
+        return _make_request(host, method=method, headers=request_headers)
+
+    request_method = (method or 'GET').upper()
     budget = _RetryBudget(retry, timeout)
 
     # JSON/text requests dominate playback startup and benefit from a warm
@@ -776,7 +955,8 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
         try:
             data = _pooled_request(host, request_method, _json, request_headers,
                                    timeout, retry, silence,
-                                   need_body=bool(decode or get_json), budget=budget)
+                                   need_body=bool(decode or get_json), budget=budget,
+                                   http_proxy=http_proxy)
         except _NotPoolable as e:
             # A redirect left the poolable subset (IPv6/userinfo); hand the
             # pending request to urllib instead of replaying the original
@@ -795,10 +975,14 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
                                timeout, budget, silence, http_proxy)
     if res_only:
         return response
+    if not (decode or get_json or save_path):
+        response.close()  # 不需要 body 就不全量读入内存
+        return None
     try:
         payload = response.read()
     except (OSError, http.client.HTTPException) as e:
-        raise ConnectionError(f'{host} \n{str(e)[:100]}') from None
+        raise ConnectionError(
+            f'{_mask_url_userinfo(host)} \n{str(e)[:100]}') from None
     finally:
         response.close()
     if decode:
@@ -908,8 +1092,11 @@ def get_redirect_url(url, key_trim='PlaySessionId', follow_redirect=False):
         response.close()
     except urllib.error.HTTPError as e:
         try:
-            if e.code in [301, 302]:
-                jump_url = e.headers['Location'] if e.url == url else e.url
+            location = e.headers.get('Location') if e.headers else None
+            if e.code in (301, 302, 303, 307, 308) and location:
+                # 相对/协议相对 Location 先按当前 URL 补全再检查；
+                # follow 模式下 e.url 是链中间地址，Location 才是最终目标。
+                jump_url = urllib.parse.urljoin(e.url or url, location)
             else:
                 logger.error(f'{e.code=} get_redirect_url: {str(e)[:100]}')
                 jump_url = e.url
@@ -917,9 +1104,13 @@ def get_redirect_url(url, key_trim='PlaySessionId', follow_redirect=False):
             e.close()
     except Exception as e:
         logger.error(f'disable redirect: code={getattr(e, "code", None)} get_redirect_url: {str(e)[:100]}')
-    # 非 http/https 的跳转目标（如 file://）绝不返回给播放器或进缓存。
-    if urllib.parse.urlsplit(jump_url).scheme.lower() not in ('http', 'https'):
-        logger.error(f'get_redirect_url: refuse non-http(s) target {jump_url!r}')
+    # 非 http/https 或畸形的跳转目标（如 file://、:0）绝不返回给
+    # 播放器或进缓存。
+    try:
+        _validate_http_url(jump_url)
+    except ConnectionError:
+        logger.error('get_redirect_url: refuse invalid target '
+                     f'{_mask_url_userinfo(jump_url)!r}')
         jump_url = url
     _log = f'get_redirect_url: used time={str(time.time() - start)[:4]}'
     if jump_url != url:

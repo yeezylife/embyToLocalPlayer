@@ -16,6 +16,34 @@ if os.name == "nt":
 
 TIMEOUT = 120
 
+# Upper bound for one IPC line without a newline; a peer streaming endless
+# non-terminated data must not grow the receive buffer without limit.
+_MAX_IPC_LINE = 16 * 1024 * 1024
+
+
+def _split_ipc_lines(buffer):
+    """Split *buffer* into (complete lines, residual, overflow).
+
+    Complete lines are returned even when the chunk ends mid-message, so a
+    reply followed by a partial event in the same chunk is not held hostage
+    until the rest of the event arrives. ``overflow`` means the residual
+    exceeded _MAX_IPC_LINE with no newline: the stream is unusable.
+    """
+    parts = buffer.split(b'\n')
+    residual = parts.pop()
+    return parts, residual, len(residual) > _MAX_IPC_LINE
+
+
+def _dispatch_ipc_lines(lines, callback):
+    for item in lines:
+        if not item:
+            continue
+        try:
+            callback(json.loads(item.decode('utf-8', 'ignore')))
+        except Exception:
+            # One malformed message must not kill the connection thread.
+            log.warning('Ignoring malformed IPC message.', exc_info=1)
+
 # Older MPV versions do not allow us to dynamically retrieve the command list.
 FALLBACK_COMMAND_LIST = [
     'ignore', 'seek', 'revert-seek', 'quit', 'quit-watch-later', 'stop', 'frame-step', 'frame-back-step',
@@ -52,6 +80,9 @@ class WindowsSocket(threading.Thread):
         ipc_socket = "\\\\.\\pipe\\" + ipc_socket
         self.callback = callback
         self.quit_callback = quit_callback
+        # Set by stop(): an intentional shutdown is not a peer death and
+        # must not fire quit_callback.
+        self._stop_requested = threading.Event()
 
         access = _winapi.GENERIC_READ | _winapi.GENERIC_WRITE
         # Connection may fail at first. Poll for the same ~5 seconds as before,
@@ -83,6 +114,7 @@ class WindowsSocket(threading.Thread):
         ``recv_bytes`` when the peer stays silent, so the join is bounded
         (the thread is a daemon) instead of hanging the caller forever.
         """
+        self._stop_requested.set()
         sock, self.socket = self.socket, None
         if sock is not None:
             try:
@@ -115,24 +147,18 @@ class WindowsSocket(threading.Thread):
                 current_data = sock.recv_bytes(2048)
                 if current_data == b'':
                     break
-
                 data += current_data
-                if data[-1] != 10:
-                    continue
-
-                data = data.decode('utf-8', 'ignore').encode('utf-8')
-                for item in data.split(b'\n'):
-                    if item == b'':
-                        continue
-                    json_data = json.loads(item)
-                    self.callback(json_data)
-                data = b''
+                lines, data, overflow = _split_ipc_lines(data)
+                _dispatch_ipc_lines(lines, self.callback)
+                if overflow:
+                    log.error("Pipe message exceeded %d bytes without a newline; closing.", _MAX_IPC_LINE)
+                    break
         except EOFError:
-            if self.quit_callback:
-                self.quit_callback()
-        except Exception as ex:
+            pass
+        except Exception:
             log.error("Pipe connection died.", exc_info=1)
-            if self.quit_callback:
+        finally:
+            if self.quit_callback and not self._stop_requested.is_set():
                 self.quit_callback()
 
 class UnixSocket(threading.Thread):
@@ -152,6 +178,7 @@ class UnixSocket(threading.Thread):
         self.ipc_socket = ipc_socket
         self.callback = callback
         self.quit_callback = quit_callback
+        self._stop_requested = threading.Event()
         self.socket = socket.socket(socket.AF_UNIX)
         try:
             self.socket.connect(self.ipc_socket)
@@ -174,6 +201,7 @@ class UnixSocket(threading.Thread):
         join is still bounded as a backstop (the thread is a daemon), so
         cleanup of a half-built MPV can never hang indefinitely.
         """
+        self._stop_requested.set()
         sock, self.socket = self.socket, None
         if sock is not None:
             try:
@@ -194,7 +222,9 @@ class UnixSocket(threading.Thread):
         sock = self.socket
         if sock is None:
             raise BrokenPipeError("socket is closed")
-        sock.send(json.dumps(data).encode('utf-8') + b'\n')
+        # sendall: a short write would silently truncate the JSON line
+        # and glue the remainder onto the next command.
+        sock.sendall(json.dumps(data).encode('utf-8') + b'\n')
 
     def run(self):
         """Process socket events. Do not run this directly. Use *start*."""
@@ -202,25 +232,21 @@ class UnixSocket(threading.Thread):
         data = b''
         try:
             while True:
-                current_data = sock.recv(1024)
+                current_data = sock.recv(65536)
                 if current_data == b'':
                     break
-
                 data += current_data
-                if data[-1] != 10:
-                    continue
-
-                data = data.decode('utf-8', 'ignore').encode('utf-8')
-                for item in data.split(b'\n'):
-                    if item == b'':
-                        continue
-                    json_data = json.loads(item)
-                    self.callback(json_data)
-                data = b''
-        except Exception as ex:
-            log.error("Socket connection died.", exc_info=1)
-        if self.quit_callback:
-            self.quit_callback()
+                lines, data, overflow = _split_ipc_lines(data)
+                _dispatch_ipc_lines(lines, self.callback)
+                if overflow:
+                    log.error("Socket message exceeded %d bytes without a newline; closing.", _MAX_IPC_LINE)
+                    break
+        except Exception:
+            if not self._stop_requested.is_set():
+                log.error("Socket connection died.", exc_info=1)
+        finally:
+            if self.quit_callback and not self._stop_requested.is_set():
+                self.quit_callback()
 
 class MPVProcess:
     """
@@ -293,8 +319,11 @@ class MPVProcess:
     def stop(self):
         """Terminate the process."""
         self.process.terminate()
-        if os.name != 'nt' and os.path.exists(self.ipc_socket):
-            os.remove(self.ipc_socket)
+        if os.name != 'nt':
+            try:
+                os.remove(self.ipc_socket)
+            except OSError:
+                pass # Already gone (mpv or a concurrent cleanup removed it).
 
 class MPVInter:
     """
@@ -325,18 +354,50 @@ class MPVInter:
         self.cid_lock = threading.Lock()
         self.cid_result = {}
         self.cid_wait = {}
-        self.socket = Socket(ipc_socket, self.event_callback, self.quit_callback)
+        # Set when the connection dies or stop() is called: every in-flight
+        # command waiter is woken and fails with BrokenPipeError instead of
+        # sleeping until its (default 120s) timeout.
+        self._closed = threading.Event()
+        self.socket = Socket(ipc_socket, self.event_callback, self._socket_quit)
         self.socket.start()
+
+    def _close(self):
+        """Mark closed and wake all command waiters. Idempotent."""
+        with self.cid_lock:
+            self._closed.set()
+            waiters = list(self.cid_wait.values())
+        for event in waiters:
+            event.set()
+
+    def _socket_quit(self):
+        # Peer died on its own (intentional stop suppresses this at the
+        # socket layer): wake waiters first, then notify the owner, whose
+        # terminate() will call stop() and find everything already closed.
+        self._close()
+        if self.quit_callback:
+            self.quit_callback()
 
     def stop(self, join=True):
         """Terminate the underlying connection."""
+        # Wake waiters before the (bounded) socket join so in-flight
+        # commands fail fast even if the socket thread is slow to die.
+        self._close()
         sock, self.socket = self.socket, None
         if sock is not None:
             sock.stop(join)
 
     def event_callback(self, data):
         """Internal callback for recieving events from MPV."""
+        if not isinstance(data, dict):
+            return
         if "request_id" in data:
+            request_id = data["request_id"]
+            if not isinstance(request_id, int) or isinstance(request_id, bool):
+                # Malformed reply (e.g. request_id is a list): ignore it
+                # instead of raising in the socket thread and tearing
+                # down an otherwise healthy connection.
+                log.warning("Ignoring IPC reply with malformed request_id %r.", request_id)
+                return
             # Claim the waiter atomically: a reply racing the command's
             # timeout cleanup must neither KeyError here (which the socket
             # thread would treat as a dead connection) nor resurrect an
@@ -346,7 +407,7 @@ class MPVInter:
                 if event is not None:
                     self.cid_result[data["request_id"]] = data
                     event.set()
-        elif "event" in data:
+        elif isinstance(data.get("event"), str):
             self.callback(data["event"], data)
     
     def command(self, command, *args, timeout=TIMEOUT):
@@ -364,6 +425,8 @@ class MPVInter:
 
         event = threading.Event()
         with self.cid_lock:
+            if self._closed.is_set():
+                raise BrokenPipeError("connection is closed")
             self.cid_wait[command_id] = event
 
         command_list = [command]
@@ -385,6 +448,10 @@ class MPVInter:
         with self.cid_lock:
             data = self.cid_result.pop(command_id, None)
             self.cid_wait.pop(command_id, None)
+            closed = self._closed.is_set()
+        if data is not None:
+            # A reply that arrived before the connection closed still counts.
+            has_event = True
         if has_event and data is not None:
             if data.get("error") != "success":
                 if data.get("error") == "property unavailable":
@@ -392,6 +459,8 @@ class MPVInter:
                 raise MPVError(data.get("error"))
             else:
                 return data.get("data")
+        if closed:
+            raise BrokenPipeError("connection closed while waiting for MPV response")
         raise TimeoutError("No response from MPV.")
 
 class EventHandler(threading.Thread):
@@ -455,6 +524,9 @@ class MPV:
         """
         self.properties = {}
         self.event_bindings = {}
+        # Guards event_bindings: bind/unbind happen on caller and handler
+        # threads while _callback iterates on the socket thread.
+        self._bindings_lock = threading.Lock()
         self.key_bindings = {}
         self.property_bindings = {}
         self.mpv_process = None
@@ -528,14 +600,17 @@ class MPV:
 
             @self.on_event("property-change")
             def event_handler(data):
-                if data.get("id") in self.property_bindings:
-                    handler.put_task(self.property_bindings[data["id"]], data["name"], data.get("data"))
+                callback = self.property_bindings.get(data.get("id"))
+                if callback is not None:
+                    handler.put_task(callback, data.get("name"), data.get("data"))
 
             @self.on_event("client-message")
             def client_message_handler(data):
-                args = data["args"]
+                args = data.get("args") or []
                 if len(args) == 2 and args[0] == "custom-bind":
-                    handler.put_task(self.key_bindings[args[1]])
+                    callback = self.key_bindings.get(args[1])
+                    if callback is not None:
+                        handler.put_task(callback)
 
             # Start under the state lock so terminate() cannot interleave:
             # either it already ran (connection died during construction --
@@ -572,9 +647,21 @@ class MPV:
         *name* is the MPV event name.
         *callback(event_data)* is the function to call.
         """
-        if name not in self.event_bindings:
-            self.event_bindings[name] = set()
-        self.event_bindings[name].add(callback)
+        with self._bindings_lock:
+            self.event_bindings.setdefault(name, set()).add(callback)
+
+    def unbind_event(self, name, callback=None):
+        """Remove *callback* from *name*'s bindings (all of them if omitted)."""
+        with self._bindings_lock:
+            callbacks = self.event_bindings.get(name)
+            if not callbacks:
+                return
+            if callback is None:
+                callbacks.clear()
+            else:
+                callbacks.discard(callback)
+            if not callbacks:
+                del self.event_bindings[name]
 
     def on_event(self, name):
         """
@@ -651,8 +738,10 @@ class MPV:
 
         *observer_id* is the id returned by bind_property_observer.
         """
-        self.command("unobserve_property", observer_id)
-        del self.property_bindings[observer_id]
+        try:
+            self.command("unobserve_property", observer_id)
+        finally:
+            self.property_bindings.pop(observer_id, None)
 
     def property_observer(self, name):
         """
@@ -667,11 +756,14 @@ class MPV:
             return func
         return wrapper
     
-    def wait_for_property(self, name):
+    def wait_for_property(self, name, timeout=30):
         """
         Waits for the value of a property to change.
 
-        *name* is the name of the property.
+        *name* is the name of the property. Raises TimeoutError after
+        *timeout* seconds (None waits indefinitely) and BrokenPipeError
+        if the connection closes first -- a paused player whose property
+        never changes must not block the caller forever.
         """
         event = threading.Event()
         first_event = True
@@ -682,8 +774,24 @@ class MPV:
             else:
                 event.set()
         observer_id = self.bind_property_observer(name, handler)
-        event.wait()
-        self.unbind_property_observer(observer_id)
+        try:
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while not event.is_set():
+                inter = getattr(self, "mpv_inter", None)
+                if inter is None or inter._closed.is_set():
+                    raise BrokenPipeError("MPV connection closed while waiting for property")
+                wait = 0.05
+                if deadline is not None:
+                    wait = min(wait, deadline - time.monotonic())
+                    if wait <= 0:
+                        raise TimeoutError(
+                            "property {0!r} did not change within {1}s".format(name, timeout))
+                event.wait(wait)
+        finally:
+            try:
+                self.unbind_property_observer(observer_id)
+            except (OSError, MPVError):
+                pass # Connection already gone; the binding is popped anyway.
 
     def _get_wrapper(self, name):
         def wrapper(*args):
@@ -692,9 +800,15 @@ class MPV:
 
     def _callback(self, event, data):
         handler = getattr(self, "event_handler", None)
-        if event in self.event_bindings and handler is not None:
-            for callback in self.event_bindings[event]:
-                handler.put_task(callback, data)
+        if handler is None:
+            return
+        # Snapshot under the lock: a callback binding/unbinding from
+        # another thread must not raise "Set changed size during
+        # iteration" here and kill the socket thread (hence terminate).
+        with self._bindings_lock:
+            callbacks = list(self.event_bindings.get(event, ()))
+        for callback in callbacks:
+            handler.put_task(callback, data)
 
     def play(self, url):
         """Play the specified URL. An alias to loadfile()."""
@@ -728,12 +842,20 @@ class MPV:
             process, self.mpv_process = self.mpv_process, None
             inter, self.mpv_inter = self.mpv_inter, None
             handler, self.event_handler = self.event_handler, None
-        if process is not None:
-            process.stop()
-        if inter is not None:
-            inter.stop(join)
-        if handler is not None:
-            handler.stop(join)
+        # Each cleanup step is isolated: one failing (e.g. process.stop
+        # racing socket-file removal) must not skip the rest, whose
+        # references are already claimed above and could never be retried.
+        for label, cleanup in (("process", process), ("connection", inter),
+                               ("event handler", handler)):
+            if cleanup is None:
+                continue
+            try:
+                if cleanup is process:
+                    cleanup.stop()
+                else:
+                    cleanup.stop(join)
+            except Exception:
+                log.error("MPV terminate: %s cleanup failed.", label, exc_info=1)
 
     def command(self, command, *args, timeout=TIMEOUT):
         """

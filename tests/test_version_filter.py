@@ -355,10 +355,13 @@ class SecondReviewRegressionTest(unittest.TestCase):
         self.assertEqual(self.ids(result), ['1k', '2t', '3a', '4k'])
 
     # -- 3. find_current identity rules ------------------------------------
-    def test_find_current_exact_path_beats_conflicting_id(self):
+    def test_find_current_explicit_id_beats_conflicting_path(self):
+        # The media source id names the version actually playing; file_path
+        # may still point at the default version (strm multi-version), so
+        # an explicit id hit must not be overridden by the path.
         eps = [episode('a', 1, '/m/S01E01.mkv'),
                episode('b', 2, '/m/S01E02.mkv')]
-        self.assertEqual(find_current(eps, '/m/S01E02.mkv', 'src-a')['Id'], 'b')
+        self.assertEqual(find_current(eps, '/m/S01E02.mkv', 'src-a')['Id'], 'a')
 
     def test_find_current_id_disambiguates_shared_path(self):
         eps = [episode('a', 1, '/m/S01E01.mkv'),
@@ -482,11 +485,19 @@ class SecondReviewRegressionTest(unittest.TestCase):
     def test_dangerous_regex_detection_matrix(self):
         for pattern in (r'(a+)+$', r'(a*)*', r'(.*)+', r'([a-z]+)*$',
                         r'(a|aa)+$', r'(a|a)*', r'((a+))+', r'(a{2,})+',
-                        r'(?P<x>a+)+'):
+                        r'(?P<x>a+)+',
+                        # Ambiguous alternation must propagate through
+                        # nesting, optional atoms and decoded escapes.
+                        r'((a|aa))+$', r'(?:(a|aa))+$', r'((a|aa)b)+',
+                        r'(a?b|b)+$', r'(a?|b)+', r'(\x61|aa)+$',
+                        r'(\141|aa)+$', r'([a]|aa)+'):
             self.assertTrue(is_dangerous_regex(pattern), pattern)
         for pattern in (r'(?:abc)+', r'(vcb|baha)+', r'(vcb|vba)+',
                         r'1080|720', r'a+', r'(a+)?', r'\(a\+\)\+',
-                        r'[(+)]+', r'.*remux', r'(?i:vcb|baha)+', ''):
+                        r'[(+)]+', r'.*remux', r'(?i:vcb|baha)+', '',
+                        r'((vcb|baha))+', r'(?:1080p|720p)+',
+                        r'(1080p?|720p)+', r'(a?b|c)+', r'(\x76cb|baha)+',
+                        r'vcb|baha', r'1080p|720p', r'remux'):
             self.assertFalse(is_dangerous_regex(pattern), pattern)
 
     def test_dangerous_filter_regex_behaves_like_unconfigured(self):
@@ -529,6 +540,70 @@ class SecondReviewRegressionTest(unittest.TestCase):
         self.assertIsNone(key(1, None))
         self.assertIsNone(key(None, 1))
         self.assertIsNone(key(1, float('nan')))
+
+
+class ThirdReviewRegressionTest(unittest.TestCase):
+    """Cases from the review of b0343ac."""
+
+    def ids(self, result):
+        return [e['Id'] for e in result]
+
+    def _unrelated_with_special(self):
+        return [episode('1a', 1, '/m/Apple.mkv'),
+                episode('1b', 1, '/m/Banana.mkv'),
+                episode('sp', None, '/m/Special.mkv', parent=None),
+                episode('2a', 2, '/m/Cat.mkv'),
+                episode('2b', 2, '/m/Dog.mkv')]
+
+    def test_playing_special_no_signal_leaves_duplicates(self):
+        # No config, no prefer, no heuristic hit: like the numbered path,
+        # the list is left untouched rather than arbitrarily collapsed.
+        result = version_filter(self._unrelated_with_special(),
+                                '/m/Special.mkv',
+                                version_prefer=(), version_prefer_enabled=False)
+        self.assertEqual(self.ids(result), ['1a', '1b', 'sp', '2a', '2b'])
+
+    def test_playing_special_dangerous_rules_behave_like_unconfigured(self):
+        result = version_filter(self._unrelated_with_special(),
+                                '/m/Special.mkv',
+                                version_filter_re=r'((a|aa))+$',
+                                version_prefer=[r'(a?b|b)+$'])
+        self.assertEqual(self.ids(result), ['1a', '1b', 'sp', '2a', '2b'])
+
+    def test_playing_special_heuristic_beats_prefer(self):
+        # Same priority as numbered playback: filename heuristics rank
+        # above version_prefer even when a special is playing.
+        eps = [episode('1a', 1, '/m/Show S01E01 - 1080p.mkv'),
+               episode('1b', 1, '/m/Show S01E01 - 720p.mkv'),
+               episode('sp', None, '/m/Special.mkv', parent=None),
+               episode('2a', 2, '/m/Show S01E02 - 1080p.mkv'),
+               episode('2b', 2, '/m/Show S01E02 - 720p.mkv')]
+        result = version_filter(eps, '/m/Special.mkv',
+                                version_prefer=['720'])
+        self.assertEqual(self.ids(result), ['1a', 'sp', '2a'])
+
+    def test_prefer_only_dangerous_or_invalid_rules_returns_none(self):
+        eps = [episode('a', 2, '/m/S01E02.720.mkv'),
+               episode('b', 2, '/m/S01E02.remux.mkv')]
+        for rules in ([r'(a+)+$'], ['[invalid'], [r'((a|aa))+$', '[bad']):
+            self.assertIsNone(version_prefer_for_playlist(
+                ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
+                rules, True), rules)
+
+    def test_episode_key_huge_numbers_do_not_raise(self):
+        huge = '9' * 5000
+        self.assertEqual(
+            episode_key({'ParentIndexNumber': 1, 'IndexNumber': huge}),
+            f'1-{huge}')
+        self.assertEqual(
+            episode_key({'ParentIndexNumber': '0001',
+                         'IndexNumber': '0' * 100 + '2'}),
+            '1-2')
+        self.assertIsNotNone(episode_key(
+            {'ParentIndexNumber': 10 ** 5000, 'IndexNumber': 1}))
+        # Template building with a huge index must not raise either.
+        build_episode_template_regex('Show - 05', huge)
+        build_episode_template_regex('Show - 05', 10 ** 5000)
 
 
 if __name__ == '__main__':

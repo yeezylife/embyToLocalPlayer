@@ -67,30 +67,67 @@ class LogRotationTest(unittest.TestCase):
                 real_file = log.file
 
                 class FlushFails:
-                    def __init__(self):
-                        self.writes = []
+                    """write 真落盘、flush 抛错。"""
+
+                    def __init__(self, real):
+                        self.real = real
+                        self.closed = False
 
                     def write(self, text):
-                        self.writes.append(text)
+                        self.real.write(text)
+                        self.real.flush()
 
                     def flush(self):
                         raise OSError('disk full')
 
                     def close(self):
-                        pass
+                        self.closed = True
 
-                fake = FlushFails()
-                log.file = fake
+                log.file = FlushFails(real_file)
                 log.write('only-once\n')
-                self.assertEqual(fake.writes, ['only-once\n'])
                 real_file.close()
                 log.write('next-line\n')  # 失败后重开 append
             finally:
                 log.close()
             with open(path, encoding='utf-8') as file:
                 content = file.read()
+            self.assertEqual(content.count('only-once'), 1)
             self.assertEqual(content.count('next-line'), 1)
-            self.assertNotIn('only-onceonly-once', content)
+
+    def test_partial_write_failure_does_not_duplicate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'etlp.log')
+            log = RotatingLogFile(path, max_bytes=1000, max_files=3)
+            try:
+                real_file = log.file
+
+                class PartialWriteFails:
+                    """先落盘一部分再抛错。"""
+
+                    def __init__(self, real):
+                        self.real = real
+                        self.closed = False
+
+                    def write(self, text):
+                        self.real.write(text[:5])
+                        self.real.flush()
+                        raise OSError('disk full')
+
+                    def flush(self):
+                        pass
+
+                    def close(self):
+                        self.closed = True
+
+                log.file = PartialWriteFails(real_file)
+                log.write('hello-world-line\n')
+                real_file.close()
+                log.write('next-line\n')
+            finally:
+                log.close()
+            with open(path, encoding='utf-8') as file:
+                content = file.read()
+            self.assertEqual(content, 'hellonext-line\n')
 
     def test_write_after_close_does_not_revive(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -176,6 +213,31 @@ class MaskTest(unittest.TestCase):
         finally:
             (MyLogger.api_key, MyLogger.netloc,
              MyLogger.netloc_replace, configs.raw) = old
+
+    def test_username_masking_respects_boundaries(self):
+        old = (MyLogger.api_key, MyLogger.netloc, configs.raw)
+        raw = ConfigParser()
+        raw.read_dict({'bangumi': {'username': 'alice'},
+                       'trakt': {'user_name': ''}})
+        try:
+            MyLogger.api_key = ''
+            MyLogger.netloc = ''
+            configs.raw = raw
+            masked = MyLogger.mix_args_str(
+                'malice alice2 /home/alice/x alice@example.com')[0]
+            self.assertIn('malice', masked)
+            self.assertIn('alice2', masked)
+            self.assertNotIn('/home/alice/', masked)
+            self.assertNotIn('alice@example.com', masked)
+        finally:
+            MyLogger.api_key, MyLogger.netloc, configs.raw = old
+
+    def test_url_userinfo_is_masked(self):
+        masked = MyLogger.mix_args_str(
+            'GET http://alice:secretpw@example.com:8096/x failed')[0]
+        self.assertNotIn('secretpw', masked)
+        self.assertNotIn('alice:', masked)
+        self.assertIn('_hide_userinfo_@example.com', masked)
 
 
 class TranslatePathTest(unittest.TestCase):

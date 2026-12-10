@@ -59,6 +59,31 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path == '/redirect-cross-host':
             port = self.server.server_port
             self._send(307, {}, {'Location': f'http://localhost:{port}/json'})
+        elif self.path == '/redirect-to-public':
+            port = self.server.server_port
+            self._send(302, {}, {'Location': f'http://example.com:{port}/json'})
+        elif self.path == '/redirect-relative':
+            self._send(302, {}, {'Location': '/final'})
+        elif self.path == '/redirect-protocol-relative':
+            port = self.server.server_port
+            self._send(302, {}, {'Location': f'//localhost:{port}/final'})
+        elif self.path == '/redirect-303':
+            self._send(303, {}, {'Location': '/final'})
+        elif self.path == '/redirect-307':
+            self._send(307, {}, {'Location': '/final'})
+        elif self.path == '/chain-302-301':
+            self._send(302, {}, {'Location': '/step301'})
+        elif self.path == '/step301':
+            self._send(301, {}, {'Location': '/final'})
+        elif self.path == '/final':
+            self._send(200, {'path': self.path})
+        elif self.path == '/redirect-big-body':
+            self._send(302, b'x' * 200000, {'Location': '/json'})
+        elif self.path == '/redirect-port-zero':
+            self._hit()
+            self._send(302, {}, {'Location': 'http://127.0.0.1:0/json'})
+        elif self.path == '/big-ok':
+            self._send(200, b'x' * 200000)
         elif self.path == '/flaky503':
             if self._hit() == 1:
                 self._send(503, {'error': 'busy'}, {'Retry-After': '0'})
@@ -101,11 +126,30 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, {'path': self.path,
                              'headers': {k.lower(): v for k, v in self.headers.items()}})
         else:
+            self._hit()
             self._send(404, {'error': 'missing'})
+
+    def do_HEAD(self):
+        type(self).hits[f'HEAD:{self.path}'] = \
+            type(self).hits.get(f'HEAD:{self.path}', 0) + 1
+        if self.path == '/redirect-head':
+            self.send_response(302)
+            self.send_header('Location', '/json')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        else:
+            self.send_response(200)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
 
     def do_POST(self):
         length = int(self.headers.get('Content-Length', 0))
-        body = json.loads(self.rfile.read(length) or b'{}')
+        raw = self.rfile.read(length)
+        if self.path == '/redirect-307-echo':
+            self._hit()
+            self._send(307, {}, {'Location': '/echo'})
+            return
+        body = json.loads(raw or b'{}')
         if self.path == '/always503':
             self._hit()
             self._send(503, {'error': 'busy'}, {'Retry-After': '0'})
@@ -323,10 +367,17 @@ class _FakeReply:
         self.msg = headers or {}
         self.length = len(body)
         self.read_amts = []
+        self._offset = 0
 
     def read(self, amt=None):
         self.read_amts.append(amt)
-        return self.body if amt is None else self.body[:amt]
+        if amt is None:
+            chunk = self.body[self._offset:]
+            self._offset = len(self.body)
+            return chunk
+        chunk = self.body[self._offset:self._offset + amt]
+        self._offset += len(chunk)
+        return chunk
 
 
 class _FakeConn:
@@ -500,10 +551,18 @@ class RedirectCacheTest(unittest.TestCase):
 _CREDENTIAL_HEADERS = {
     'Authorization': 'Bearer x', 'X-Emby-Token': 't', 'Cookie': 'c=1',
     'X-Plex-Token': 'p', 'trakt-api-key': 'k', 'Proxy-Authorization': 'Basic y',
-    'X-Api-Key': 'a', 'X-Session-Id': 's', 'X-Custom': 'keep'}
+    'X-Api-Key': 'a', 'X-Session-Id': 's', 'X-Custom': 'keep',
+    # camelCase 拼接名同样是凭据，跨主机必须剥离。
+    'X-AccessToken': 'at', 'X-SessionId': 'sid', 'X-CSRFToken': 'csrf',
+    'ApiToken': 'api', 'RefreshToken': 'rt', 'X-SecretKey': 'sk',
+    'ClientSecret': 'cs', 'X-Signature': 'sig',
+    # 含 auth/key 子串的正常头不能误伤。
+    'X-Author': 'someone', 'X-Monkey': 'banana'}
 _CREDENTIAL_NAMES = ('authorization', 'x-emby-token', 'cookie', 'x-plex-token',
                      'trakt-api-key', 'proxy-authorization', 'x-api-key',
-                     'x-session-id')
+                     'x-session-id', 'x-accesstoken', 'x-sessionid',
+                     'x-csrftoken', 'apitoken', 'refreshtoken',
+                     'x-secretkey', 'clientsecret', 'x-signature')
 
 
 class CredentialStripTest(_NetToolsServerBase):
@@ -511,6 +570,8 @@ class CredentialStripTest(_NetToolsServerBase):
         for name in _CREDENTIAL_NAMES:
             self.assertNotIn(name, received)
         self.assertEqual(received['x-custom'], 'keep')
+        self.assertEqual(received['x-author'], 'someone')
+        self.assertEqual(received['x-monkey'], 'banana')
 
     def test_pooled_cross_host_strips_all_credential_headers(self):
         result = net_tools.requests_urllib(
@@ -540,14 +601,28 @@ class CredentialStripTest(_NetToolsServerBase):
         self._assert_stripped(result['headers'])
 
     def test_proxy_path_cross_host_strips_credentials(self):
+        # 不 mock _is_bypass_host：example.com 是公网走代理，
+        # 重定向到 localhost 后按 bypass 规则直连。
         proxy = f'127.0.0.1:{self.server.server_port}'
-        with mock.patch.object(net_tools, '_is_bypass_host', return_value=False):
-            result = net_tools.requests_urllib(
-                f'http://example.com:{self.server.server_port}'
-                '/redirect-cross-host',
-                headers=dict(_CREDENTIAL_HEADERS), get_json=True,
-                http_proxy=proxy)
+        result = net_tools.requests_urllib(
+            f'http://example.com:{self.server.server_port}'
+            '/redirect-cross-host',
+            headers=dict(_CREDENTIAL_HEADERS), get_json=True,
+            http_proxy=proxy)
         # 确实走了代理（absolute-form 请求），且凭据在跨主机跳被剥离。
+        self.assertTrue(any(p.startswith('http://example.com')
+                            for p in _Handler.raw_paths), _Handler.raw_paths)
+        self.assertIn('/json', _Handler.raw_paths)  # LAN 目标直连
+        self._assert_stripped(result['headers'])
+
+    def test_lan_redirect_to_public_goes_through_proxy(self):
+        # 初始 LAN 直连池化，重定向跳到公网时必须回退 urllib 走代理，
+        # 不能池化直连绕过代理。
+        proxy = f'127.0.0.1:{self.server.server_port}'
+        result = net_tools.requests_urllib(
+            f'{self.base}/redirect-to-public',
+            headers=dict(_CREDENTIAL_HEADERS), get_json=True,
+            http_proxy=proxy, timeout=3, retry=1)
         self.assertTrue(any(p.startswith('http://example.com')
                             for p in _Handler.raw_paths), _Handler.raw_paths)
         self._assert_stripped(result['headers'])
@@ -656,6 +731,13 @@ class RetryBudgetTest(_NetToolsServerBase):
         self.assertEqual(raised.exception.code, 503)
         raised.exception.close()
         self.assertEqual(_Handler.hits['/always503'], 2)
+        # 404 不是瞬时错误：urllib 路径只打一次。
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            net_tools.requests_urllib(f'{self.base}/missing',
+                                      res_only=True, retry=3)
+        self.assertEqual(raised.exception.code, 404)
+        raised.exception.close()
+        self.assertEqual(_Handler.hits['/missing'], 1)
 
     def test_post_http_error_is_not_retried_on_either_path(self):
         for kwargs in ({'get_json': True}, {'res_only': True}):
@@ -781,12 +863,23 @@ class ErrorBodyTest(_NetToolsServerBase):
         raised.exception.close()
 
     def test_big_error_body_is_capped(self):
-        for kwargs in ({'get_json': True}, {}):
+        # 池化（get_json/无 body）与 urllib（res_only/save_path）都限量。
+        for kwargs in ({'get_json': True}, {}, {'res_only': True}):
             with self.assertRaises(urllib.error.HTTPError) as raised:
                 net_tools.requests_urllib(f'{self.base}/big-error', **kwargs)
             self.assertEqual(len(raised.exception.read()),
                              net_tools._ERROR_BODY_MAX, kwargs)
+            self.assertEqual(raised.exception.code, 404)
             raised.exception.close()
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'out.bin')
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                net_tools.requests_urllib(f'{self.base}/big-error',
+                                          save_path=path)
+            self.assertEqual(len(raised.exception.read()),
+                             net_tools._ERROR_BODY_MAX)
+            raised.exception.close()
+            self.assertFalse(os.path.exists(path))
 
     def test_redirect_body_read_is_capped(self):
         reply = _FakeReply(status=302, body=b'x' * 200000,
@@ -795,6 +888,153 @@ class ErrorBodyTest(_NetToolsServerBase):
         self.assertEqual(len(data), net_tools._ERROR_BODY_MAX)
         self.assertFalse(consumed)
         self.assertEqual(reply.read_amts, [net_tools._ERROR_BODY_MAX])
+
+    def test_big_redirect_body_followed_on_both_paths(self):
+        # 真实大 body 重定向：池化与 urllib 都只读上限并成功跟随。
+        result = net_tools.requests_urllib(f'{self.base}/redirect-big-body',
+                                           get_json=True)
+        self.assertEqual(result['path'], '/json')
+        response = net_tools.requests_urllib(f'{self.base}/redirect-big-body',
+                                             res_only=True)
+        try:
+            self.assertEqual(json.loads(response.read().decode())['path'],
+                             '/json')
+        finally:
+            response.close()
+
+    def test_unneeded_body_is_not_read_on_urllib_path(self):
+        response = mock.Mock()
+        response.read.side_effect = AssertionError('body should not be read')
+        with mock.patch.object(net_tools, '_urllib_request',
+                               return_value=response):
+            self.assertIsNone(net_tools.requests_urllib(
+                'http://example.com/big-ok', http_proxy='127.0.0.1:1'))
+        response.close.assert_called_once_with()
+
+    def test_short_read_is_not_consumed(self):
+        # 声明 100 字节只到 10 字节就 EOF：死连接不能回池。
+        reply = _FakeReply(status=302, body=b'0123456789',
+                           headers={'Location': '/json'})
+        reply.length = 100
+        data, consumed = net_tools._read_pooled_body(reply, 302, True)
+        self.assertEqual(data, b'0123456789')
+        self.assertFalse(consumed)
+
+
+class GetRedirectUrlTest(_NetToolsServerBase):
+    def setUp(self):
+        super().setUp()
+        with net_tools._redirect_cache_lock:
+            net_tools._redirect_cache.clear()
+
+    def test_relative_and_protocol_relative_location(self):
+        self.assertEqual(
+            net_tools.get_redirect_url(f'{self.base}/redirect-relative'),
+            f'{self.base}/final')
+        self.assertEqual(
+            net_tools.get_redirect_url(
+                f'{self.base}/redirect-protocol-relative'),
+            f'http://localhost:{self.server.server_port}/final')
+
+    def test_303_and_307_location_extracted_in_skip_mode(self):
+        for endpoint in ('/redirect-303', '/redirect-307'):
+            with self.subTest(endpoint=endpoint):
+                self.assertEqual(
+                    net_tools.get_redirect_url(f'{self.base}{endpoint}'),
+                    f'{self.base}/final')
+
+    def test_follow_chain_returns_final_not_intermediate(self):
+        self.assertEqual(
+            net_tools.get_redirect_url(f'{self.base}/chain-302-301',
+                                       follow_redirect=True),
+            f'{self.base}/final')
+
+
+class UrllibRedirectSemanticsTest(_NetToolsServerBase):
+    def test_post_307_followed_with_body_on_urllib_path(self):
+        response = net_tools.requests_urllib(
+            f'{self.base}/redirect-307-echo', _json={'a': 1}, res_only=True)
+        try:
+            result = json.loads(response.read().decode())
+        finally:
+            response.close()
+        self.assertEqual(result, {'echo': {'a': 1}})
+
+    def test_head_redirect_keeps_head_on_urllib_path(self):
+        response = net_tools.requests_urllib(
+            f'{self.base}/redirect-head', method='HEAD', res_only=True)
+        response.close()
+        self.assertEqual(_Handler.hits.get('HEAD:/json'), 1)
+        self.assertNotIn('/json', _Handler.raw_paths)
+
+    def test_redirect_to_port_zero_is_connection_error(self):
+        with self.assertRaises(ConnectionError):
+            net_tools.requests_urllib(f'{self.base}/redirect-port-zero',
+                                      res_only=True, retry=3)
+        self.assertEqual(_Handler.hits['/redirect-port-zero'], 1)
+
+
+class UserinfoTest(_NetToolsServerBase):
+    def test_userinfo_becomes_authorization_header(self):
+        import base64
+        url = (f'http://alice:secretpw@127.0.0.1:'
+               f'{self.server.server_port}/json')
+        result = net_tools.requests_urllib(url, get_json=True)
+        expected = 'Basic ' + base64.b64encode(b'alice:secretpw').decode()
+        self.assertEqual(result['headers']['authorization'], expected)
+
+    def test_explicit_authorization_wins_over_userinfo(self):
+        url, headers = net_tools._extract_userinfo(
+            'http://alice:secretpw@example.com/x',
+            {'Authorization': 'Bearer keep'})
+        self.assertEqual(url, 'http://example.com/x')
+        self.assertEqual(headers, {'Authorization': 'Bearer keep'})
+
+    def test_password_not_in_exception_message(self):
+        with self.assertRaises(ConnectionError) as raised:
+            net_tools.requests_urllib(
+                'http://alice:secretpw@127.0.0.1:abc/x', get_json=True)
+        self.assertNotIn('secretpw', str(raised.exception))
+
+
+class MiscFixTest(_NetToolsServerBase):
+    def test_explicit_get_with_json_still_posts(self):
+        result = net_tools.requests_urllib(
+            f'{self.base}/echo', _json={'a': 1}, method='GET', get_json=True)
+        self.assertEqual(result, {'echo': {'a': 1}})
+
+    def test_request_headers_keep_case_but_lookup_insensitive(self):
+        req = net_tools._make_request(
+            'http://example.com/x',
+            headers={'Content-Type': 'application/json',
+                     'X-AccessToken': 't'})
+        self.assertIn('X-AccessToken', req.headers)
+        self.assertTrue(req.has_header('Content-type'))
+        self.assertEqual(req.get_header('Content-type'),
+                         'application/json')
+
+    def test_retry_delay_huge_attempt_does_not_overflow(self):
+        self.assertEqual(net_tools._retry_delay({}, 10 ** 6), 1.0)
+        self.assertEqual(net_tools._retry_delay(None, 10 ** 6), 1.0)
+
+    def test_bare_integer_and_home_suffix_bypass_rules(self):
+        self.assertFalse(net_tools._is_bypass_host('http://134744072/x'))
+        self.assertTrue(net_tools._is_bypass_host('http://2130706433/x'))
+        self.assertTrue(net_tools._is_bypass_host('http://nas.home/x'))
+        self.assertFalse(net_tools._is_bypass_host('http://example.home.com/x'))
+
+    def test_take_connection_leaves_no_empty_bucket(self):
+        net_tools.close_http_pool()
+        key = ('http', 'a.example', 80)
+        conn = _FakeConn()
+        conn.sock = mock.Mock()
+        with net_tools._http_pool_lock:
+            net_tools._http_pool[key] = [(conn, time.monotonic(),
+                                          time.monotonic())]
+        taken, reused, _ = net_tools._take_http_connection(key, timeout=1)
+        self.assertIs(taken, conn)
+        self.assertTrue(reused)
+        self.assertNotIn(key, net_tools._http_pool)
 
 
 class PoolReturnTest(unittest.TestCase):

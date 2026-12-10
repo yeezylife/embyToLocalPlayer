@@ -10,7 +10,7 @@ from utils.emby_api_thin import EmbyApiThin, LocalTalk
 from utils.net_tools import (get_redirect_url, update_server_playback_progress, sync_third_party_for_eps,
                              check_miss_runtime_start_sec)
 from utils.players import (start_player_func_dict, playlist_func_dict, stop_sec_func_dict, prefetch_data,
-                           is_pre_start_episode)
+                           identity_key, is_pre_start_episode)
 from utils.tools import activate_window_by_pid
 
 logger = MyLogger()
@@ -32,8 +32,12 @@ def pick_strm_source(sources, media_source_id):
         return None, False
     # Duplicate Id entries happen: the playing version counts as timed if
     # *any* entry with its id has a runtime, not just the first one.
+    # identity_key: None/'' is "no id" (str(None) == 'None' must not match
+    # a source literally id'd 'None'), 0 is a real id, and 101 == '101'
+    # while '0101' stays a different id.
+    wanted_key = identity_key(media_source_id)
     same_id = [s for s in sources
-               if media_source_id and str(s.get('Id')) == str(media_source_id)]
+               if wanted_key is not None and identity_key(s.get('Id')) == wanted_key]
     current_timed = next((s for s in same_id if s.get('RunTimeTicks')), None)
     if current_timed is not None:
         return current_timed, False

@@ -8,10 +8,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from utils import data_parser  # noqa: E402
 
 
-def source(src_id, path, name='src', item_id=None, remote=False):
+def source(src_id, path, name='src', item_id=None, remote=False,
+           container=None):
+    """Media source dict; ``src_id=None`` / ``path=None`` omit the key."""
     result = {
-        'Id': src_id,
-        'Path': path,
         'Name': name,
         'Type': 'Default',
         'RunTimeTicks': 3600 * 10 ** 7,
@@ -19,13 +19,20 @@ def source(src_id, path, name='src', item_id=None, remote=False):
         'MediaStreams': [],
         'IsRemote': remote,
     }
+    if src_id is not None:
+        result['Id'] = src_id
+    if path is not None:
+        result['Path'] = path
+    if container is not None:
+        result['Container'] = container
     if item_id:
         result['ItemId'] = item_id
     return result
 
 
-def item(item_id, parent, index, path, sources):
-    return {
+def item(item_id, parent, index, path, sources, name='Episode'):
+    """Episode item dict; ``path=None`` / ``name=None`` omit the key."""
+    result = {
         'Id': item_id,
         'Type': 'Episode',
         'ProviderIds': {},
@@ -33,10 +40,14 @@ def item(item_id, parent, index, path, sources):
         'SeasonId': 'season',
         'ParentIndexNumber': parent,
         'IndexNumber': index,
-        'Path': path,
         'RunTimeTicks': 3600 * 10 ** 7,
         'MediaSources': sources,
     }
+    if path is not None:
+        result['Path'] = path
+    if name is not None:
+        result['Name'] = name
+    return result
 
 
 class _Raw:
@@ -271,11 +282,13 @@ class SecondReviewRegressionTest(unittest.TestCase):
                          basename='Show S01E01 - 720p.mkv',
                          media_title='Show S01E01 - 720p.mkv',
                          file_path='/m/Show S01E01 - 720p.mkv')
+        # Prefer also names the empty-Name alternate, proving it was kept
+        # and is selectable (not merely absent with a spliced fake path).
         episodes, _, _ = run_list_episodes(
-            items, data, _Configs(version_prefer=['720']))
-        self.assertEqual(self.item_ids(episodes), ['e1b', 'e2'])
+            items, data, _Configs(version_prefer=['720', 'e2b']))
+        self.assertEqual(self.item_ids(episodes), ['e1b', 'e2b'])
         self.assertEqual(episodes[0]['file_path'], '/m/Show S01E01 - 720p.mkv')
-        # The empty-Name alternate must not appear with a spliced fake path.
+        self.assertEqual(episodes[1]['file_path'], 'http://remote/e2b.mkv')
         self.assertNotIn('/m/Show S01E02 - .mkv',
                          [ep['file_path'] for ep in episodes])
 
@@ -343,6 +356,160 @@ class SecondReviewRegressionTest(unittest.TestCase):
         logged = ' '.join(str(call) for call in fake_logger.error.call_args_list)
         self.assertIn('version_filter', logged)
         self.assertIn('version_prefer', logged)
+
+
+class ThirdReviewRegressionTest(unittest.TestCase):
+    """Cases from the review of b0343ac."""
+
+    @staticmethod
+    def item_ids(episodes):
+        return [ep['item_id'] for ep in episodes]
+
+    @staticmethod
+    def source_ids(episodes):
+        return [ep['media_source_id'] for ep in episodes]
+
+    def _two_version_items(self, e1_sources, e1_path='/m/Show S01E01 - 1080p.mkv'):
+        return [
+            item('e1', 1, 1, e1_path, e1_sources),
+            item('e2', 1, 2, '/m/Show S01E02 - 1080p.mkv', [
+                source('src-e2a', '/m/Show S01E02 - 1080p.mkv',
+                       name='Show S01E02 - 1080p'),
+                source('src-e2b', '/m/Show S01E02 - 720p.mkv',
+                       name='Show S01E02 - 720p', item_id='e2b'),
+            ]),
+        ]
+
+    def _playing_720_data(self, **overrides):
+        data = make_data(item_id='e1b', media_source_id='src-e1b',
+                         basename='Show S01E01 - 720p.mkv',
+                         media_title='Show S01E01 - 720p.mkv',
+                         file_path='/m/Show S01E01 - 720p.mkv')
+        data.update(overrides)
+        return data
+
+    # -- H1: strm + pathless alternate -------------------------------------
+    def test_strm_pathless_alternate_keeps_constructed_path(self):
+        for alt_path in (None, ''):
+            with self.subTest(alt_path=alt_path):
+                items = self._two_version_items([
+                    source('src-e1a', '/m/Show S01E01 - 1080p.mkv',
+                           name='Show S01E01 - 1080p'),
+                    source('src-e1b', alt_path,
+                           name='Show S01E01 - 720p', item_id='e1b'),
+                ])
+                data = self._playing_720_data(is_strm=True)
+                episodes, _, _ = run_list_episodes(items, data)
+                self.assertEqual(self.source_ids(episodes),
+                                 ['src-e1b', 'src-e2b'])
+                self.assertEqual(episodes[0]['file_path'],
+                                 '/m/Show S01E01 - 720p.mkv')
+                self.assertIn('/original.mkv?', episodes[0]['stream_url'])
+
+    # -- M1: alternate ItemId collision must not drop the playing version --
+    def test_alternate_item_id_colliding_with_item_keeps_playing(self):
+        items = self._two_version_items([
+            source('src-e1a', '/m/Show S01E01 - 1080p.mkv'),
+            source('src-e1b', '/m/Show S01E01 - 720p.mkv', item_id='e1'),
+        ])
+        episodes, _, _ = run_list_episodes(items, self._playing_720_data())
+        self.assertEqual(self.source_ids(episodes), ['src-e1b', 'src-e2b'])
+
+    def test_two_alternates_sharing_item_id_keep_playing(self):
+        items = self._two_version_items([
+            source('src-e1a', '/m/Show S01E01 - 1080p.mkv'),
+            source('src-e1x', '/m/Show S01E01 - 480p.mkv', item_id='e1x'),
+            source('src-e1b', '/m/Show S01E01 - 720p.mkv', item_id='e1x'),
+        ])
+        episodes, _, _ = run_list_episodes(items, self._playing_720_data())
+        self.assertEqual(self.source_ids(episodes), ['src-e1b', 'src-e2b'])
+
+    # -- M2: parent item without Path --------------------------------------
+    def test_parent_without_path_playing_alternate_survives(self):
+        items = self._two_version_items([
+            source('src-e1a', '/m/Show S01E01 - 1080p.mkv',
+                   name='Show S01E01 - 1080p'),
+            source('src-e1b', '/m/Show S01E01 - 720p.mkv',
+                   name='Show S01E01 - 720p', item_id='e1b'),
+        ], e1_path=None)
+        episodes, _, _ = run_list_episodes(items, self._playing_720_data())
+        self.assertEqual(self.source_ids(episodes), ['src-e1b', 'src-e2b'])
+
+    def test_parent_and_alternate_without_path_playing_survives(self):
+        items = self._two_version_items([
+            source('src-e1a', '/m/Show S01E01 - 1080p.mkv',
+                   name='Show S01E01 - 1080p'),
+            source('src-e1b', None, name='Show S01E01 - 720p',
+                   item_id='e1b', container='mkv'),
+        ], e1_path=None)
+        episodes, _, _ = run_list_episodes(items, self._playing_720_data())
+        self.assertEqual(self.source_ids(episodes), ['src-e1b', 'src-e2b'])
+        self.assertIn('/original.mkv?', episodes[0]['stream_url'])
+
+    # -- L4: pure S0 season keeps server order ------------------------------
+    def test_pure_s0_season_keeps_server_order(self):
+        items = [
+            item('s3', 0, 3, '/m/SP3.mkv', [source('src-s3', '/m/SP3.mkv')]),
+            item('s1', 0, 1, '/m/SP1.mkv', [source('src-s1', '/m/SP1.mkv')]),
+            item('s2', 0, 2, '/m/SP2.mkv', [source('src-s2', '/m/SP2.mkv')]),
+        ]
+        data = make_data(
+            server='jellyfin', server_version='10.10.0',
+            item_id='s3', media_source_id='src-s3',
+            basename='SP3.mkv', media_title='SP3.mkv',
+            file_path='/m/SP3.mkv',
+            main_ep_info={'SeasonId': 'season', 'SeriesId': 'series',
+                          'CanDelete': True})
+        episodes, _, _ = run_list_episodes(items, data)
+        self.assertEqual(self.item_ids(episodes), ['s3', 's1', 's2'])
+
+    # -- L5: default source without Id --------------------------------------
+    def test_default_source_without_id_falls_back_to_item_id(self):
+        items = self._two_version_items([
+            source(None, '/m/Show S01E01 - 1080p.mkv'),
+            source('src-e1b', '/m/Show S01E01 - 720p.mkv', item_id='e1b'),
+        ])
+        data = make_data(item_id='e1', media_source_id='e1')
+        episodes, _, _ = run_list_episodes(items, data)
+        self.assertEqual(self.source_ids(episodes), ['e1', 'src-e2a'])
+        self.assertIn('MediaSourceId=e1', episodes[0]['stream_url'])
+
+    # -- L6: eps_error guard must not crash ---------------------------------
+    def test_item_without_path_or_sources_is_dropped_not_crash(self):
+        items = [
+            item('bad', 1, 9, None, []),
+            item('e1', 1, 1, '/m/Show S01E01 - 1080p.mkv',
+                 [source('src-e1a', '/m/Show S01E01 - 1080p.mkv')]),
+            item('e2', 1, 2, '/m/Show S01E02 - 1080p.mkv',
+                 [source('src-e2', '/m/Show S01E02 - 1080p.mkv')]),
+        ]
+        episodes, _, _ = run_list_episodes(items, make_data(item_id='e1'))
+        self.assertEqual(self.item_ids(episodes), ['e1', 'e2'])
+
+    def test_all_items_without_path_or_sources_disables_playlist(self):
+        items = [item('bad1', 1, 1, None, []),
+                 item('bad2', 1, 2, None, [], name=None)]
+        episodes, _, _ = run_list_episodes(items, make_data(item_id='e1'))
+        self.assertEqual(len(episodes), 1)
+        self.assertEqual(episodes[0]['item_id'], 'e1')
+
+    def test_item_without_name_or_path_kept_via_source(self):
+        items = [
+            item('e1', 1, 1, '/m/Show S01E01 - 1080p.mkv',
+                 [source('src-e1a', '/m/Show S01E01 - 1080p.mkv')]),
+            item('e2', 1, 2, None,
+                 [source('src-e2', '/m/Show S01E02 - 1080p.mkv')],
+                 name=None),
+        ]
+        episodes, _, _ = run_list_episodes(items, make_data(item_id='e1'))
+        self.assertEqual(self.item_ids(episodes), ['e1', 'e2'])
+        self.assertEqual(episodes[1]['file_path'],
+                         '/m/Show S01E02 - 1080p.mkv')
+
+    def test_sort_number_huge_string_does_not_raise(self):
+        self.assertIsNone(data_parser._sort_number('9' * 5000))
+        self.assertIsNone(data_parser._sort_number(10 ** 5000))
+        self.assertEqual(data_parser._sort_number('007'), 7)
 
 
 if __name__ == '__main__':
