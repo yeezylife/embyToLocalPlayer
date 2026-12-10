@@ -59,23 +59,36 @@ def get_pipe_or_port_str(get_pipe=False):
     return str(pipe_port)
 
 
-# 起播时尽快连上播放器，失败再退避重试；总等待时间与旧的 5 × 1s 相近。
+# 起播时尽快连上播放器，失败再退避重试。总等待以 deadline 为界（约旧的
+# 5 × 1s，略放宽到 6s），而不是固定次数：Unix socket 连接失败是立即返回的，
+# 快速退避能早点连上；但 Windows pipe、MPC、VLC 的构造函数内部已经带重试，
+# 单次调用就可能阻塞数秒，再按次数重试会把总等待放大数倍。所以单次调用
+# 耗时超过 1s（说明内部已等待/重试过）就不再重试，快速失败才走退避。
 _PLAYER_INIT_DELAYS = (0.05, 0.1, 0.15, 0.3, 0.5, 1.0, 1.0, 1.0, 1.0)
+_PLAYER_INIT_TIMEOUT = 6.0
+_PLAYER_INIT_SLOW_ATTEMPT = 1.0
 
 
-def init_player_instance(function, **kwargs):
-    player = None
-    for init_times, delay in enumerate(_PLAYER_INIT_DELAYS, 1):
+def init_player_instance(function, timeout=_PLAYER_INIT_TIMEOUT, **kwargs):
+    deadline = time.monotonic() + timeout
+    delays = iter(_PLAYER_INIT_DELAYS)
+    init_times = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(next(delays, 1.0), remaining))
+        init_times += 1
+        started = time.monotonic()
         try:
-            time.sleep(delay)
-            player = function(**kwargs)
-            break
+            return function(**kwargs)
         except Exception as e:
             logger.error(f'{str(e)[:40]} init_player: {init_times=}')
             if function is MPV:
                 logger.error('may need set or unset static pipe -> dev[mpv_input_ipc_server] = <pipe_path>.'
                              '\nstatic pipe required by some lua script, but not support multi mpv instance')
-    return player
+            if time.monotonic() - started > _PLAYER_INIT_SLOW_ATTEMPT:
+                return None
 
 
 def mpv_player_start(cmd, start_sec=None, sub_file=None, media_title=None, get_stop_sec=True, mount_disk_mode=None,
@@ -218,9 +231,13 @@ def locate_current_index(episodes, data):
     ``item_id`` identifies the episode (flattened multi-version lists may keep
     the same episode id on every sibling). That keeps both a same-numbered
     episode from another season and another version of this episode from
-    shadowing the entry that is actually playing. ``index`` is only used when
-    it is unambiguous.
+    shadowing the entry that is actually playing. ``index``/``basename`` are
+    weak fallbacks, only for data without usable identity fields: when an
+    identity field could be compared and matched nothing, the playing episode
+    really is absent, and guessing by number or name would mark an unrelated
+    episode as the start file.
     """
+    identity_checked = False
     for field in ('media_source_id', 'file_path', 'item_id'):
         wanted = data.get(field)
         if not wanted:
@@ -229,11 +246,14 @@ def locate_current_index(episodes, data):
             value = ep.get(field)
             if not value:
                 continue
+            identity_checked = True
             if field == 'file_path':
                 if paths_equal(value, wanted):
                     return i
             elif value == wanted:
                 return i
+    if identity_checked:
+        return None
 
     # Plex playback data exposes ``index`` directly; Emby/Jellyfin expose it
     # through ``main_ep_info`` only.
@@ -248,17 +268,25 @@ def locate_current_index(episodes, data):
         if len(matches) == 1:
             return matches[0]
 
-    return next((i for i, ep in enumerate(episodes)
-                 if ep.get('basename') == data.get('basename')), None)
+    basename = data.get('basename')
+    if not basename:
+        return None
+    matches = [i for i, ep in enumerate(episodes) if ep.get('basename') == basename]
+    return matches[0] if len(matches) == 1 else None
 
 
 def is_pre_start_episode(episodes, ep_index):
     """Whether the episode at ``ep_index`` was inserted before the start file.
 
-    ``playlist_add_mpv`` inserts the episodes before the start file at the head
-    of the mpv playlist, so their successor in ``episodes`` is not the next item
-    mpv will play. When the playing episode was not located there is no marker:
-    the playlist is appended from its first entry, so nothing precedes the start.
+    ``playlist_add_mpv`` inserts those episodes reversed at the head of the mpv
+    playlist, so the final order still matches ``episodes`` and each one's
+    successor here is the next item mpv will play -- except the episode right
+    before the start file, whose successor was never loadfile'd (it is already
+    playing) and therefore has no ``mpv_cmd`` for the redirect loop to rewrite.
+    The redirect guard skips all pre-start episodes rather than only that one:
+    earlier ones merely lose redirect pre-resolution, playback is unaffected.
+    When the playing episode was not located there is no marker: the playlist
+    is appended from its first entry, so nothing precedes the start.
     """
     start_index = next((i for i, ep in enumerate(episodes) if ep.get('is_start_file')), None)
     return start_index is not None and ep_index < start_index
@@ -360,13 +388,46 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
         logger.warn('playlist: current episode not found, keep the list from the first episode')
         cur_index = 0
 
+    # playlist_data 以 mpv 回报的 media-title（IINA 读盘模式为 basename）为键。
+    # 多版本同 basename 不同目录时标题相同，直接作键会互相覆盖：起播标记随
+    # 条目一起丢、进度串到另一个版本。冲突时给后到者加版本后缀消歧，并同步
+    # 改它的 media_title，loop_episodes 的 force-media-title 才会与键一致。
+    # 起播集已经在播、标题改不了，所以优先保留它的原标题，其余版本让路。
+    for _ep in episodes:
+        _ep.pop('is_start_file', None)
+        _ep.pop('mpv_cmd', None)
+        _ep.setdefault('_media_title_base', _ep['media_title'])
+
+    def _base_key(_ep):
+        return _ep['basename'] if is_iina and mount_disk_mode else _ep['_media_title_base']
+
+    def _version_suffix(_ep):
+        path = (_ep.get('file_path') or _ep.get('media_path') or '').replace('\\', '/').rstrip('/')
+        parent = path.rsplit('/', 2)[-2] if '/' in path else ''
+        return parent or str(_ep.get('media_source_id') or 'alt')[-6:]
+
+    _unique_keys = {}
+    _used_keys = set()
+    _assign_order = sorted(range(len(episodes)), key=lambda i: i != start_index)
+    for _index in _assign_order:
+        _ep = episodes[_index]
+        _key = _base_key(_ep)
+        if _key in _used_keys:
+            _candidate = f'{_key} [{_version_suffix(_ep)}]'
+            _n = 2
+            while _candidate in _used_keys:
+                _candidate = f'{_key} [{_version_suffix(_ep)} #{_n}]'
+                _n += 1
+            logger.warn(f'playlist: duplicate title disambiguated: {_key!r} -> {_candidate!r}')
+            _key = _candidate
+        _used_keys.add(_key)
+        _unique_keys[_index] = _key
+
     for _index, _ep in enumerate(episodes):
-        _basename = _ep['basename']
-        _media_title = _ep['media_title']
-        if is_iina and mount_disk_mode:
-            playlist_data[_basename] = _ep
-        else:
-            playlist_data[_media_title] = _ep
+        _key = _unique_keys[_index]
+        playlist_data[_key] = _ep
+        if not (is_iina and mount_disk_mode):
+            _ep['media_title'] = _key
         if _index == start_index:
             _ep['is_start_file'] = True
     pre_index = max(0, cur_index - limit)
@@ -522,15 +583,17 @@ class VLCHttpApi:
         self.exe = exe
         self.url = f'http://127.0.0.1:{port}/requests/'
         self.headers = dict(Authorization=f'Basic {base64.b64encode(passwd.encode("ascii")).decode()}', )
-        _test = self.get_status()['version']
+        # 起播连接的重试由 init_player_instance 的 deadline 统一控制，这里单次尝试即可。
+        _test = self.get_status(retry=1)['version']
 
-    def get(self, path='', params=None, silence=False):
+    def get(self, path='', params=None, silence=False, retry=5):
         params = '?' + '&'.join(f'{k}={v}' for k, v in params.items()) if params else ''
         host = f'{self.url}{path}.json' + params
-        return requests_urllib(host=host, headers=self.headers, get_json=True, timeout=0.5, silence=silence)
+        return requests_urllib(host=host, headers=self.headers, get_json=True, timeout=0.5, silence=silence,
+                               retry=retry)
 
-    def get_status(self):
-        return self.get('status')
+    def get_status(self, retry=5):
+        return self.get('status', retry=retry)
 
     def command(self, cmd: str, **params):
         _params = dict(command=cmd)
@@ -664,18 +727,21 @@ class MPCHttpApi:
         # key: str -> value
         # key: iterable object -> value dict
         if self.pid:
-            for _ in range(15):
+            # 等 web 接口起来要有界：与 init_player_instance 的 deadline 同量级，
+            # 不要内层等几十秒再被外层重试放大。
+            deadline = time.monotonic() + _PLAYER_INIT_TIMEOUT
+            while True:
                 try:
                     context = requests_urllib(self.url, decode=True, timeout=1, retry=1, silence=True)
                     break
                 except Exception:
                     if not self.is_running():
                         raise ConnectionAbortedError('mpc is not running') from None
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError('MPCHttpApi Connection timeout') from None
                     print('.', end='')
-                    pass
-                time.sleep(1)
-            else:
-                raise TimeoutError('MPCHttpApi Connection timeout')
+                    time.sleep(min(1, remaining))
         else:
             context = requests_urllib(self.url, decode=True, timeout=timeout, retry=retry)
         self.parser.feed(context)

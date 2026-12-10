@@ -258,16 +258,27 @@ def translate_path_by_ini(file_path, debug=False):
         # Emby may report '\' while the userscript uses '/', so match both
         # spellings instead of silently leaving the path untranslated.
         normalized = file_path.replace('\\', '/')
+
+        def _at_boundary(path, prefix):
+            # 前缀须落在路径边界上，避免 /media 误匹配 /media2。
+            return bool(prefix) and path.startswith(prefix) and (
+                len(path) == len(prefix) or prefix.endswith(('/', '\\'))
+                or path[len(prefix)] in '/\\')
+
         # 貌似是有序字典
         for k, src_prefix in src.items():
-            dst_prefix = dst.get(k, '')
             src_norm = src_prefix.replace('\\', '/')
-            if file_path.startswith(src_prefix):
-                tmp_path = file_path.replace(src_prefix, dst_prefix, 1)
-            elif src_norm and normalized.startswith(src_norm):
-                tmp_path = dst_prefix + normalized[len(src_norm):]
+            if _at_boundary(file_path, src_prefix):
+                suffix = file_path[len(src_prefix):]
+            elif _at_boundary(normalized, src_norm):
+                suffix = normalized[len(src_norm):]
             else:
                 continue
+            dst_prefix = dst.get(k)
+            if dst_prefix is None:
+                _logger.warn(f'translate_path_by_ini: [dst] missing {k!r}, skip rule')
+                continue
+            tmp_path = dst_prefix + suffix
             if not path_check:
                 file_path = os.path.abspath(tmp_path)
                 break
@@ -409,13 +420,9 @@ def show_version_info(extra_data=None):
 
 
 def _version_parts(version):
-    parts = []
-    for part in str(version).split('.'):
-        try:
-            parts.append(int(part))
-        except ValueError:  # e.g. a vendor suffix; treat it as zero
-            parts.append(0)
-    return parts
+    # 每段取前导数字：'8rc1' -> 8、'1-beta' -> 1、无数字 -> 0。
+    return [int(m.group()) if (m := re.match(r'\d+', part)) else 0
+            for part in str(version).split('.')]
 
 
 def compare_version(version1, version2):

@@ -3,9 +3,11 @@ import sys
 import tempfile
 import unittest
 from configparser import ConfigParser
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from utils import tools  # noqa: E402
 from utils.configs import MyLogger, RotatingLogFile, configs  # noqa: E402
 from utils.tools import compare_version, match_version_range  # noqa: E402
 
@@ -28,6 +30,36 @@ class LogRotationTest(unittest.TestCase):
                 self.assertTrue(file.read().startswith('E'))
 
 
+    def test_rotation_failure_keeps_history_and_never_raises(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'etlp.log')
+            log = RotatingLogFile(path, max_bytes=10, max_files=3)
+            try:
+                log.write('history-data')
+                with mock.patch('utils.configs.os.replace',
+                                side_effect=OSError('locked')):
+                    log.write('more')  # 触发轮转但失败：append 续写，不截断
+                log.write('even-more')
+            finally:
+                log.close()
+            with open(path, encoding='utf-8') as file:
+                content = file.read()
+            self.assertIn('history-data', content)
+            self.assertIn('even-more', content)
+
+    def test_write_failure_never_raises(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'etlp.log')
+            log = RotatingLogFile(path, max_bytes=1000, max_files=3)
+            try:
+                log.file.close()  # 模拟文件被外部关闭
+                log.write('after-close')
+            finally:
+                log.close()
+            with open(path, encoding='utf-8') as file:
+                self.assertIn('after-close', file.read())
+
+
 class MaskTest(unittest.TestCase):
     def test_account_names_are_masked(self):
         old_mix, old_raw = MyLogger.need_mix, configs.raw
@@ -45,6 +77,44 @@ class MaskTest(unittest.TestCase):
             MyLogger.need_mix = old_mix
 
 
+    def test_empty_and_short_secrets_are_skipped(self):
+        old = (MyLogger.api_key, MyLogger.netloc, configs.raw)
+        raw = ConfigParser()
+        raw.read_dict({'bangumi': {'username': 'an'}, 'trakt': {'user_name': ''}})
+        try:
+            MyLogger.api_key = ''
+            MyLogger.netloc = ''
+            configs.raw = raw
+            self.assertEqual(MyLogger.mix_args_str('banana'), ['banana'])
+        finally:
+            MyLogger.api_key, MyLogger.netloc, configs.raw = old
+
+
+class TranslatePathTest(unittest.TestCase):
+    def setUp(self):
+        self._old_raw = configs.raw
+
+    def tearDown(self):
+        configs.raw = self._old_raw
+
+    def _set_rules(self, src, dst):
+        raw = ConfigParser()
+        raw.read_dict({'dev': {'path_check': 'no'}, 'src': src, 'dst': dst})
+        configs.raw = raw
+
+    def test_prefix_must_be_at_path_boundary(self):
+        self._set_rules({'a': '/media'}, {'a': '/mnt'})
+        self.assertEqual(tools.translate_path_by_ini('/media2/movie.mkv'),
+                         '/media2/movie.mkv')
+        self.assertEqual(tools.translate_path_by_ini('/media/movie.mkv'),
+                         '/mnt/movie.mkv')
+
+    def test_missing_dst_skips_rule(self):
+        self._set_rules({'a': '/media'}, {'b': '/mnt'})
+        self.assertEqual(tools.translate_path_by_ini('/media/movie.mkv'),
+                         '/media/movie.mkv')
+
+
 class VersionRangeTest(unittest.TestCase):
     def test_inclusive_bounds(self):
         self.assertTrue(match_version_range('4.7.0.0', '4.6.7.0-4.7.14.0'))
@@ -55,6 +125,11 @@ class VersionRangeTest(unittest.TestCase):
         self.assertTrue(match_version_range('4.7.0.0-beta', '4.6.7.0-4.7.14.0'))
         self.assertFalse(match_version_range('4.7', 'not-a-range'))
         self.assertEqual(compare_version('4.8', '4.8.0.0'), '=')
+
+    def test_leading_digits_of_each_part_are_used(self):
+        self.assertEqual(compare_version('4.8rc1', '4.8'), '=')
+        self.assertEqual(compare_version('4.7.14.1-beta', '4.7.14.1'), '=')
+        self.assertFalse(match_version_range('4.7.14.1-beta', '4.6.7.0-4.7.14.0'))
 
 
 if __name__ == '__main__':

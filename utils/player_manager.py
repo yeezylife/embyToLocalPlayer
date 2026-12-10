@@ -16,6 +16,26 @@ from utils.tools import activate_window_by_pid
 logger = MyLogger()
 
 
+def pick_strm_source(sources, media_source_id):
+    """Pick the MediaSource to take a missing strm runtime from.
+
+    Returns ``(source, borrowed)``. The playing version wins when it has a
+    runtime. When the playing version is present but has no ``RunTimeTicks``,
+    a sibling version's runtime may be borrowed for the completion check --
+    ``borrowed`` is then True and the caller must not adopt the sibling's
+    item id, or progress would be reported to the wrong version. When the
+    playing version is not among the sources at all (ids changed server
+    side), the first timed source is used as before, id included.
+    """
+    timed = [s for s in sources if s.get('RunTimeTicks')]
+    if not timed:
+        return None, False
+    current = next((s for s in sources if media_source_id and s.get('Id') == media_source_id), None)
+    if current in timed:
+        return current, False
+    return timed[0], current is not None
+
+
 class BaseInit:
     def __init__(self, data, player_name=None, player_path=None):
         self.data = data
@@ -165,13 +185,18 @@ class BaseManager(BaseInit):
                 netloc, item_id, basename = ep['netloc'], ep['item_id'], ep['basename']
                 logger.info('strm: fetching playback info')  # emby 也可能补全媒体信息失败，会返回没有 RunTimeTicks 的。
                 _playback_info = self.emby_thin.get_playback_info(item_id, timeout=30)  # Jellyfin 不会在播放中补全媒体信息
-                _media_source = [i for i in _playback_info['MediaSources'] if i.get('RunTimeTicks', 0)]
-                # 优先当前播放版本；多版本时长不同时取错会误判完成度。
-                _media_source.sort(key=lambda s: s.get('Id') != ep.get('media_source_id'))
-                _total_sec = _media_source and _media_source[0]['RunTimeTicks'] // 10 ** 7 or 0
+                # 优先当前播放版本；多版本时长不同时取错会误判完成度。当前版本
+                # 缺时长时只借兄弟版本的时长，不改 item_id，避免进度回传错版本。
+                _media_source, _borrowed = pick_strm_source(_playback_info['MediaSources'],
+                                                            ep.get('media_source_id'))
+                _total_sec = _media_source and _media_source['RunTimeTicks'] // 10 ** 7 or 0
                 if _media_source:
-                    # 注意此处 id 变动了，为了确保回传成功，目前没不良影响。多版本不同支线的情况极少，emby 自身也是没区分。
-                    ep['item_id'] = _media_source[0].get('ItemId') or _media_source[0]['Id']  # jellyfin/10.11.1 是 Id
+                    if _borrowed:
+                        logger.info('strm: current version miss runtime, borrow total_sec '
+                                    'from another version, keep item_id')
+                    else:
+                        # 注意此处 id 变动了，为了确保回传成功，目前没不良影响。多版本不同支线的情况极少，emby 自身也是没区分。
+                        ep['item_id'] = _media_source.get('ItemId') or _media_source['Id']  # jellyfin/10.11.1 是 Id
                     logger.info('strm: total_sec found by recheck server data')
                 else:
                     check_miss_runtime_start_sec(netloc, item_id, basename, stop_sec=_stop_sec)
@@ -360,7 +385,12 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 if playlist[cu_mpv_index + 1]['filename'] != ne_url:
                     logger.info('redirect_next_ep: mpv next filename not match playlist_data, may need check')
                     continue
-                mpv_cmd = next_ep['mpv_cmd']
+                mpv_cmd = next_ep.get('mpv_cmd')
+                if not mpv_cmd:
+                    # 下一集未被 loadfile（如起播集本身），没有可重写的命令。
+                    logger.info('redirect_next_ep: next ep has no mpv_cmd, skip')
+                    done_list.append(key)
+                    continue
                 if configs.check_str_match(self.data['netloc'], 'dev', 'stream_prefix', log=False):
                     stream_prefix = configs.ini_str_split('dev', 'stream_prefix')[0].strip('/')
                     ne_re_url = get_redirect_url(ne_url.replace(stream_prefix, ''), follow_redirect=True)

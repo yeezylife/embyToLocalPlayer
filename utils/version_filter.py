@@ -20,25 +20,35 @@ unit-testable.
 """
 
 import re
-
-JOIN = '_|_'
+from collections import Counter
 
 _SEASON_EP_PH = '\x01SEASON_EP\x01'
 _EP_PH = '\x01EP\x01'
 
 _RE_SEASON_EP = re.compile(r's\d+[-_ ]*e\d+', re.I)
-_RE_EP = re.compile(r'ep?\d+', re.I)
+# The lookbehind keeps titles like "The100" from yielding an "e100" marker.
+_RE_EP = re.compile(r'(?<![A-Za-z])ep?\d+', re.I)
 _RE_ZH_EP = re.compile(r'第?\s*\d+\s*[话話集期]')
 _RE_CLEAN_PATH = re.compile(r'E\d\d?', re.I)
 
 
+def _key_part(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+
 def episode_key(ep):
-    """``ParentIndexNumber-IndexNumber`` or ``None`` when either is missing."""
+    """``ParentIndexNumber-IndexNumber`` or ``None`` when either is missing.
+
+    Numeric strings are normalized so ``"01"`` and ``1`` group together.
+    """
     parent = ep.get('ParentIndexNumber')
     index = ep.get('IndexNumber')
     if parent is None or index is None:
         return None
-    return f'{parent}-{index}'
+    return f'{_key_part(parent)}-{_key_part(index)}'
 
 
 def basename(path):
@@ -72,16 +82,20 @@ def _media_source_id(ep):
 
 
 def find_current(episodes, file_path, media_source_id):
-    """Locate the playing episode by path, falling back to media source id."""
+    """Locate the playing episode.
+
+    A unique media source id wins (two entries can share one Path); when the
+    id is shared by several entries (legacy shape), the path disambiguates.
+    """
+    by_id = [ep for ep in episodes
+             if media_source_id and _media_source_id(ep) == media_source_id]
+    if len(by_id) == 1:
+        return by_id[0]
     for ep in episodes:
-        path = ep.get('Path') or ''
-        if paths_equal(path, file_path) or paths_equal(_media_source_path(ep), file_path):
+        if paths_equal(ep.get('Path') or '', file_path) \
+                or paths_equal(_media_source_path(ep), file_path):
             return ep
-    if media_source_id:
-        for ep in episodes:
-            if _media_source_id(ep) == media_source_id:
-                return ep
-    return None
+    return by_id[0] if by_id else None
 
 
 def dedup_keys(keys):
@@ -198,15 +212,40 @@ def template_match(episodes, ep_current, seq_keys, file_path):
     return None
 
 
+def _one_per_key(episodes, keys):
+    """True when episodes hold exactly one entry for each of keys.
+
+    Comparing counts alone is not enough: one episode may match twice while
+    another matches never, with the totals still equal.
+    """
+    return len(episodes) == len(keys) \
+        and {episode_key(ep) for ep in episodes} == set(keys)
+
+
+def _in_key_order(episodes, keys):
+    by_key = {episode_key(ep): ep for ep in episodes}
+    return [by_key[key] for key in keys]
+
+
 def sequence_from_current(ep_data, ep_current, cut_keys):
-    """Episodes from the current one whose keys stay in lock-step with cut_keys."""
+    """Unambiguous episodes from the current one, stopping at the first gap.
+
+    Grouped by key, so versions need not be adjacent in the source list.
+    """
     if len(cut_keys) == 1:
         return [ep_current]
-    start = next((i for i, ep in enumerate(ep_data) if ep == ep_current), None)
-    if start is None:
+    groups = {}
+    for ep in ep_data:
+        groups.setdefault(episode_key(ep), []).append(ep)
+    if ep_current not in groups.get(cut_keys[0], ()):
         return []
-    tail = ep_data[start:]
-    return [ep for ep, key in zip(tail, cut_keys) if episode_key(ep) == key]
+    seq = []
+    for key in cut_keys:
+        candidates = groups.get(key, ())
+        if len(candidates) != 1:
+            break
+        seq.append(candidates[0])
+    return seq
 
 
 def _name_rules(file_path):
@@ -224,8 +263,8 @@ def _builtin_pass(episodes, eps_after, ep_current, seq_keys, cut_keys, rules):
             if not rule:
                 continue
             matched = [ep for ep in data if rule in ep.get('Path', '')]
-            if len(matched) == len(keys) and len(keys) > 1:
-                return 'full', matched
+            if len(keys) > 1 and _one_per_key(matched, keys):
+                return 'full', _in_key_order(matched, keys)
             seq = sequence_from_current(matched, ep_current, cut_keys)
             if len(seq) >= 2:
                 return 'seq', seq
@@ -248,16 +287,6 @@ def _fallback(builtin_res, ep_current):
     return builtin_res or [ep_current]
 
 
-def _merge_prefer(prefer, filter_res, seq_keys):
-    """Splice filter_res into prefer between its first and last key."""
-    first_key = episode_key(filter_res[0]) if filter_res else None
-    last_key = episode_key(filter_res[-1]) if filter_res else None
-    index = {key: i for i, key in enumerate(seq_keys)}
-    first = index.get(first_key, 0)
-    last = index.get(last_key, 0)
-    return prefer[:first] + list(filter_res) + prefer[last + 1:]
-
-
 def _merge_by_key(prefer, matched, seq_keys):
     """Merge non-contiguous matches with prefer, preserving seq_keys order."""
     by_key = {}
@@ -266,6 +295,20 @@ def _merge_by_key(prefer, matched, seq_keys):
     for ep in prefer:
         by_key.setdefault(episode_key(ep), ep)
     return [by_key[key] for key in seq_keys if key in by_key]
+
+
+def _success_map(partial, ep_data=()):
+    """(key, episode) pairs the prefer pass must not override.
+
+    Partial selections (template / raw-name) come first; from the token
+    pass only unambiguous hits count, so an episode with two matching
+    versions still falls through to ``version_prefer``.
+    """
+    counts = Counter(episode_key(ep) for ep in ep_data)
+    pairs = [(episode_key(ep), ep) for ep in partial]
+    pairs += [(episode_key(ep), ep) for ep in ep_data
+              if counts[episode_key(ep)] == 1]
+    return pairs
 
 
 def _fill_missing_keys(matched, episodes, seq_keys):
@@ -277,7 +320,7 @@ def _fill_missing_keys(matched, episodes, seq_keys):
 
 
 def version_prefer_for_playlist(cur_list, eps_data, ep_success_map=None, current_key='',
-                                file_path='', rules=(), enabled=True):
+                                file_path='', rules=(), enabled=True, media_source_id=''):
     """Choose one version per episode key for the playlist.
 
     Priority: a single version; the version actually playing for the current
@@ -308,24 +351,25 @@ def version_prefer_for_playlist(cur_list, eps_data, ep_success_map=None, current
             result.append(sources[0])
             continue
         if key == current_key:
-            result.append(next((ep for ep in sources
+            # Identity first: the played path may have been rewritten by a
+            # mount/path translation and no longer match any source.
+            by_id = [ep for ep in sources
+                     if media_source_id and _media_source_id(ep) == media_source_id]
+            pool = by_id or sources
+            result.append(next((ep for ep in pool
                                 if paths_equal(ep.get('Path', ''), file_path)
                                 or paths_equal(_media_source_path(ep), file_path)),
-                               sources[0]))
+                               pool[0]))
             continue
         if key in success_map:
             result.append(success_map[key])
             continue
 
-        names = JOIN.join(basename(ep.get('Path', '')).lower() for ep in sources)
-        picked = sources[0]
-        for pattern in patterns:
-            found = pattern.search(names)
-            if not found:
-                continue
-            index = names[:found.start()].count(JOIN)
-            picked = sources[min(index, len(sources) - 1)]
-            break
+        # Match each name on its own: a rule like ".*remux" must not latch
+        # onto the first source through a joined string.
+        picked = next((ep for pattern in patterns for ep in sources
+                       if pattern.search(basename(ep.get('Path', '')).lower())),
+                      sources[0])
         result.append(picked)
     return result
 
@@ -345,7 +389,22 @@ def version_filter(episodes, file_path, media_source_id='', playlist=False,
 
     keys = [episode_key(ep) for ep in episodes]
     if any(key is None for key in keys):
-        return list(episodes)
+        # Unnumbered specials stay put; the numbered episodes still collapse.
+        keyed = [ep for ep, key in zip(episodes, keys) if key is not None]
+        filtered = version_filter(keyed, file_path, media_source_id, playlist,
+                                  version_filter_re, version_prefer,
+                                  version_prefer_enabled)
+        if len(filtered) == len(keyed):
+            return list(episodes)
+        selected = {episode_key(ep): ep for ep in filtered}
+        seen, result = set(), []
+        for ep, key in zip(episodes, keys):
+            if key is None:
+                result.append(ep)
+            elif key not in seen:
+                seen.add(key)
+                result.append(selected.get(key, ep))
+        return result
     seq_keys = dedup_keys(keys)
     if len(seq_keys) == len(episodes):
         return list(episodes)
@@ -355,29 +414,35 @@ def version_filter(episodes, file_path, media_source_id='', playlist=False,
         return list(episodes)
     current_key = episode_key(ep_current)
     curr_count = keys.count(current_key)
-    curr_raw_index = keys.index(current_key)
 
     # Only the current episode is multi-version: collapse and we are done.
+    # Versions need not be adjacent, so filter by key, not by index range.
     if curr_count > 1:
-        trimmed = [ep for i, ep in enumerate(episodes)
-                   if not (curr_raw_index < i < curr_raw_index + curr_count)]
-        trimmed[curr_raw_index] = ep_current
+        trimmed, placed = [], False
+        for ep, key in zip(episodes, keys):
+            if key != current_key:
+                trimmed.append(ep)
+            elif not placed:
+                trimmed.append(ep_current)
+                placed = True
         if len(trimmed) == len(seq_keys):
             return trimmed
 
     cut_keys = seq_keys[seq_keys.index(current_key):]
-    cut_key_set = set(cut_keys)
-    eps_after = [ep for ep in episodes if episode_key(ep) in cut_key_set]
+    eps_after = [ep for ep in episodes if episode_key(ep) in set(cut_keys)]
 
     # Files derived from a raw original (S01E01.mkv -> S01E01 - ver.mkv).
+    # A partial raw selection feeds the merge below instead of truncating
+    # the playlist at the first unclean episode.
+    raw_partial = []
     if curr_count > 1:
-        group = episodes[curr_raw_index:curr_raw_index + curr_count]
+        group = [ep for ep, key in zip(episodes, keys) if key == current_key]
         found = shortest_episode(group)
         if found and found[1] and paths_equal(found[0].get('Path', ''), file_path):
             raw = filter_by_raw_name(episodes)
-            current_index = next((i for i, ep in enumerate(raw) if ep == ep_current), None)
-            if current_index is not None and raw[current_index + 1:]:
-                return raw
+            if _one_per_key(raw, seq_keys):
+                return _in_key_order(raw, seq_keys)
+            raw_partial = raw
 
     # Template pass: works even when no version_filter regex is configured.
     template_partial = []
@@ -388,21 +453,32 @@ def version_filter(episodes, file_path, media_source_id='', playlist=False,
             return matched
         template_partial = matched
 
+    # One selection per key from the partial passes; template wins over raw.
+    partial_by_key = {episode_key(ep): ep for ep in raw_partial}
+    partial_by_key.update({episode_key(ep): ep for ep in template_partial})
+    if partial_by_key:
+        # Gap filling must never swap the playing version for a sibling.
+        partial_by_key[current_key] = ep_current
+    partial = [partial_by_key[key] for key in seq_keys if key in partial_by_key]
+
     ver_re = version_filter_re.strip().strip('|')
+    tokens = extract_filter_tokens(ver_re, file_path) if ver_re else []
+    if tokens is None:
+        # A broken regex behaves like no regex (the caller logs it), so the
+        # template/prefer result is not thrown away.
+        ver_re, tokens = '', []
 
     if not ver_re:
-        success_map = [(episode_key(ep), ep) for ep in template_partial]
         prefer = version_prefer_for_playlist(
-            keys, episodes, success_map, current_key, file_path,
-            version_prefer, version_prefer_enabled)
+            keys, episodes, _success_map(partial), current_key, file_path,
+            version_prefer, version_prefer_enabled,
+            media_source_id=media_source_id)
         if prefer:
-            return _merge_by_key(prefer, template_partial, seq_keys) \
-                if template_partial else prefer
-        if template_partial:
-            # The template matched only part of the season. Fill the gaps with
-            # any source rather than dropping those episodes or repeating the
-            # ones that already collapsed to a single version.
-            return _fill_missing_keys(template_partial, episodes, seq_keys)
+            return _merge_by_key(prefer, partial, seq_keys) if partial else prefer
+        if partial:
+            # Fill the gaps with any source rather than dropping those
+            # episodes or repeating the ones already collapsed.
+            return _fill_missing_keys(partial, episodes, seq_keys)
         return list(episodes)
 
     builtin_kind, builtin_res = _builtin_pass(
@@ -410,44 +486,29 @@ def version_filter(episodes, file_path, media_source_id='', playlist=False,
     if builtin_kind == 'full':
         return builtin_res
 
-    tokens = extract_filter_tokens(ver_re, file_path)
-    if tokens is None:
-        return _fallback(builtin_res, ep_current)
+    ep_data = [ep for ep in episodes
+               if tokens and all(token in ep.get('Path', '').lower()
+                                 for token in tokens)]
+    if _one_per_key(ep_data, seq_keys):
+        return _in_key_order(ep_data, seq_keys)
 
-    if tokens:
-        ep_data = [ep for ep in episodes
-                   if all(token in ep.get('Path', '').lower() for token in tokens)]
-    else:
-        ep_data = []
-
-    if len(ep_data) == len(seq_keys):
-        return ep_data
-
-    success_map = [(episode_key(ep), ep) for ep in ep_data]
-    success_map.extend((episode_key(ep), ep) for ep in template_partial)
     prefer = version_prefer_for_playlist(
-        keys, episodes, success_map, current_key, file_path,
-        version_prefer, version_prefer_enabled)
+        keys, episodes, _success_map(partial, ep_data), current_key, file_path,
+        version_prefer, version_prefer_enabled,
+        media_source_id=media_source_id)
+    seq_res = sequence_from_current(ep_data, ep_current, cut_keys) if ep_data else []
 
-    if not ep_data:
-        if not prefer:
-            best = template_partial if len(template_partial) > len(builtin_res) else builtin_res
-            return _fallback(best, ep_current)
-        seq_res = []
-    else:
-        seq = sequence_from_current(ep_data, ep_current, cut_keys)
-        if not prefer:
-            best = template_partial if len(template_partial) > len(builtin_res) else builtin_res
-            if len(seq) >= 2 and len(seq) > len(best):
-                return seq
-            return _fallback(best, ep_current)
-        seq_res = seq
-
-    if template_partial and len(template_partial) >= len(seq_res) \
-            and len(template_partial) >= len(builtin_res):
-        return _merge_by_key(prefer or [], template_partial, seq_keys)
+    if partial and len(partial) >= len(seq_res) \
+            and len(partial) >= len(builtin_res):
+        return _merge_by_key(prefer, partial, seq_keys) if prefer \
+            else _fill_missing_keys(partial, episodes, seq_keys)
 
     filter_res = seq_res if len(seq_res) > len(builtin_res) else builtin_res
-    if len(filter_res) <= 1:
-        return prefer or filter_res
-    return _merge_prefer(prefer or [], filter_res, seq_keys)
+    if prefer:
+        # Merge by key: prefer fills every gap, so no episode is dropped
+        # or duplicated when the filter result is non-contiguous.
+        return _merge_by_key(prefer, filter_res, seq_keys) \
+            if len(filter_res) > 1 else prefer
+    if len(filter_res) > 1:
+        return _fill_missing_keys(filter_res, episodes, seq_keys)
+    return _fallback(filter_res, ep_current)

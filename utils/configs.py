@@ -28,7 +28,11 @@ raw_stdout.reconfigure(encoding='utf-8-sig', errors='replace')
 
 
 class RotatingLogFile:
-    """Size-based log rotation: ``log.txt``, ``log.txt.1`` … ``log.txt.N``."""
+    """Size-based log rotation: ``log.txt``, ``log.txt.1`` … ``log.txt.N``.
+
+    日志路径永不抛异常：轮转/写入失败只丢这一条（或退回 append 续写），
+    不能杀死打印线程导致日志队列无界增长。
+    """
 
     def __init__(self, path, max_bytes=10 * 1024 * 1024, max_files=5):
         self.path = path
@@ -36,41 +40,74 @@ class RotatingLogFile:
         self.max_files = max_files
         self.written = 0
         self.lock = threading.Lock()
+        self.file = None
         folder = os.path.dirname(path)
-        if folder:
-            os.makedirs(folder, exist_ok=True)
-        self.file = open(path, 'a', encoding='utf-8', errors='replace')
-        self.written = os.path.getsize(path)
+        try:
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            self.written = os.path.getsize(path) if os.path.exists(path) else 0
+        except OSError:
+            pass
+        self._open('a')
+
+    def _open(self, mode):
+        try:
+            self.file = open(self.path, mode, encoding='utf-8', errors='replace')
+        except OSError:
+            self.file = None
+        return self.file is not None
+
+    def _close_file(self):
+        if self.file is not None:
+            try:
+                self.file.close()
+            except (OSError, ValueError):
+                pass
+            self.file = None
 
     def _rotate(self):
-        self.file.close()
-        for index in range(self.max_files - 1, 0, -1):
-            src = self.path if index == 1 else f'{self.path}.{index - 1}'
-            if os.path.exists(src):
-                try:
+        self._close_file()
+        try:
+            for index in range(self.max_files - 1, 0, -1):
+                src = self.path if index == 1 else f'{self.path}.{index - 1}'
+                if os.path.exists(src):
                     os.replace(src, f'{self.path}.{index}')
-                except OSError:
-                    pass
-        self.file = open(self.path, 'w', encoding='utf-8', errors='replace')
+        except OSError:
+            # 轮转失败（如历史文件被占用）就 append 续写当前文件，
+            # 绝不截断丢历史；written 清零相当于再攒一个周期才重试轮转。
+            self._open('a')
+            self.written = 0
+            return
+        if not self._open('w'):
+            self._open('a')
         self.written = 0
 
     def write(self, text):
         with self.lock:
-            if self.written >= self.max_bytes:
-                self._rotate()
-            self.file.write(text)
-            self.file.flush()
-            self.written += len(text.encode('utf-8', errors='replace'))
+            for attempt in range(2):  # 失败时重开 append 再试一次
+                try:
+                    if self.written >= self.max_bytes:
+                        self._rotate()
+                    if self.file is None and not self._open('a'):
+                        return
+                    self.file.write(text)
+                    self.file.flush()
+                    self.written += len(text.encode('utf-8', errors='replace'))
+                    return
+                except (OSError, ValueError):
+                    self._close_file()
 
     def close(self):
         with self.lock:
-            if not self.file.closed:
-                self.file.close()
+            self._close_file()
 
     def flush(self):
         with self.lock:
-            if not self.file.closed:
-                self.file.flush()
+            try:
+                if self.file is not None:
+                    self.file.flush()
+            except (OSError, ValueError):
+                self._close_file()
 
 
 class Stdout:
@@ -87,7 +124,10 @@ class Stdout:
         log = str(*args) + end
         if MyLogger.need_mix:
             log = MyLogger.mix_args_str(log)[0]
-        raw_stdout.write(log)
+        try:
+            raw_stdout.write(log)
+        except (ValueError, OSError):
+            pass
         if self.log_file:
             self.log_file.write(log)
 
@@ -132,7 +172,10 @@ class MyLogger:
         def printer():
             while True:
                 _str, end = MyLogger._log_queue.get()
-                print(_str, end=end)
+                try:
+                    print(_str, end=end)
+                except Exception:
+                    pass  # 打印失败丢一条，不能让线程死掉积压队列
 
         threading.Thread(target=printer, daemon=True).start()
 
@@ -162,13 +205,16 @@ class MyLogger:
 
     @classmethod
     def mix_args_str(cls, *args):
-        names = cls.user_names()
+        # 空串 replace 会在每个字符间插入占位符；过短的串子串替换会误伤
+        # 正常文本（如用户名 "an"），两者都跳过。
+        secrets = [(cls.api_key, '_hide_api_key_'), (cls.netloc, cls.netloc_replace)]
+        secrets += [(name, '_hide_user_') for name in cls.user_names()]
+        secrets = [(s, r) for s, r in secrets if s and len(str(s)) >= 3]
         masked = []
         for value in args:
-            value = str(value).replace(cls.api_key, '_hide_api_key_') \
-                .replace(cls.netloc, cls.netloc_replace)
-            for name in names:
-                value = value.replace(name, '_hide_user_')
+            value = str(value)
+            for secret, replacement in secrets:
+                value = value.replace(str(secret), replacement)
             masked.append(value)
         return masked
 

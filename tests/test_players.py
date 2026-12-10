@@ -6,8 +6,10 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from utils.player_manager import pick_strm_source  # noqa: E402
 from utils.players import (  # noqa: E402
     init_player_instance, is_pre_start_episode, locate_current_index, playlist_add_mpv)
+from utils.python_mpv_jsonipc import MPV  # noqa: E402
 
 
 def episode(item_id, basename, index=None, path='', parent=None):
@@ -77,6 +79,22 @@ class LocateCurrentTest(unittest.TestCase):
         current = {'item_id': '100', 'media_source_id': 'src-720',
                    'file_path': '/m/S01E01.720p.mkv'}
         self.assertEqual(locate_current_index(episodes, current), 1)
+
+    def test_weak_fallback_not_used_when_identity_mismatches(self):
+        # Identity fields are present on both sides and match nothing: the
+        # playing episode is absent, so an index/basename lookalike must not
+        # be marked as the start file.
+        episodes = [episode('101', 'S01E01.mkv', 1, '/m/S01E01.mkv', parent=1),
+                    episode('102', 'S01E02.mkv', 2, '/m/S01E02.mkv', parent=1)]
+        current = {'item_id': '999', 'media_source_id': 'src-999',
+                   'file_path': '/elsewhere/S01E01.mkv', 'basename': 'S01E01.mkv',
+                   'index': 1, 'main_ep_info': {'IndexNumber': 1, 'ParentIndexNumber': 1}}
+        self.assertIsNone(locate_current_index(episodes, current))
+
+    def test_ambiguous_basename_fallback_returns_none(self):
+        episodes = [{'basename': 'S01E01.mkv'}, {'basename': 'S01E01.mkv'}]
+        current = {'basename': 'S01E01.mkv'}
+        self.assertIsNone(locate_current_index(episodes, current))
 
     def test_version_priority_is_media_source_then_path_then_item_id(self):
         # Both siblings share the episode id; in each case a lower-priority
@@ -219,6 +237,56 @@ class PlaylistAddTest(unittest.TestCase):
         self.assertCountEqual(loadfiles, ['/media/1080', '/media/next'])
 
 
+    def test_same_basename_sibling_versions_do_not_overwrite_each_other(self):
+        # Same basename in different directories -> identical media_title.
+        # The playing version keeps the title mpv already reports; its sibling
+        # is disambiguated, and the sibling's loadfile force-media-title must
+        # match its playlist_data key or progress lookup would miss/swap.
+        def version(source_id, directory):
+            return {
+                'item_id': '100', 'media_source_id': source_id, 'index': 1,
+                'basename': 'S01E01.mkv', 'media_title': 'Show | S01E01.mkv',
+                'media_path': f'/{directory}/S01E01.mkv',
+                'file_path': f'/{directory}/S01E01.mkv',
+                'sub_file': None, 'fake_name': directory, 'intro_end': None,
+            }
+
+        sibling = version('src-a', 'ver_a')
+        playing = version('src-b', 'ver_b')
+        other = {
+            'item_id': '101', 'media_source_id': 'src-101', 'index': 2,
+            'basename': 'S01E02.mkv', 'media_title': 'Show | S01E02.mkv',
+            'media_path': '/ver_b/S01E02.mkv', 'file_path': '/ver_b/S01E02.mkv',
+            'sub_file': None, 'fake_name': 'next', 'intro_end': None,
+        }
+        # Stale state from a previous playlist_add_mpv on the same dicts.
+        sibling['is_start_file'] = True
+        sibling['mpv_cmd'] = ['loadfile', '/stale']
+        data = {
+            'item_id': '100', 'media_source_id': 'src-b',
+            'basename': 'S01E01.mkv', 'file_path': '/ver_b/S01E01.mkv',
+            'mount_disk_mode': False, 'sub_file': '', 'gui_without_confirm': None,
+        }
+        mpv = _FakeMpv()
+        playlist_data = playlist_add_mpv(mpv, data, eps_data=[sibling, playing, other])
+        self.assertTrue(mpv.done.wait(2))
+
+        self.assertEqual(list(playlist_data.values()), [sibling, playing, other])
+        self.assertTrue(playing.get('is_start_file'))
+        self.assertFalse(sibling.get('is_start_file'))
+        self.assertEqual(playlist_data['Show | S01E01.mkv'], playing)
+        sibling_key = next(k for k, ep in playlist_data.items() if ep is sibling)
+        self.assertNotEqual(sibling_key, 'Show | S01E01.mkv')
+        self.assertIn('ver_a', sibling_key)
+
+        loadfiles = {cmd[1]: cmd for cmd in mpv.commands if cmd[0] == 'loadfile'}
+        self.assertNotIn('/ver_b/S01E01.mkv', loadfiles)
+        options = loadfiles['/ver_a/S01E01.mkv'][-1]
+        self.assertEqual(options, {'force-media-title': sibling_key,
+                                   'osd-playing-msg': sibling_key, 'start': '0'})
+        self.assertEqual(sibling['mpv_cmd'][1], '/ver_a/S01E01.mkv')
+
+
 class InitPlayerTest(unittest.TestCase):
     def test_retries_with_backoff_instead_of_fixed_one_second(self):
         calls = []
@@ -233,6 +301,67 @@ class InitPlayerTest(unittest.TestCase):
         self.assertEqual(init_player_instance(flaky), 'connected')
         self.assertLess(time.monotonic() - started, 1.0)
         self.assertEqual(len(calls), 3)
+
+    def test_fast_failures_stop_at_deadline(self):
+        calls = []
+
+        def always_fail():
+            calls.append(1)
+            raise ConnectionError('not ready')
+
+        started = time.monotonic()
+        self.assertIsNone(init_player_instance(always_fail, timeout=0.35))
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0)
+        self.assertGreaterEqual(len(calls), 2)
+
+    def test_slow_attempt_with_inner_retry_is_not_amplified(self):
+        # Constructors with their own inner retry (Windows pipe, MPC) block
+        # for seconds per call; retrying them would multiply the total wait.
+        calls = []
+
+        def slow_fail():
+            calls.append(1)
+            time.sleep(1.05)
+            raise ConnectionError('not ready')
+
+        started = time.monotonic()
+        self.assertIsNone(init_player_instance(slow_fail, timeout=6))
+        self.assertEqual(len(calls), 1)
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    @unittest.skipIf(os.name == 'nt', 'unix socket path')
+    def test_failed_mpv_init_does_not_leak_threads(self):
+        before = threading.active_count()
+        with self.assertRaises(Exception):
+            MPV(start_mpv=False, ipc_socket='/tmp/etlp-no-such-socket-xyz')
+        deadline = time.monotonic() + 2
+        while threading.active_count() > before and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertLessEqual(threading.active_count(), before)
+
+
+class PickStrmSourceTest(unittest.TestCase):
+    def test_current_version_with_runtime_wins(self):
+        sources = [{'Id': 'a', 'RunTimeTicks': 10}, {'Id': 'b', 'RunTimeTicks': 20}]
+        source, borrowed = pick_strm_source(sources, 'b')
+        self.assertEqual(source['Id'], 'b')
+        self.assertFalse(borrowed)
+
+    def test_current_version_without_runtime_borrows_duration_only(self):
+        sources = [{'Id': 'a', 'RunTimeTicks': 10}, {'Id': 'b'}]
+        source, borrowed = pick_strm_source(sources, 'b')
+        self.assertEqual(source['Id'], 'a')
+        self.assertTrue(borrowed)
+
+    def test_unknown_current_version_uses_first_timed_source(self):
+        sources = [{'Id': 'a', 'RunTimeTicks': 10}]
+        source, borrowed = pick_strm_source(sources, 'gone')
+        self.assertEqual(source['Id'], 'a')
+        self.assertFalse(borrowed)
+
+    def test_no_timed_source(self):
+        self.assertEqual(pick_strm_source([{'Id': 'a'}], 'a'), (None, False))
 
 
 if __name__ == '__main__':

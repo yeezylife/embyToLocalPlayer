@@ -29,10 +29,18 @@ logger = MyLogger()
 # request, which dominates the latency of the many small JSON calls made while
 # starting playback. Each idle connection is owned by one request at a time;
 # stale entries are dropped on borrow and a failed keep-alive is retried once
-# with a fresh connection.
+# with a fresh connection (idempotent methods only, see _pooled_request).
 _HTTP_POOL_IDLE_SEC = 90
-_HTTP_POOL_MAX_IDLE = 4
+_HTTP_POOL_MAX_IDLE = 4        # per host
+_HTTP_POOL_MAX_TOTAL = 32      # idle connections across all hosts
+_HTTP_POOL_MAX_LIFE_SEC = 600  # recycle even busy connections (IP/cert changes)
+_HTTP_POOL_REUSE_MAX_BODY = 1024 * 1024  # larger bodies are read but not pooled
 _HTTP_POOL_SWEEP_SEC = 30
+_IDEMPOTENT_METHODS = frozenset(('GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS', 'TRACE'))
+_TRANSIENT_STATUSES = frozenset((429, 502, 503, 504))
+# 请求头中携带凭据的部分，跨主机/降级重定向时必须剥离。
+_SENSITIVE_HEADERS = frozenset(
+    ('authorization', 'x-emby-token', 'x-emby-authorization', 'cookie', 'host'))
 _HTTP_POOL_LAST_SWEEP = 0.0
 _http_pool = {}
 _http_pool_lock = threading.Lock()
@@ -103,7 +111,10 @@ def tg_notify(msg, silence=False):
 
 
 def safe_url(url):
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:  # 畸形 URL 交给 urllib 路径报错，不在这里崩
+        return url
     quoted_path = urllib.parse.quote(parts.path, safe="/%")
     return urllib.parse.urlunsplit((
         parts.scheme,
@@ -114,33 +125,56 @@ def safe_url(url):
     ))
 
 
+# 明确列出局域网段，不用 is_private（它还包含文档段/基准段等公网地址）。
+_BYPASS_NETWORKS = tuple(ipaddress.ip_network(net) for net in (
+    '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
+    '169.254.0.0/16', '::1/128', 'fe80::/10', 'fc00::/7'))
+
+
 def _is_bypass_host(url):
     """Loopback, LAN, link-local and Plex-direct hosts never use a proxy."""
-    parts = urllib.parse.urlsplit(url)
-    host = parts.hostname or ''
-    if host in ('localhost', '::1') or 'plex.direct' in url:
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or '').rstrip('.')
+    except ValueError:
+        return False
+    if not host:
+        return False
+    # localhost、mDNS（.local）、无点主机名（nas、emby）与 Plex 直连域名。
+    if host == 'localhost' or host.endswith(('.localhost', '.local', '.plex.direct')) \
+            or host == 'plex.direct' or ('.' not in host and ':' not in host):
         return True
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return ip.is_loopback or ip.is_private or ip.is_link_local
+    return any(ip.version == net.version and ip in net for net in _BYPASS_NETWORKS)
 
 
 def _pool_key(url):
-    """``(scheme, host, port)`` for poolable URLs, else ``None``."""
-    parts = urllib.parse.urlsplit(url)
-    scheme = parts.scheme.lower()
-    if scheme not in ('http', 'https') or not parts.hostname or parts.username:
+    """``(scheme, host, port)`` for poolable URLs, else ``None``.
+
+    Anything the pool cannot reproduce faithfully (userinfo, IPv6, a
+    malformed port or an unencodable host) returns ``None`` so the caller
+    falls back to urllib instead of raising or silently dropping parts.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        scheme = parts.scheme.lower()
+        host = parts.hostname
+        if scheme not in ('http', 'https') or not host \
+                or parts.username is not None or parts.password is not None:
+            return None
+        if ':' in host or any(c.isspace() for c in host):
+            return None  # IPv6: let urllib keep the Host header correct
+        port = parts.port or (443 if scheme == 'https' else 80)
+        host = host.encode('idna').decode('ascii')
+    except (ValueError, UnicodeError):
         return None
-    if ':' in parts.hostname:  # IPv6: let urllib keep the Host header correct
-        return None
-    return scheme, parts.hostname, parts.port or (443 if scheme == 'https' else 80)
+    return scheme, host, port
 
 
 def _new_http_connection(key, timeout):
-    scheme, host, port = key
-    host = host.encode('idna').decode('ascii')
+    scheme, host, port = key  # host 已在 _pool_key 里转成 IDNA
     if scheme == 'https':
         return http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl_context)
     return http.client.HTTPConnection(host, port, timeout=timeout)
@@ -154,8 +188,14 @@ def _close_connections(connections):
             pass
 
 
+def _pool_entry_alive(entry, now):
+    conn, stamp, born = entry
+    return conn.sock is not None and now - stamp <= _HTTP_POOL_IDLE_SEC \
+        and now - born <= _HTTP_POOL_MAX_LIFE_SEC
+
+
 def _sweep_http_pool(now):
-    """Drop idle sockets that outlived their TTL and empty pool buckets."""
+    """Drop idle sockets that outlived their TTL/lifetime and empty buckets."""
     global _HTTP_POOL_LAST_SWEEP
     if now - _HTTP_POOL_LAST_SWEEP < _HTTP_POOL_SWEEP_SEC:
         return
@@ -164,11 +204,11 @@ def _sweep_http_pool(now):
     with _http_pool_lock:
         for key in list(_http_pool):
             alive = []
-            for conn, stamp in _http_pool[key]:
-                if now - stamp <= _HTTP_POOL_IDLE_SEC and conn.sock is not None:
-                    alive.append((conn, stamp))
+            for entry in _http_pool[key]:
+                if _pool_entry_alive(entry, now):
+                    alive.append(entry)
                 else:
-                    expired.append(conn)
+                    expired.append(entry[0])
             if alive:
                 _http_pool[key] = alive
             else:
@@ -180,34 +220,40 @@ def _drop_idle_connections(key):
     """Discard all idle sockets for `key` (e.g. after a server restart)."""
     with _http_pool_lock:
         idle = _http_pool.pop(key, [])
-    _close_connections(conn for conn, _ in idle)
+    _close_connections(entry[0] for entry in idle)
 
 
 def _take_http_connection(key, timeout):
+    """Return ``(connection, reused, born_at)`` for `key`."""
     now = time.monotonic()
     _sweep_http_pool(now)
+    expired = []
     with _http_pool_lock:
         idle = _http_pool.get(key)
         while idle:
-            conn, stamp = idle.pop()
-            if now - stamp <= _HTTP_POOL_IDLE_SEC and conn.sock is not None:
+            entry = idle.pop()
+            if _pool_entry_alive(entry, now):
+                conn = entry[0]
                 conn.timeout = timeout
                 try:
                     conn.sock.settimeout(timeout)
                 except OSError:
                     pass
-                return conn
-            conn.close()
-    return _new_http_connection(key, timeout)
+                return conn, True, entry[2]
+            expired.append(entry[0])
+    _close_connections(expired)
+    return _new_http_connection(key, timeout), False, now
 
 
-def _return_http_connection(key, conn):
+def _return_http_connection(key, conn, born):
     now = time.monotonic()
     _sweep_http_pool(now)
     with _http_pool_lock:
         idle = _http_pool.setdefault(key, [])
-        if len(idle) < _HTTP_POOL_MAX_IDLE:
-            idle.append((conn, now))
+        total = sum(len(bucket) for bucket in _http_pool.values())
+        if len(idle) < _HTTP_POOL_MAX_IDLE and total < _HTTP_POOL_MAX_TOTAL \
+                and now - born <= _HTTP_POOL_MAX_LIFE_SEC:
+            idle.append((conn, now, born))
             return
     conn.close()
 
@@ -222,7 +268,7 @@ def close_http_pool():
         logger.debug('http pool lock busy, skip close')
         return
     try:
-        idle = [conn for bucket in _http_pool.values() for conn, _ in bucket]
+        idle = [entry[0] for bucket in _http_pool.values() for entry in bucket]
         _http_pool.clear()
     finally:
         _http_pool_lock.release()
@@ -252,12 +298,51 @@ def _request_target(url):
     return target
 
 
-def _pooled_request(url, method, body, headers, timeout, retry, silence=False):
+def _retry_delay(response_headers, attempt):
+    """退避秒数：优先 Retry-After（数字形式，上限 5 秒），否则指数退避。"""
+    try:
+        return min(max(float(response_headers.get('Retry-After')), 0), 5)
+    except (TypeError, ValueError, AttributeError):
+        return min(0.1 * 2 ** (attempt - 1), 1.0)
+
+
+def _origin(url):
+    try:
+        parts = urllib.parse.urlsplit(url)
+        scheme = parts.scheme.lower()
+        if not parts.hostname:
+            return None
+        return scheme, parts.hostname, parts.port or (443 if scheme == 'https' else 80)
+    except ValueError:
+        return None
+
+
+def _headers_for_redirect(old_url, new_url, headers):
+    """同主机且不降级时原样保留；跨主机/https→http 时剥离凭据头。"""
+    old, new = _origin(old_url), _origin(new_url)
+    downgrade = old and new and old[0] == 'https' and new[0] == 'http'
+    # 同主机同端口，或 http:80 -> https:443 的默认端口升级，视为同一服务。
+    same_service = old and new and old[1] == new[1] and (
+        old[2] == new[2] or (old[0], old[2], new[0], new[2]) == ('http', 80, 'https', 443))
+    if same_service and not downgrade:
+        return headers
+    return {k: v for k, v in headers.items() if k.lower() not in _SENSITIVE_HEADERS}
+
+
+def _pooled_request(url, method, body, headers, timeout, retry, silence=False, need_body=True):
     """Perform one request over a pooled keep-alive connection.
 
-    Redirects are followed like ``urllib`` (301/302/303 switch to GET, 307/308
-    preserve method and body).  Transport failures are retried ``retry`` times;
-    a stale keep-alive connection is retried once without counting an attempt.
+    异常契约：HTTP 状态错误（含重试耗尽的瞬时错误）抛 ``HTTPError``，
+    传输失败抛 ``ConnectionError``/``TimeoutError``。
+
+    重定向对齐 urllib：301/302/303 仅 GET/HEAD 保持方法、POST 转 GET，
+    其余方法抛 ``HTTPError``；上限 10 次。307/308 是有意偏离 urllib
+    （它直接报错），按 HTTP 语义保留方法与 body 跟随，但跨主机/降级时
+    剥离凭据头。
+
+    瞬时状态 429/502/503/504 在 ``retry`` 预算内退避重试：429 表示请求
+    未被处理，所有方法可重试；502/503/504 可能已转发到后端，仅幂等
+    方法重试，避免重复提交。stale 连接的免费重试同样仅限幂等方法。
     """
     redirects = 0
     while True:
@@ -269,7 +354,7 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False):
         stale_retry = True
         while attempts < retry:
             attempts += 1
-            conn = _take_http_connection(key, timeout)
+            conn, reused, born = _take_http_connection(key, timeout)
             try:
                 send_headers = headers
                 if body is None and method in ('POST', 'PUT', 'PATCH') \
@@ -277,45 +362,68 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False):
                     send_headers = {**headers, 'Content-Length': '0'}
                 conn.request(method, target, body=body, headers=send_headers)
                 response = conn.getresponse()
-                data = response.read()
                 status, reason, response_headers = response.status, response.reason, response.msg
-                reusable = not response.will_close and method != 'HEAD'
+                # 只为复用连接而读 body 不划算：不需要 body、或 body 过大时
+                # 直接关连接；101 已升级协议，同样不能回池。
+                length = response.length
+                consume = status != 101 and (
+                    need_body or (length is not None and length <= _HTTP_POOL_REUSE_MAX_BODY))
+                data = response.read() if consume else b''
+                reusable = consume and not response.will_close and method != 'HEAD' \
+                    and len(data) <= _HTTP_POOL_REUSE_MAX_BODY \
+                    and (length is None or length <= _HTTP_POOL_REUSE_MAX_BODY)
                 if reusable:
-                    _return_http_connection(key, conn)
+                    _return_http_connection(key, conn, born)
                 else:
                     conn.close()
-                break
             except socket.timeout:
                 conn.close()
                 logger.error(f'urllib timeout {attempts=} {url=}', silence=silence)
                 if attempts >= retry:
                     raise TimeoutError(f'{attempts=} {url=}') from None
+                continue
             except (http.client.RemoteDisconnected, BrokenPipeError) as e:
                 conn.close()
                 _drop_idle_connections(key)  # server may have restarted
-                if stale_retry:  # the pooled socket was closed by the server
+                # 只有复用的连接才可能是“空闲时被服务器关闭、请求没送达”；
+                # 新鲜连接断开无法区分请求是否已处理，正常计数。
+                if stale_retry and reused and method in _IDEMPOTENT_METHODS:
                     stale_retry = False
                     attempts -= 1
                     continue
                 logger.error(f'urllib {attempts=} {url}\n{str(e)[:100]}', silence=silence)
                 if attempts >= retry:
                     raise ConnectionError(f'{attempts=} {url} \n{str(e)[:100]}') from None
+                continue
             except (OSError, http.client.HTTPException) as e:
                 conn.close()
                 logger.error(f'urllib {attempts=} {url}\n{str(e)[:100]}', silence=silence)
                 if attempts >= retry:
                     raise ConnectionError(f'{attempts=} {url} \n{str(e)[:100]}') from None
+                continue
+            if status in _TRANSIENT_STATUSES and attempts < retry \
+                    and (status == 429 or method in _IDEMPOTENT_METHODS):
+                logger.error(f'urllib {status=} {attempts=} {url=}', silence=silence)
+                time.sleep(_retry_delay(response_headers, attempts))
+                continue
+            break
         else:
             raise ConnectionError(f'{retry=} {url=}')
 
         if status in (301, 302, 303, 307, 308):
             location = response_headers.get('Location')
             if location:
+                if status in (301, 302, 303) and method not in ('GET', 'HEAD', 'POST'):
+                    # 对齐 urllib：PUT/DELETE/PATCH 的 301/302/303 不跟随。
+                    raise urllib.error.HTTPError(url, status, reason, response_headers,
+                                                 io.BytesIO(data))
                 redirects += 1
-                if redirects > 5:
+                if redirects > 10:
                     raise ConnectionError(f'too many redirects: {url}')
-                url = safe_url(urllib.parse.urljoin(url, location))
-                if status in (301, 302, 303) and method != 'HEAD':
+                new_url = safe_url(urllib.parse.urljoin(url, location))
+                headers = _headers_for_redirect(url, new_url, headers)
+                url = new_url
+                if status in (301, 302, 303) and method == 'POST':
                     method, body = 'GET', None
                     headers = {k: v for k, v in headers.items()
                                if k.lower() not in ('content-type', 'content-length', 'transfer-encoding')}
@@ -361,7 +469,7 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
             request_method = 'POST'
         try:
             data = _pooled_request(host, request_method, _json, dict(req.header_items()),
-                                   timeout, retry, silence)
+                                   timeout, retry, silence, need_body=bool(decode or get_json))
         except _NotPoolable as e:
             # A redirect left the poolable subset (IPv6/userinfo/other scheme);
             # hand the pending request to urllib instead of replaying this one.

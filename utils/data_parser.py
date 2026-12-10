@@ -619,32 +619,17 @@ def list_episodes(data: dict):
             logger.error(f'disable playlist, Path miss')
             return [fill_data_type_provider_ids()]
 
-    def has_legacy_shape(episodes_data):
-        """One item per version (duplicate SxxExx keys) vs one collapsed item."""
-        seen = set()
-        for ep in episodes_data:
-            index = ep.get('IndexNumber')
-            if index is None:
-                continue
-            key = (ep.get('ParentIndexNumber'), index)
-            if key in seen:
-                return True
-            seen.add(key)
-        return False
-
     def fill_miss_eps_item(episodes_data):
         if playlist_info:
             return episodes_data
-        if data['server'] == 'emby':
-            # 旧版 Emby 每集每个版本一个条目；新版会把所有版本塞进同一集的
-            # MediaSources。仅对后者扁平化，避免管理员账号下重复入列。
-            if has_legacy_shape(episodes_data):
-                return episodes_data
-        elif main_ep_info.get('CanDelete') \
-                or match_version_range(data['server_version'], '0-4.8.99'):
-            # Jellyfin 没有 version_filter 兜底，保持旧的 CanDelete/版本判定：
-            # 管理员本就能看到全部条目，4.9 以下也不缺多版本条目，都无需扁平化。
-            # 上界写 4.8.99 而不是 4.8：版本比较会补零，'0-4.8' 不含 4.8.x。
+        # Emby 旧版每集每个版本一个条目，新版把所有版本塞进同一集的
+        # MediaSources，同一季还可能两种形态混合：逐集扁平化并按 ItemId
+        # 去重，旧形态条目与展开的 alternate 不会重复入列。
+        # Jellyfin 没有 version_filter 兜底，保持旧的 CanDelete/版本判定：
+        # 管理员本就能看到全部条目，4.9 以下也不缺多版本条目，都无需扁平化。
+        # 上界写 4.8.99 而不是 4.8：版本比较会补零，'0-4.8' 不含 4.8.x。
+        if data['server'] != 'emby' and (main_ep_info.get('CanDelete')
+                or match_version_range(data['server_version'], '0-4.8.99')):
             return episodes_data
 
         id_set = set()
@@ -664,19 +649,24 @@ def list_episodes(data: dict):
                 continue
             base_path = ep.get('Path', '')
             base_tag = df_so.get('Name', '')
-            if not base_tag or base_tag not in base_path:
-                continue
-            path_prefix, path_suffix = base_path.rsplit(base_tag, 1)
+            # 只有远程源需要靠 base_tag 拼路径；本地 alternate 直接用
+            # 自己的 Path，不能因默认源改名被整批跳过。
+            path_parts = base_path.rsplit(base_tag, 1) \
+                if base_tag and base_tag in base_path else None
             for so in ep_so[1:]:
                 so_id = so.get('ItemId')
                 if not so_id or so_id in id_set:
                     continue
-                new_item = ep.copy()
                 if so.get('IsRemote'):
-                    new_path = f'{path_prefix}{so.get("Name", "")}{path_suffix}'
-                    new_item['Path'] = new_path
+                    if not path_parts:
+                        continue
+                    new_path = f'{path_parts[0]}{so.get("Name", "")}{path_parts[1]}'
                 else:
-                    new_item['Path'] = so.get('Path', '')
+                    new_path = so.get('Path', '')
+                    if not new_path:
+                        continue
+                new_item = ep.copy()
+                new_item['Path'] = new_path
                 new_item['MediaSources'] = [so]
                 new_item['Id'] = so_id
                 new_item['Size'] = so.get('Size', 0)
@@ -697,19 +687,26 @@ def list_episodes(data: dict):
     episodes = fill_miss_eps_item(episodes)
     episodes = strm_file_name_sync(data['file_path'], episodes)
     if data['server'] == 'emby':
+        version_filter_re = configs.raw.get('playlist', 'version_filter', fallback='')
+        try:
+            re.compile(version_filter_re.strip().strip('|'))
+        except re.error as e:
+            # version_filter 是纯函数不打日志，配置错误在这里提醒；
+            # 传空串让它按未配置走模板 + version_prefer。
+            logger.error(f'invalid [playlist] version_filter regex: {e}')
+            version_filter_re = ''
         episodes = version_filter(
             episodes,
             file_path=data['file_path'],
             media_source_id=data['media_source_id'],
             playlist=bool(playlist_info),
-            version_filter_re=configs.raw.get('playlist', 'version_filter', fallback=''),
+            version_filter_re=version_filter_re,
             version_prefer=configs.ini_str_split('dev', 'version_prefer'),
             version_prefer_enabled=configs.raw.getboolean(
                 'dev', 'version_prefer_for_playlist', fallback=True),
         )
-    if not playlist_info:  # 保留随机播放列表的原始顺序
-        episodes.sort(key=lambda ep: (ep.get('ParentIndexNumber') or 0,
-                                      ep.get('IndexNumber') or 0))
+    # 不再按季/集号重排：保留服务器原始顺序，S0 特典穿插混播不被挪到最前，
+    # 字符串集号也不会让排序崩溃。version_filter 的输出同样保持该顺序。
     episodes = [parse_item(i, o) for (o, i) in enumerate(episodes)]
 
     if title_intro_map_fail:

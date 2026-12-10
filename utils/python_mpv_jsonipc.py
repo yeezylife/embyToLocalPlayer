@@ -54,8 +54,9 @@ class WindowsSocket(threading.Thread):
         self.quit_callback = quit_callback
 
         access = _winapi.GENERIC_READ | _winapi.GENERIC_WRITE
-        limit = 5 # Connection may fail at first. Try 5 times.
-        for _ in range(limit):
+        # Connection may fail at first. Poll for the same ~5 seconds as before,
+        # but more often, so a pipe that appears early is connected to early.
+        for _ in range(20):
             try:
                 pipe_handle = _winapi.CreateFile(
                     ipc_socket, access, 0, _winapi.NULL, _winapi.OPEN_EXISTING,
@@ -63,7 +64,7 @@ class WindowsSocket(threading.Thread):
                     )
                 break
             except OSError:
-                time.sleep(1)
+                time.sleep(0.25)
         else:
             raise MPVError("Cannot connect to pipe.")
         self.socket = PipeConnection(pipe_handle)
@@ -138,7 +139,11 @@ class UnixSocket(threading.Thread):
         self.callback = callback
         self.quit_callback = quit_callback
         self.socket = socket.socket(socket.AF_UNIX)
-        self.socket.connect(self.ipc_socket)
+        try:
+            self.socket.connect(self.ipc_socket)
+        except Exception:
+            self.socket.close()
+            raise
 
         if self.callback is None:
             self.callback = lambda data: None
@@ -297,19 +302,21 @@ class MPVInter:
     def event_callback(self, data):
         """Internal callback for recieving events from MPV."""
         if "request_id" in data:
-            self.cid_result[data["request_id"]] = data
-            self.cid_wait[data["request_id"]].set()
+            # A reply arriving after its command timed out has no waiter left.
+            if data["request_id"] in self.cid_wait:
+                self.cid_result[data["request_id"]] = data
+                self.cid_wait[data["request_id"]].set()
         elif "event" in data:
             self.callback(data["event"], data)
     
-    def command(self, command, *args):
+    def command(self, command, *args, timeout=TIMEOUT):
         """
         Issue a command to MPV. Will block until completed or timeout is reached.
-        
+
         *command* is the name of the MPV command
 
         All further arguments are forwarded to the MPV command.
-        Throws TimeoutError if timeout of 120 seconds is reached.
+        Throws TimeoutError if *timeout* seconds (default 120) is reached.
         """
         self.rid_lock.acquire()
         command_id = self.command_id
@@ -327,7 +334,7 @@ class MPVInter:
         finally:
             self.socket_lock.release()
 
-        has_event = event.wait(timeout=TIMEOUT)
+        has_event = event.wait(timeout=timeout)
         if has_event:
             data = self.cid_result[command_id]
             del self.cid_result[command_id]
@@ -339,6 +346,8 @@ class MPVInter:
             else:
                 return data.get("data")
         else:
+            self.cid_wait.pop(command_id, None)
+            self.cid_result.pop(command_id, None)
             raise TimeoutError("No response from MPV.")
 
 class EventHandler(threading.Thread):
@@ -361,7 +370,8 @@ class EventHandler(threading.Thread):
     def stop(self, join=True):
         """Terminate the thread."""
         self.queue.put("quit")
-        self.join(join)
+        if join and self.ident is not None:
+            self.join()
 
     def run(self):
         """Process socket events. Do not run this directly. Use *start*."""
@@ -405,8 +415,9 @@ class MPV:
         self.mpv_process = None
         self.mpv_inter = None
         self.quit_callback = quit_callback
+        # Started at the end of __init__: a failed connection must not leak
+        # this thread, and tasks queued before start are still processed.
         self.event_handler = EventHandler()
-        self.event_handler.start()
         if ipc_socket is None:
             rand_file = "mpv{0}".format(random.randint(0, 2**48))
             if os.name == "nt":
@@ -426,13 +437,25 @@ class MPV:
             else:
                 raise MPVError("MPV process retry limit reached.")
 
-        self.mpv_inter = MPVInter(ipc_socket, self._callback, self._quit_callback)
-        self.properties = set(x.replace("-", "_") for x in self.command("get_property", "property-list"))
         try:
-            command_list = [x["name"] for x in self.command("get_property", "command-list")]
-        except MPVError:
-            log.warning("Using fallback command list.")
-            command_list = FALLBACK_COMMAND_LIST
+            self.mpv_inter = MPVInter(ipc_socket, self._callback, self._quit_callback)
+            # Bounded: a socket that connects but never answers must fail the
+            # connection attempt, not block it for the 120s command timeout.
+            self.properties = set(x.replace("-", "_") for x in
+                                  self.command("get_property", "property-list", timeout=5))
+            try:
+                command_list = [x["name"] for x in self.command("get_property", "command-list", timeout=5)]
+            except MPVError:
+                log.warning("Using fallback command list.")
+                command_list = FALLBACK_COMMAND_LIST
+        except Exception:
+            # The caller only sees the exception, never an object it could
+            # terminate, so clean up the socket/process threads here.
+            try:
+                self.terminate()
+            except Exception:
+                pass
+            raise
         for command in command_list:
             object.__setattr__(self, command.replace("-", "_"), self._get_wrapper(command))
 
@@ -443,7 +466,7 @@ class MPV:
         self.observer_lock = threading.Lock()
         self.keybind_id = 1
         self.keybind_lock = threading.Lock()
-        
+
         if log_handler is not None and loglevel is not None:
             self.command("request_log_messages", loglevel)
             @self.on_event("log-message")
@@ -460,6 +483,8 @@ class MPV:
             args = data["args"]
             if len(args) == 2 and args[0] == "custom-bind":
                 self.event_handler.put_task(self.key_bindings[args[1]])
+
+        self.event_handler.start()
 
     def _quit_callback(self):
         """
@@ -595,7 +620,7 @@ class MPV:
         return wrapper
 
     def _callback(self, event, data):
-        if event in self.event_bindings:
+        if event in self.event_bindings and getattr(self, "event_handler", None):
             for callback in self.event_bindings[event]:
                 self.event_handler.put_task(callback, data)
 
@@ -607,14 +632,22 @@ class MPV:
         self.terminate()
 
     def terminate(self, join=True):
-        """Terminate the connection to MPV and process (if *start_mpv* is used)."""
-        if self.mpv_process:
-            self.mpv_process.stop()
-        if self.mpv_inter:
-            self.mpv_inter.stop(join)
-        self.event_handler.stop(join)
+        """Terminate the connection to MPV and process (if *start_mpv* is used).
 
-    def command(self, command, *args):
+        Idempotent and safe on a partially constructed instance, so ``__del__``
+        after a failed ``__init__`` does not raise or stop anything twice.
+        """
+        if getattr(self, "mpv_process", None):
+            self.mpv_process.stop()
+            self.mpv_process = None
+        if getattr(self, "mpv_inter", None):
+            self.mpv_inter.stop(join)
+            self.mpv_inter = None
+        if getattr(self, "event_handler", None):
+            self.event_handler.stop(join)
+            self.event_handler = None
+
+    def command(self, command, *args, timeout=TIMEOUT):
         """
         Send a command to MPV. All commands are bound to the class by default,
         except JSON IPC specific commands. This may also be useful to retain
@@ -624,7 +657,7 @@ class MPV:
 
         All further arguments are forwarded to the MPV command. 
         """
-        return self.mpv_inter.command(command, *args)
+        return self.mpv_inter.command(command, *args, timeout=timeout)
 
     def __getattr__(self, name):
         if name in self.properties:
