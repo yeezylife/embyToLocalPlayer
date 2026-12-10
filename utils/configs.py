@@ -27,6 +27,50 @@ raw_stdout = sys.stdout
 raw_stdout.reconfigure(encoding='utf-8-sig', errors='replace')
 
 
+class RotatingLogFile:
+    """Size-based log rotation: ``log.txt``, ``log.txt.1`` … ``log.txt.N``."""
+
+    def __init__(self, path, max_bytes=10 * 1024 * 1024, max_files=5):
+        self.path = path
+        self.max_bytes = max_bytes
+        self.max_files = max_files
+        self.written = 0
+        self.lock = threading.Lock()
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        self.file = open(path, 'a', encoding='utf-8', errors='replace')
+        self.written = os.path.getsize(path)
+
+    def _rotate(self):
+        self.file.close()
+        for index in range(self.max_files - 1, 0, -1):
+            src = self.path if index == 1 else f'{self.path}.{index - 1}'
+            if os.path.exists(src):
+                try:
+                    os.replace(src, f'{self.path}.{index}')
+                except OSError:
+                    pass
+        self.file = open(self.path, 'w', encoding='utf-8', errors='replace')
+        self.written = 0
+
+    def write(self, text):
+        with self.lock:
+            if self.written >= self.max_bytes:
+                self._rotate()
+            self.file.write(text)
+            self.file.flush()
+            self.written += len(text.encode('utf-8', errors='replace'))
+
+    def close(self):
+        with self.lock:
+            if not self.file.closed:
+                self.file.close()
+
+    def flush(self):
+        pass
+
+
 class Stdout:
 
     def __init__(self):
@@ -35,10 +79,7 @@ class Stdout:
             if self.log_file.startswith('./'):
                 cwd = os.path.dirname(os.path.dirname(__file__))
                 self.log_file = os.path.join(cwd, self.log_file.split('./', 1)[1])
-            mode = 'a' if os.path.exists(self.log_file) and os.path.getsize(self.log_file) < 10 * 1024000 else 'w'
-            if not os.path.exists(self.log_file):
-                os.makedirs(os.path.dirname(self.log_file), exist_ok=True)
-            self.log_file = open(self.log_file, mode, encoding='utf-8')
+            self.log_file = RotatingLogFile(self.log_file)
 
     def write(self, *args, end=''):
         log = str(*args) + end
@@ -47,7 +88,6 @@ class Stdout:
         raw_stdout.write(log)
         if self.log_file:
             self.log_file.write(log)
-            self.log_file.flush()
 
     def flush(self):
         pass
@@ -74,6 +114,7 @@ class MyLogger:
     netloc = '_mix_netloc_'
     netloc_replace = '_mix_netloc_'
     user_name = getpass.getuser()
+    _user_names_cache = (None, ())
     _log_queue = queue.SimpleQueue()
 
     def __init__(self):
@@ -95,16 +136,41 @@ class MyLogger:
         new = host[:len(host) // 2] + '_mix_host_' + port
         return new
 
-    @staticmethod
-    def mix_args_str(*args):
-        return [str(i).replace(MyLogger.api_key, '_hide_api_key_')
-                .replace(MyLogger.netloc, MyLogger.netloc_replace)
-                .replace(MyLogger.user_name, '_hide_user_')
-                for i in args]
+    @classmethod
+    def user_names(cls):
+        """OS user plus configured Bangumi/Trakt account names to redact."""
+        raw = getattr(globals().get('configs'), 'raw', None)
+        if raw is cls._user_names_cache[0]:
+            return cls._user_names_cache[1]
+        names = [cls.user_name] if cls.user_name else []
+        for section, option in (('bangumi', 'username'), ('trakt', 'user_name')):
+            try:
+                value = raw.get(section, option, fallback='').strip() if raw else ''
+            except Exception:
+                value = ''
+            if value and value not in names:
+                names.append(value)
+        cls._user_names_cache = (raw, tuple(names))
+        return cls._user_names_cache[1]
+
+    @classmethod
+    def mix_args_str(cls, *args):
+        names = cls.user_names()
+        masked = []
+        for value in args:
+            value = str(value).replace(cls.api_key, '_hide_api_key_') \
+                .replace(cls.netloc, cls.netloc_replace)
+            for name in names:
+                value = value.replace(name, '_hide_user_')
+            masked.append(value)
+        return masked
+
     @staticmethod
     def log(*args, end=None, silence=False):
         if silence:
             return
+        if MyLogger.need_mix:
+            args = MyLogger.mix_args_str(*args)
         t = f"[{datetime.datetime.now().strftime('%m-%d %H:%M:%S.%f')[:16]}] "
         args = ' '.join(str(i) for i in args)
         MyLogger._log_queue.put((t + args, end))
@@ -123,8 +189,6 @@ class MyLogger:
         self._log(*args, level=10, end=end, silence=silence)
 
     def info(self, *args, end=None, silence=False):
-        if not silence and MyLogger.need_mix:
-            args = self.mix_args_str(*args)
         self._log(*args, level=20, end=end, silence=silence)
 
     def warn(self, *args, end=None, silence=False):

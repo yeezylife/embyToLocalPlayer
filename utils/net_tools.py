@@ -1,8 +1,12 @@
+import http.client
+import io
+import ipaddress
 import json
 import os.path
 import re
 import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -19,7 +23,23 @@ sync_third_party_done_ids = {'trakt': [],
                              'simkl': []}
 
 logger = MyLogger()
-redirect_url_cache = {}
+
+# Keep-alive HTTP connection pool. urllib opens a fresh TCP+TLS connection per
+# request, which dominates the latency of the many small JSON calls made while
+# starting playback. Each idle connection is owned by one request at a time;
+# stale entries are dropped on borrow and a failed keep-alive is retried once
+# with a fresh connection.
+_HTTP_POOL_IDLE_SEC = 90
+_HTTP_POOL_MAX_IDLE = 4
+_http_pool = {}
+_http_pool_lock = threading.Lock()
+
+# Redirect URL cache: key -> (target_url, inserted_at). TTL is evaluated
+# lazily on read, so expired entries disappear even when no background thread
+# is scanning the cache.
+_redirect_cache = {}
+_redirect_cache_lock = threading.Lock()
+_redirect_rules_cache = (None, [])
 
 
 def tg_notify(msg, silence=False):
@@ -66,6 +86,167 @@ def safe_url(url):
     ))
 
 
+def _is_bypass_host(url):
+    """Loopback, LAN, link-local and Plex-direct hosts never use a proxy."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ''
+    if host in ('localhost', '::1') or 'plex.direct' in url:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+def _pool_key(url):
+    """``(scheme, host, port)`` for poolable URLs, else ``None``."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    if scheme not in ('http', 'https') or not parts.hostname or parts.username:
+        return None
+    if ':' in parts.hostname:  # IPv6: let urllib keep the Host header correct
+        return None
+    return scheme, parts.hostname, parts.port or (443 if scheme == 'https' else 80)
+
+
+def _new_http_connection(key, timeout):
+    scheme, host, port = key
+    host = host.encode('idna').decode('ascii')
+    if scheme == 'https':
+        return http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl_context)
+    return http.client.HTTPConnection(host, port, timeout=timeout)
+
+
+def _take_http_connection(key, timeout):
+    now = time.monotonic()
+    with _http_pool_lock:
+        idle = _http_pool.get(key)
+        while idle:
+            conn, stamp = idle.pop()
+            if now - stamp <= _HTTP_POOL_IDLE_SEC and conn.sock is not None:
+                conn.timeout = timeout
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    pass
+                return conn
+            conn.close()
+    return _new_http_connection(key, timeout)
+
+
+def _return_http_connection(key, conn):
+    with _http_pool_lock:
+        idle = _http_pool.setdefault(key, [])
+        if len(idle) < _HTTP_POOL_MAX_IDLE:
+            idle.append((conn, time.monotonic()))
+            return
+    conn.close()
+
+
+def close_http_pool():
+    """Close every idle keep-alive connection (clean shutdown / tests)."""
+    with _http_pool_lock:
+        for idle in _http_pool.values():
+            for conn, _ in idle:
+                conn.close()
+        _http_pool.clear()
+
+
+def _reset_locks_after_fork():
+    """A forked child must not reuse sockets or locks owned by the parent."""
+    global _http_pool_lock, _redirect_cache_lock
+    _http_pool.clear()
+    _redirect_cache.clear()
+    _http_pool_lock = threading.Lock()
+    _redirect_cache_lock = threading.Lock()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_locks_after_fork)
+
+
+def _request_target(url):
+    parts = urllib.parse.urlsplit(url)
+    target = parts.path or '/'
+    if parts.query:
+        target += '?' + parts.query
+    return target
+
+
+def _pooled_request(url, method, body, headers, timeout, retry, silence=False):
+    """Perform one request over a pooled keep-alive connection.
+
+    Redirects are followed like ``urllib`` (301/302/303 switch to GET, 307/308
+    preserve method and body).  Transport failures are retried ``retry`` times;
+    a stale keep-alive connection is retried once without counting an attempt.
+    """
+    redirects = 0
+    while True:
+        key = _pool_key(url)
+        if key is None:
+            raise ConnectionError(f'not poolable: {url}')
+        target = _request_target(url)
+        attempts = 0
+        stale_retry = True
+        while attempts < retry:
+            attempts += 1
+            conn = _take_http_connection(key, timeout)
+            try:
+                send_headers = headers
+                if body is None and method in ('POST', 'PUT', 'PATCH') \
+                        and not any(k.lower() == 'content-length' for k in headers):
+                    send_headers = {**headers, 'Content-Length': '0'}
+                conn.request(method, target, body=body, headers=send_headers)
+                response = conn.getresponse()
+                data = response.read()
+                status, reason, response_headers = response.status, response.reason, response.msg
+                reusable = not response.will_close and method != 'HEAD'
+                if reusable:
+                    _return_http_connection(key, conn)
+                else:
+                    conn.close()
+                break
+            except socket.timeout:
+                conn.close()
+                logger.error(f'urllib timeout {attempts=} {url=}', silence=silence)
+                if attempts >= retry:
+                    raise TimeoutError(f'{attempts=} {url=}') from None
+            except (http.client.RemoteDisconnected, BrokenPipeError) as e:
+                conn.close()
+                if stale_retry:  # the pooled socket was closed by the server
+                    stale_retry = False
+                    attempts -= 1
+                    continue
+                logger.error(f'urllib {attempts=} {url}\n{str(e)[:100]}', silence=silence)
+                if attempts >= retry:
+                    raise ConnectionError(f'{attempts=} {url} \n{str(e)[:100]}') from None
+            except (OSError, http.client.HTTPException) as e:
+                conn.close()
+                logger.error(f'urllib {attempts=} {url}\n{str(e)[:100]}', silence=silence)
+                if attempts >= retry:
+                    raise ConnectionError(f'{attempts=} {url} \n{str(e)[:100]}') from None
+        else:
+            raise ConnectionError(f'{retry=} {url=}')
+
+        if status in (301, 302, 303, 307, 308):
+            location = response_headers.get('Location')
+            if location:
+                redirects += 1
+                if redirects > 5:
+                    raise ConnectionError(f'too many redirects: {url}')
+                url = safe_url(urllib.parse.urljoin(url, location))
+                if status in (301, 302, 303) and method != 'HEAD':
+                    method, body = 'GET', None
+                    headers = {k: v for k, v in headers.items()
+                               if k.lower() not in ('content-type', 'content-length', 'transfer-encoding')}
+                continue
+
+        if status >= 400:
+            raise urllib.error.HTTPError(url, status, reason, response_headers, io.BytesIO(data))
+        return data
+
+
 def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0, headers=None, req_only=False,
                     http_proxy='', get_json=False, save_path='', retry=5, silence=False, res_only=False,
                     method=None):
@@ -75,9 +256,9 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
     host = safe_url(host)
     req = urllib.request.Request(host, method=method)
     http_proxy = http_proxy or configs.script_proxy
-    if http_proxy and not host.startswith(('http://127.0.0.1', 'http://localhost')):
-        if 'plex.direct' not in host:
-            req.set_proxy(http_proxy, 'http')
+    use_proxy = bool(http_proxy) and not _is_bypass_host(host)
+    if use_proxy:
+        req.set_proxy(http_proxy, 'http')
         if host.startswith('https'):
             req.set_proxy(http_proxy, 'https')
     req.add_header('User-Agent', 'embyToLocalPlayer/1.1')
@@ -87,6 +268,21 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
         req.add_header('Accept', 'application/json')
     if req_only:
         return req
+
+    # JSON/text requests dominate playback startup and benefit from a warm
+    # connection; streaming, downloads and proxied requests keep the
+    # battle-tested urllib path.
+    if not (res_only or save_path or use_proxy) and _pool_key(host) is not None:
+        request_method = req.get_method()
+        if _json and request_method == 'GET':
+            request_method = 'POST'
+        data = _pooled_request(host, request_method, _json, dict(req.header_items()),
+                               timeout, retry, silence)
+        if decode:
+            return data.decode()
+        if get_json:
+            return json.loads(data.decode())
+        return None
 
     response = None
     for try_times in range(1, retry + 1):
@@ -144,37 +340,52 @@ def check_miss_runtime_start_sec(netloc, item_id, basename, start_sec=0, stop_se
         logger.info('check_miss_runtime: can not connect to server, check server_side_href setting')
 
 
-def check_redirect_cache_expired_loop():
-    redirect_time = {}
-    ini_dict = configs.get_match_value('', 'dev', 'redirect_expire_minute', get_ini_dict=True)
-    if not ini_dict:
-        return
-    ini_dict = {k:int(v) for k,v in ini_dict.items()}
-    logger.info(f'redirect_cache_expire: {ini_dict}')
-    pattern = re.compile('|'.join(ini_dict.keys()))
-    while True:
-        now = time.time()
-        for url in list(redirect_url_cache.keys()):
-            match = pattern.search(url)
-            if not match:
-                continue
-            if before := redirect_time.get(url):
-                expire = ini_dict[match[0]] * 60
-                if (before + expire) < now:
-                    del redirect_url_cache[url]
-                    del redirect_time[url]
-                    logger.info(f'redirect_cache_expired: {url}')
-            else:
-                redirect_time[url] = now
-                continue
+def _redirect_expire_rules():
+    """Compiled ``pattern -> ttl`` rules, cached until the config reloads."""
+    global _redirect_rules_cache
+    raw = configs.raw
+    if _redirect_rules_cache[0] is raw:
+        return _redirect_rules_cache[1]
+    ini_dict = configs.get_match_value('', 'dev', 'redirect_expire_minute', get_ini_dict=True) or {}
+    rules = []
+    for pattern, minutes in ini_dict.items():
+        try:
+            rules.append((re.compile(pattern), int(minutes) * 60))
+        except (re.error, ValueError):
+            continue
+    _redirect_rules_cache = (raw, rules)
+    return rules
 
-        time.sleep(300)
+
+def _redirect_cache_get(key):
+    now = time.time()
+    with _redirect_cache_lock:
+        entry = _redirect_cache.get(key)
+        if not entry:
+            return None
+        target, inserted = entry
+        for pattern, expire in _redirect_expire_rules():
+            if not pattern.search(key):
+                continue
+            if now - inserted > expire:
+                del _redirect_cache[key]
+                logger.info(f'redirect_cache_expired: {key}')
+                return None
+            break
+        return target
+
+
+def _redirect_cache_put(key, target):
+    with _redirect_cache_lock:
+        if len(_redirect_cache) >= 512 and key not in _redirect_cache:
+            _redirect_cache.pop(next(iter(_redirect_cache)))
+        _redirect_cache[key] = (target, time.time())
 
 
 def get_redirect_url(url, key_trim='PlaySessionId', follow_redirect=False):
     jump_url = url
     key = url.split(key_trim)[0] if key_trim else url
-    if cache := redirect_url_cache.get(key):
+    if cache := _redirect_cache_get(key):
         return cache
     start = time.time()
     try:
@@ -198,7 +409,7 @@ def get_redirect_url(url, key_trim='PlaySessionId', follow_redirect=False):
     _log = f'get_redirect_url: used time={str(time.time() - start)[:4]}'
     if jump_url != url:
         logger.info(f'{_log} success')
-        redirect_url_cache[key] = jump_url
+        _redirect_cache_put(key, jump_url)
     else:
         logger.info(f'{_log} fail\nredirect not found, may need to disable it')
     return jump_url
@@ -293,7 +504,11 @@ def update_server_playback_progress(stop_sec, data):
     normal_file = False if ext.endswith(('.iso', '.m3u8')) else True
     server = data['server']
     stop_sec = int(stop_sec)
-    stop_sec = stop_sec - 2 if stop_sec > 5 else stop_sec
+    total_sec = int(data.get('total_sec') or 0)
+    # 回退两秒避免漏掉最后一句台词；但已完成时保留完整进度，
+    # 否则部分服务器会因为永远差两秒而不标记看完。
+    if stop_sec > 5 and (not total_sec or stop_sec / total_sec < 0.9):
+        stop_sec -= 2
 
     if not normal_file:
         logger.info(f'skip update progress because media is {ext}')

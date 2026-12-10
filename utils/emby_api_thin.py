@@ -121,6 +121,10 @@ class EmbyApiThin:
             'playing': 'Sessions/Playing/Progress',
             'end': 'Sessions/Playing/Stopped',
         }[method]
+        if method == 'playing' and data.get('total_sec', 0) > 0:
+            # 防止起播/拖动时的瞬时位置越过 Emby 的 90% 自动看完阈值，
+            # 真正的完成状态由最后一次 Stopped 回传决定。
+            cur_sec = min(cur_sec, data['total_sec'] * 0.85)
         _json = {
             'ItemId': data['item_id'],
             'MediaSourceId': data['media_source_id'],

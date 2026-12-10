@@ -1,6 +1,4 @@
-import collections
 import os
-import pathlib
 import re
 import urllib.parse
 
@@ -9,7 +7,8 @@ from utils.emby_api_thin import EmbyApiThin
 from utils.net_tools import multi_thread_requests, get_redirect_url
 from utils.tools import (show_version_info, main_ep_to_title, main_ep_intro_time, logger_setup, version_prefer_emby,
                          match_version_range, sub_via_other_media_version, force_disk_mode_by_path,
-                         translate_path_by_ini, debug_beep_win32, version_prefer_for_playlist)
+                         translate_path_by_ini, debug_beep_win32)
+from utils.version_filter import version_filter
 
 logger = MyLogger()
 
@@ -448,171 +447,6 @@ def list_episodes(data: dict):
         return episodes_data
 
 
-    def version_filter(file_path, episodes_data):
-        if playlist_info:
-            return episodes_data
-        ver_re = configs.raw.get('playlist', 'version_filter', fallback='').strip().strip('|')
-        if not ver_re:
-            return episodes_data
-        try:
-            def ep_to_key(_ep):
-                return f"{_ep['ParentIndexNumber']}-{_ep['IndexNumber']}"
-
-            ep_raw_cur_list = [ep_to_key(i) for i in episodes_data]
-            ep_seq_cur_list = list(dict.fromkeys(ep_raw_cur_list))
-            ep_num = len(ep_seq_cur_list)
-        except KeyError:
-            logger.error('version_filter: KeyError: some ep not IndexNumber')
-            return episodes_data
-
-        if ep_num == len(episodes_data):
-            return episodes_data
-        try:
-            ep_current = [i for i in episodes_data if file_path in (i['Path'], i['MediaSources'][0]['Path'])][0]
-        except IndexError:
-            logger.info('file_path may wrong')
-            ep_current = [i for i in episodes_data if data['media_source_id'] == i['MediaSources'][0]['Id']][0]
-        current_key = ep_to_key(ep_current)
-        curr_count = ep_raw_cur_list.count(current_key)
-        curr_raw_index = episodes_data.index(ep_current)
-        if curr_count > 1:  # 适配首集多版本但过于相似的情况
-            _episodes_data = episodes_data.copy()
-            del _episodes_data[curr_raw_index + 1:curr_raw_index + curr_count]
-            # del ep_raw_cur_list[curr_raw_index + 1:curr_raw_index + curr_count]
-            _episodes_data[curr_raw_index] = ep_current
-            if ep_num == len(_episodes_data):  # 只有首集是多版本时
-                return _episodes_data
-            del _episodes_data
-        _cut_cur_list = ep_seq_cur_list[ep_seq_cur_list.index(current_key):]
-        _eps_after = [i for i in episodes_data if ep_to_key(i) in _cut_cur_list]
-        _ep_index_list = sorted(list({i['IndexNumber'] for i in episodes_data}))
-        official_rule = file_path.rsplit(' - ', 1)
-        official_rule = official_rule[-1] if len(official_rule) == 2 else None
-        clean_path = re.split(r'E\d\d?', file_path, maxsplit=1)[-1].strip()
-        if len(clean_path) <= 5:  # 仅文件格式的话，不够严谨
-            clean_path = None
-
-        # 适配由原始文件派生出多版本的情况 S01E01.mkv, S01E01 - ver.mkv
-        if curr_count > 1:
-            _sortest_ep, _is_real_raw = multi_ver_find_sortest_ep(
-                episodes_data[curr_raw_index: curr_raw_index + curr_count])
-            if _sortest_ep['Path'] == file_path and _is_real_raw:
-                _raw_name_success = version_filter_by_raw_name(ep_to_key, episodes_data)
-                _raw_name_index = None
-                if _raw_name_success:
-                    try:
-                        _raw_name_index = _raw_name_success.index(ep_current)
-                    except Exception:
-                        pass
-                if _raw_name_index is not None and _raw_name_success[_raw_name_index + 1:]:
-                    logger.info(f'version_filter: success by raw name check, pass {len(_raw_name_success)}')
-                    return _raw_name_success
-
-        # 会禁用前向播放列表。
-        def check_ep_cur_is_sequence(__ep_data):
-            __ep_success = []  # 成功的要大于 2，不然可能只是下一集的首个文件模糊匹配成功，不精确。
-            # 但是如果要求大于 2，下一集是末集的话，可能会误伤，优先采用 prefer，prefer 有选中优先策略。
-            _cut_ep_data = __ep_data[__ep_data.index(ep_current):]
-            if len(_cut_cur_list) == 1:
-                return [ep_current]
-            for _ep, _ep_cur in zip(_cut_ep_data, _cut_cur_list):
-                if ep_to_key(_ep) == _ep_cur:
-                    __ep_success.append(_ep)
-            return __ep_success
-
-        builtin_res = []
-        for _eps_data in (episodes_data, _eps_after):
-            if builtin_res:
-                break
-            _cur_list = ep_seq_cur_list if _eps_data == episodes_data else _cut_cur_list
-            for rule in (official_rule, clean_path):
-                if not rule:
-                    continue
-                _ep_data = [i for i in _eps_data if rule in i['Path']]
-                if len(_ep_data) == len(_cur_list) and len(_cur_list) > 1:
-                    logger.info(f'version_filter: success with {rule=}, pass {len(_cur_list)}')
-                    return _ep_data
-                else:
-                    _success = check_ep_cur_is_sequence(_ep_data)
-                    if len(_success) >= 2:
-                        logger.info(f'version_filter: success with {rule=}, seq pass {len(_success)}')
-                        builtin_res = _success
-                        break
-
-        ver_re = ''.join(ver_re.split('\n'))  # 多行转单行
-        ini_re = re.findall(ver_re, file_path, re.I)
-        ver_re = re.compile('|'.join(ini_re))
-        _ep_data = [i for i in episodes_data if len(ver_re.findall(i['Path'])) == len(ini_re)]
-        _ep_data_num = len(_ep_data)
-        if _ep_data_num == ep_num:
-            logger.info(f'version_filter: success with {ini_re=}')
-            return _ep_data
-        ini_res = []
-        _pairs = [(ep_to_key(i), i) for i in _ep_data]
-        _counts = collections.Counter(k for k, _ in _pairs)
-        _ep_success_map = {k: v for k, v in _pairs if _counts[k] == 1}
-        prefer_eps = version_prefer_for_playlist(_ep_success_map, current_key, file_path, ep_raw_cur_list,
-                                                 episodes_data)
-        if _ep_data_num == 0:
-            if not prefer_eps:
-                if builtin_res:
-                    return builtin_res
-                else:
-                    logger.info(f'disable playlist, cuz version_filter: fail, ini regex match nothing. \n{file_path=}')
-                    return [ep_current]
-        else:
-            _ep_success = check_ep_cur_is_sequence(_ep_data)
-            _success = True if len(_ep_success) >= 2 else False
-            if not prefer_eps:
-                if _success:
-                    logger.info(f'version_filter: success with {ini_re=}, pass {len(_ep_success)} ep')
-                    if len(builtin_res) > len(_ep_success):
-                        return builtin_res
-                    return _ep_success
-                else:
-                    if builtin_res:
-                        return builtin_res
-                    if len(_cut_cur_list) > 1:
-                        logger.info(f'disable playlist, cuz version_filter: fail, {ini_re=}')
-                    return [ep_current]
-            else:
-                ini_res = _ep_success
-        filter_res = ini_res if len(ini_res) > len(builtin_res) else builtin_res
-        if len(filter_res) <= 2 and prefer_eps:
-            return prefer_eps
-        fist_cur, last_cur = ep_to_key(filter_res[0]), ep_to_key(filter_res[-1])
-        fist_index, last_index = ep_seq_cur_list.index(fist_cur), ep_seq_cur_list.index(last_cur)
-        fist_part, last_part = prefer_eps[:fist_index], prefer_eps[last_index + 1:]
-        res = fist_part + filter_res + last_part
-        return res
-
-    def version_filter_by_raw_name(ep_to_key, episodes_data: list):
-        eps_map = {}
-        for ep in episodes_data:
-            key = ep_to_key(ep)
-            if key not in eps_map:
-                eps_map[key] = []
-            eps_map[key].append(ep)
-        eps_success = []
-        for cur, eps in eps_map.items():
-            if len(eps) == 1:
-                eps_success.append(eps[0])
-                continue
-            ep, is_real_raw = multi_ver_find_sortest_ep(eps)
-            if is_real_raw:
-                eps_success.append(ep)
-            else:
-                break
-        return eps_success
-
-    def multi_ver_find_sortest_ep(same_ep_list):
-        path_list = [pathlib.Path(i['Path']) for i in same_ep_list]
-        path_sortest = sorted(path_list, key=lambda i: len(i.name))[0]
-        name_list = [i.name for i in path_list]
-        is_real_raw = [i.startswith(path_sortest.stem) for i in name_list]
-        is_real_raw = all(is_real_raw)
-        return same_ep_list[path_list.index(path_sortest)], is_real_raw
-
     title_intro_map_fail = False
 
     def title_intro_index_map():
@@ -785,17 +619,33 @@ def list_episodes(data: dict):
             logger.error(f'disable playlist, Path miss')
             return [fill_data_type_provider_ids()]
 
+    def has_legacy_shape(episodes_data):
+        """One item per version (duplicate SxxExx keys) vs one collapsed item."""
+        seen = set()
+        for ep in episodes_data:
+            index = ep.get('IndexNumber')
+            if index is None:
+                continue
+            key = (ep.get('ParentIndexNumber'), index)
+            if key in seen:
+                return True
+            seen.add(key)
+        return False
+
     def fill_miss_eps_item(episodes_data):
-        # 4.9以上的非管理员缺少多版本条目，所以需要扁平化多版本。
-        # 扁平化后判断体积时长等最好从 MediaSources 里判断，不然可能有误。
-        if main_ep_info['CanDelete'] or match_version_range(data['server_version'], '0-4.8.99'):
+        # 旧版 Emby 每集每个版本一个条目；新版会把所有版本塞进同一集的
+        # MediaSources。仅对后者扁平化，避免管理员账号下重复入列。
+        # 随机播放列表保持“一项一集”，否则顺序和条目数都会被破坏。
+        if playlist_info or has_legacy_shape(episodes_data):
             return episodes_data
 
         id_set = set()
         flat_eps = []
         for ep in episodes_data:
-            ep_id = ep['Id']
-            ep_so = ep['MediaSources']
+            ep_id = ep.get('Id')
+            ep_so = ep.get('MediaSources') or []
+            if not ep_so:
+                continue
             df_so = ep_so[0]
             if ep_id not in id_set:
                 new_item = ep.copy()
@@ -804,22 +654,24 @@ def list_episodes(data: dict):
                 flat_eps.append(new_item)
             if len(ep_so) == 1:
                 continue
-            base_path = ep['Path']
-            base_tag = df_so['Name']
+            base_path = ep.get('Path', '')
+            base_tag = df_so.get('Name', '')
+            if not base_tag or base_tag not in base_path:
+                continue
             path_prefix, path_suffix = base_path.rsplit(base_tag, 1)
             for so in ep_so[1:]:
-                so_id = so['ItemId']
-                if so_id in id_set:
+                so_id = so.get('ItemId')
+                if not so_id or so_id in id_set:
                     continue
                 new_item = ep.copy()
-                if so['IsRemote']:
-                    new_path = f'{path_prefix}{so["Name"]}{path_suffix}'
+                if so.get('IsRemote'):
+                    new_path = f'{path_prefix}{so.get("Name", "")}{path_suffix}'
                     new_item['Path'] = new_path
                 else:
-                    new_item['Path'] = so['Path']
+                    new_item['Path'] = so.get('Path', '')
                 new_item['MediaSources'] = [so]
                 new_item['Id'] = so_id
-                new_item['Size'] = so['Size']
+                new_item['Size'] = so.get('Size', 0)
                 id_set.add(so_id)
                 flat_eps.append(new_item)
         return flat_eps
@@ -832,10 +684,24 @@ def list_episodes(data: dict):
 
     episodes = [i for i in episodes['Items'] if 'Path' in i]
     for _ in episodes:
-        _['MediaSources'].sort(key=lambda x: x['Type'] != 'Default')
+        _['MediaSources'] = sorted(_.get('MediaSources') or [],
+                                   key=lambda x: x.get('Type') != 'Default')
     episodes = fill_miss_eps_item(episodes)
     episodes = strm_file_name_sync(data['file_path'], episodes)
-    episodes = version_filter(data['file_path'], episodes) if data['server'] == 'emby' else episodes
+    if data['server'] == 'emby':
+        episodes = version_filter(
+            episodes,
+            file_path=data['file_path'],
+            media_source_id=data['media_source_id'],
+            playlist=bool(playlist_info),
+            version_filter_re=configs.raw.get('playlist', 'version_filter', fallback=''),
+            version_prefer=configs.ini_str_split('dev', 'version_prefer'),
+            version_prefer_enabled=configs.raw.getboolean(
+                'dev', 'version_prefer_for_playlist', fallback=True),
+        )
+    if not playlist_info:  # 保留随机播放列表的原始顺序
+        episodes.sort(key=lambda ep: (ep.get('ParentIndexNumber') or 0,
+                                      ep.get('IndexNumber') or 0))
     episodes = [parse_item(i, o) for (o, i) in enumerate(episodes)]
 
     if title_intro_map_fail:

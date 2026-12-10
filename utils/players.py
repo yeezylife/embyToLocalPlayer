@@ -207,6 +207,33 @@ title=Main
     return chap_path
 
 
+def episode_matches_data(ep, data):
+    """Whether a parsed episode entry is the one currently playing."""
+    return bool(
+        (data.get('item_id') and ep.get('item_id') == data['item_id'])
+        or (data.get('media_source_id') and ep.get('media_source_id') == data['media_source_id'])
+        or (data.get('file_path') and ep.get('file_path') == data['file_path'])
+        or (data.get('index') is not None and ep.get('index') == data['index'])
+    )
+
+
+def locate_current_index(episodes, data):
+    """Index of the playing episode, falling back to basename then 0.
+
+    Locating only by basename leaves ``cur_index = None`` when multiple
+    versions have different names, which used to crash the playlist window
+    arithmetic.
+    """
+    index = next((i for i, ep in enumerate(episodes) if episode_matches_data(ep, data)), None)
+    if index is None:
+        index = next((i for i, ep in enumerate(episodes)
+                      if ep.get('basename') == data.get('basename')), None)
+    if index is None:
+        logger.warn('playlist: current episode not found, default to first')
+        return 0
+    return index
+
+
 def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
     playlist_data = {}
     if not mpv:
@@ -242,27 +269,39 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
             if is_iina:
                 continue
 
-            sub_cmd = ''
+            sub_file = ep['sub_file']
             main_ep_sub = data.get('sub_file', '')
-            if sub_file := ep['sub_file']:
-                # mpvnet 不支持 sub-files-toggle
-                if main_ep_sub and not getattr(mpv, 'is_mpvnet'):
-                    sub_cmd = f',sub-files-remove={main_ep_sub},sub-files-append={main_ep_sub}'
-                    sub_cmd = sub_cmd + f',sub-files-append={sub_file}'
-                else:
-                    sub_cmd = f',sub-file={sub_file}'
-
+            rotate_sub = bool(sub_file and main_ep_sub and not getattr(mpv, 'is_mpvnet'))
+            chap_path = ''
             if intro_end := ep.get('intro_end'):
                 chap_path = mpv_intro_chapters_maker(start=ep['intro_start'], end=intro_end, file_name=basename)
-                chap_cmd = f',chapters-file="{chap_path}"'
-            else:
-                chap_cmd = ''
 
-            try:
+            # 新版 loadfile 接受字典形式的 options，标题里有逗号/引号也不会被拆坏。
+            # sub-files-append 需要重复键，字典无法表达，退回字符串。
+            if new_loadfile_cmd and not rotate_sub:
+                options = {'force-media-title': media_title,
+                           'osd-playing-msg': media_title,
+                           'start': '0'}
+                if sub_file:
+                    options['sub-file'] = sub_file
+                if chap_path:
+                    options['chapters-file'] = chap_path
+                if sub_inner_idx := ep.get('sub_inner_idx'):
+                    options['sid'] = str(sub_inner_idx)
+            else:
+                if rotate_sub:
+                    sub_cmd = f',sub-files-remove={main_ep_sub}' \
+                              f',sub-files-append={main_ep_sub}' \
+                              f',sub-files-append={sub_file}'
+                else:
+                    sub_cmd = f',sub-file={sub_file}' if sub_file else ''
+                chap_cmd = f',chapters-file="{chap_path}"' if chap_path else ''
                 options = (f'force-media-title="{media_title}"'
                            f',osd-playing-msg="{media_title}",start=0{sub_cmd}{chap_cmd}')
                 if sub_inner_idx := ep.get('sub_inner_idx'):
                     options += f',sid={sub_inner_idx}'
+
+            try:
                 if insert:
                     mpv_cmd = ['loadfile', ep['media_path'], 'insert-at', '0', options]
                 else:
@@ -281,7 +320,10 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
                 logger.error('mpv exit: by playlist_add_mpv: except OSError')
                 return {}
 
-    cur_index = None
+    # 多版本时 basename 可能与起播版本不同，先按 item_id/路径定位，
+    # 再退回 basename，避免 cur_index=None 导致 TypeError。
+    cur_index = locate_current_index(episodes, data)
+
     for _index, _ep in enumerate(episodes):
         _basename = _ep['basename']
         _media_title = _ep['media_title']
@@ -289,11 +331,9 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
             playlist_data[_basename] = _ep
         else:
             playlist_data[_media_title] = _ep
-        if _basename == data['basename']:
+        if _index == cur_index:
             _ep['is_start_file'] = True
-            cur_index = _index
-    pre_index = cur_index - limit
-    pre_index = 0 if pre_index < 0 else pre_index
+    pre_index = max(0, cur_index - limit)
     pre_list = episodes[pre_index:cur_index]
     suf_list = episodes[cur_index:cur_index + limit]
 

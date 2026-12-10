@@ -6,12 +6,12 @@ import subprocess
 import threading
 import time
 import urllib.parse
-from collections import defaultdict
 from typing import Union
 
 import unicodedata
 
 from utils.configs import configs, MyLogger
+from utils.version_filter import version_prefer_for_playlist as _select_preferred_versions
 
 _logger = MyLogger()
 
@@ -255,24 +255,35 @@ def translate_path_by_ini(file_path, debug=False):
     if 'src' in config and 'dst' in config and not file_path.startswith('http'):
         src = config['src']
         dst = config['dst']
+        # Emby may report '\' while the userscript uses '/', so match both
+        # spellings instead of silently leaving the path untranslated.
+        normalized = file_path.replace('\\', '/')
         # 貌似是有序字典
         for k, src_prefix in src.items():
-            if not file_path.startswith(src_prefix):
+            dst_prefix = dst.get(k, '')
+            src_norm = src_prefix.replace('\\', '/')
+            if file_path.startswith(src_prefix):
+                tmp_path = file_path.replace(src_prefix, dst_prefix, 1)
+            elif src_norm and normalized.startswith(src_norm):
+                tmp_path = dst_prefix + normalized[len(src_norm):]
+            else:
                 continue
-            dst_prefix = dst[k]
-            tmp_path = file_path.replace(src_prefix, dst_prefix, 1)
             if not path_check:
                 file_path = os.path.abspath(tmp_path)
                 break
             nfc_nfd = [unicodedata.normalize('NFC', tmp_path), unicodedata.normalize('NFD', tmp_path)]
             if nfc_nfd[0] == nfc_nfd[1]:
                 nfc_nfd = nfc_nfd[:1]
+            found = False
             for _tmp_path in nfc_nfd:
                 if os.path.exists(_tmp_path):
                     file_path = os.path.abspath(_tmp_path)
+                    found = True
                     break
                 else:
                     _logger.info(f'path_check: file not found\n{_tmp_path}')
+            if found:
+                break
     return file_path
 
 
@@ -339,51 +350,13 @@ def version_prefer_emby(sources):
 
 
 def version_prefer_for_playlist(_ep_success_map, current_key, file_path, cur_list, eps_data):
-    if not configs.raw.getboolean('dev', 'version_prefer_for_playlist', fallback=True):
-        _logger.info('version_prefer_for_playlist: disabled by ini')
-        return
+    enabled = configs.raw.getboolean('dev', 'version_prefer_for_playlist', fallback=True)
     rules = configs.ini_str_split('dev', 'version_prefer')
-    if not rules:
-        _logger.info('version_prefer_for_playlist: disabled by not version_prefer rules')
-        return
-    mix_dict = defaultdict(list)
-    for key, value in zip(cur_list, eps_data):
-        mix_dict[key].append(value)
-    mix_dict = dict(mix_dict)
-    rules = [re.compile(i, flags=re.I) for i in rules]
-    join_str = '_|_'
-    res = []
-    log = []
-    for cur, sources in mix_dict.items():
-        if len(sources) == 1:
-            res.append(sources[0])
-            log.append('single ver')
-            continue
-        if ep := _ep_success_map.get(cur):  # 选定成功的优先于偏好
-            res.append(ep)
-            log.append('current ver')
-            continue
-        if cur == current_key:
-            select_ep = [s for s in sources if file_path in (s['Path'], s['MediaSources'][0]['Path'])]
-            res.append(select_ep[0])
-            log.append('current play')
-            continue
-        name_list = [os.path.basename(i).lower() for i in [s['Path'] for s in sources]]
-        name_all = join_str.join(name_list)
-        for rule in rules:
-            search = rule.search(name_all)
-            if not search:
-                continue
-            name_all = name_all[:name_all.index(search.group())]
-            name_list = name_all.split(join_str)
-            index = len(name_list) - 1
-            log.append(f'pattern={rule.pattern}')
-            res.append(sources[index])
-            break
-        else:
-            log.append('fail')
-            res.append(sources[0])
-    _logger.info(f'version_prefer_for_playlist: {list(zip(mix_dict.keys(), log))}')
+    res = _select_preferred_versions(cur_list, eps_data, _ep_success_map, current_key,
+                                     file_path, rules, enabled)
+    if res is None:
+        reason = 'disabled by ini' if not enabled else 'no version_prefer rules'
+        _logger.info(f'version_prefer_for_playlist: {reason}')
     return res
 
 
@@ -434,25 +407,35 @@ def show_version_info(extra_data=None):
     _logger.info(user_agent)
 
 
+def _version_parts(version):
+    parts = []
+    for part in str(version).split('.'):
+        try:
+            parts.append(int(part))
+        except ValueError:  # e.g. a vendor suffix; treat it as zero
+            parts.append(0)
+    return parts
+
+
+def compare_version(version1, version2):
+    v1_parts, v2_parts = _version_parts(version1), _version_parts(version2)
+    max_length = max(len(v1_parts), len(v2_parts))
+    v1_parts.extend([0] * (max_length - len(v1_parts)))
+    v2_parts.extend([0] * (max_length - len(v2_parts)))
+    for v1, v2 in zip(v1_parts, v2_parts):
+        if v1 < v2:
+            return '<'
+        if v1 > v2:
+            return '>'
+    return '='
+
+
 def match_version_range(ver_str, ver_range='4.6.7.0-4.7.14.0'):
-    def compare_version(version1, version2):
-        v1_parts = [int(i) for i in version1.split('.')]
-        v2_parts = [int(i) for i in version2.split('.')]
-        max_length = max(len(v1_parts), len(v2_parts))
-        v1_parts.extend([0] * (max_length - len(v1_parts)))
-        v2_parts.extend([0] * (max_length - len(v2_parts)))
-
-        for v1, v2 in zip(v1_parts, v2_parts):
-            if v1 < v2:
-                return '<'
-            elif v1 > v2:
-                return '>'
-        return '='
-
-    ver_min, ver_max = ver_range.strip().split('-')
-    if compare_version(ver_str, ver_min) in '>=' and compare_version(ver_str, ver_max) in '<=':
-        return True
-    return False
+    try:
+        ver_min, ver_max = ver_range.strip().split('-')
+    except ValueError:
+        return False
+    return compare_version(ver_str, ver_min) in '>=' and compare_version(ver_str, ver_max) in '<='
 
 
 def sub_via_other_media_version(media_sources):

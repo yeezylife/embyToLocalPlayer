@@ -165,6 +165,8 @@ class BaseManager(BaseInit):
                 logger.info('strm: fetching playback info')  # emby 也可能补全媒体信息失败，会返回没有 RunTimeTicks 的。
                 _playback_info = self.emby_thin.get_playback_info(item_id, timeout=30)  # Jellyfin 不会在播放中补全媒体信息
                 _media_source = [i for i in _playback_info['MediaSources'] if i.get('RunTimeTicks', 0)]
+                # 优先当前播放版本；多版本时长不同时取错会误判完成度。
+                _media_source.sort(key=lambda s: s.get('Id') != ep.get('media_source_id'))
                 _total_sec = _media_source and _media_source[0]['RunTimeTicks'] // 10 ** 7 or 0
                 if _media_source:
                     # 注意此处 id 变动了，为了确保回传成功，目前没不良影响。多版本不同支线的情况极少，emby 自身也是没区分。
