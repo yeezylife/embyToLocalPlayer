@@ -7,6 +7,7 @@ import subprocess
 import random
 import queue
 import logging
+import math
 
 log = logging.getLogger('mpv-jsonipc')
 
@@ -15,6 +16,31 @@ if os.name == "nt":
     from multiprocessing.connection import PipeConnection
 
 TIMEOUT = 120
+
+# Largest timeout handed to socket.settimeout / monotonic arithmetic.
+# inf is the natural spelling of the documented timeout=None (wait
+# indefinitely); nan and absurd magnitudes used to reach settimeout,
+# raise OverflowError/ValueError inside send(), and tear down a healthy
+# connection as if the peer had died.
+_MAX_TIMEOUT = 1e9
+
+
+def _normalize_timeout(timeout):
+    """None/inf -> None (indefinite); nan -> ValueError; huge -> capped.
+
+    Raises before anything is sent, so a bad timeout never desyncs or
+    kills the stream. Non-numeric values raise TypeError from float().
+    """
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool):
+        raise ValueError("timeout must be a number, not bool")
+    value = float(timeout)
+    if math.isnan(value):
+        raise ValueError("timeout must not be nan")
+    if math.isinf(value):
+        return None if value > 0 else -1.0
+    return min(value, _MAX_TIMEOUT)
 
 # Upper bound for one IPC line, terminated or not; a peer streaming an
 # endless (or merely enormous) message must not grow the receive buffer
@@ -98,6 +124,14 @@ class _QuitGate:
         self._lock = threading.Lock()
         self._decided = False
         self._stop_requested = False
+        # Cleared the moment quit is claimed, set when delivery
+        # finishes: terminate(join=True) can wait (bounded) for an
+        # async-dispatched callback instead of returning before it
+        # runs and letting it resurrect a stopped player.
+        self._delivery_done = threading.Event()
+        self._delivery_done.set()
+        self._delivery_thread = None
+        self._quit_fired = False
 
     def request_stop(self):
         with self._lock:
@@ -114,7 +148,34 @@ class _QuitGate:
             if self._decided:
                 return False
             self._decided = True
-            return not self._stop_requested
+            if self._stop_requested:
+                return False
+            self._delivery_done.clear()
+            return True
+
+    @property
+    def quit_claimed(self):
+        # True from the claim instant (before async delivery runs),
+        # so is_alive() stops reporting a dead connection as alive
+        # during the dispatch window.
+        with self._lock:
+            return self._quit_fired or not self._delivery_done.is_set()
+
+    def finish_delivery(self):
+        with self._lock:
+            self._quit_fired = True
+            self._delivery_thread = None
+        self._delivery_done.set()
+
+    def wait_delivery(self, timeout=2):
+        """Bounded wait for a claimed quit callback to finish.
+
+        No-op when nothing was claimed, and when called from the
+        delivery thread itself (user callback calling terminate()).
+        """
+        if threading.current_thread() is self._delivery_thread:
+            return True
+        return self._delivery_done.wait(timeout)
 
 
 def _notify_quit(owner, async_dispatch=False):
@@ -127,20 +188,46 @@ def _notify_quit(owner, async_dispatch=False):
     MPVInter.socket_lock: a callback that blocks (or issues its own
     command, deadlocking on that lock) must not stall every other
     command behind it, so it runs on its own daemon thread.
+
+    The claim itself is synchronous: an optional
+    ``owner._quit_claimed_callback`` runs immediately (MPVInter marks
+    itself closed / wakes waiters), so is_alive() and in-flight
+    commands see the death even while delivery is still queued.
+    If the dispatch thread cannot start (resource exhaustion -- the
+    process is already under pressure), delivery falls back to
+    synchronous instead of losing the quit entirely (exactly-once
+    must not become exactly-zero) or masking the send error.
     """
     callback = getattr(owner, "quit_callback", None)
-    if not callback or not owner._quit_gate.claim_quit():
+    if callback is None or not owner._quit_gate.claim_quit():
         return False
+    claimed_hook = getattr(owner, "_quit_claimed_callback", None)
+    if claimed_hook is not None:
+        try:
+            claimed_hook()
+        except BaseException:
+            log.error("quit claimed hook failed.", exc_info=1)
 
     def deliver():
         try:
             callback()
         except BaseException:
             log.error("quit_callback failed.", exc_info=1)
+        finally:
+            owner._quit_gate.finish_delivery()
 
     if async_dispatch:
-        threading.Thread(target=deliver, daemon=True).start()
+        thread = threading.Thread(target=deliver, daemon=True)
+        owner._quit_gate._delivery_thread = thread
+        try:
+            thread.start()
+        except BaseException:
+            log.error("quit dispatch thread failed to start; "
+                      "delivering synchronously.", exc_info=1)
+            owner._quit_gate._delivery_thread = threading.current_thread()
+            deliver()
     else:
+        owner._quit_gate._delivery_thread = threading.current_thread()
         deliver()
     return True
 
@@ -227,15 +314,18 @@ class WindowsSocket(threading.Thread):
         """
         self._quit_gate.request_stop()
         sock, self.socket = self.socket, None
+        pending = None
         if sock is not None:
             try:
                 sock.close()
-            except Exception:
-                pass # Ignore socket close failure.
+            except BaseException as ex:  # Ctrl-C here must not skip join
+                pending = ex
         if join and self.ident is not None and threading.current_thread() is not self:
             self.join(timeout=2)
             if self.is_alive():
                 log.warning("Windows pipe thread did not stop within 2s; leaving it as daemon.")
+        if pending is not None and not isinstance(pending, Exception):
+            raise pending
 
     def send(self, data, timeout=None):
         """Send *data* to the pipe, encoded as JSON.
@@ -250,6 +340,10 @@ class WindowsSocket(threading.Thread):
         below keeps each WriteFile modest, which is harmless on a byte
         stream either way.
         """
+        # Validate (nan) / normalize (inf, huge) even though the pipe
+        # cannot honour a timeout: same contract as Unix, and a bad
+        # timeout must not be mistaken for a dead pipe.
+        _normalize_timeout(timeout)
         sock = self.socket
         if sock is None:
             raise BrokenPipeError("pipe is closed")
@@ -257,7 +351,7 @@ class WindowsSocket(threading.Thread):
         try:
             for offset in range(0, len(payload), 65536):
                 sock.send_bytes(payload[offset:offset + 65536])
-        except Exception as ex:
+        except BaseException as ex:
             # A failed chunk may have partial-written the JSON line, so
             # the stream is desynchronized exactly as on the Unix path:
             # close the pipe instead of letting the next command glue
@@ -280,7 +374,7 @@ class WindowsSocket(threading.Thread):
             self.socket = None
         try:
             sock.close()
-        except Exception:
+        except BaseException:
             # Already closed, or a non-OSError close failure: it must
             # never mask the send error that brought us here, nor
             # suppress the quit notification that follows.
@@ -359,12 +453,18 @@ class UnixSocket(threading.Thread):
         """
         self._quit_gate.request_stop()
         sock, self.socket = self.socket, None
+        pending = None
         if sock is not None:
-            self._close_socket(sock)
+            try:
+                self._close_socket(sock)
+            except BaseException as ex:  # Ctrl-C here must not skip join
+                pending = ex
         if join and self.ident is not None and threading.current_thread() is not self:
             self.join(timeout=2)
             if self.is_alive():
                 log.warning("Unix socket thread did not stop within 2s; leaving it as daemon.")
+        if pending is not None:
+            raise pending
 
     def send(self, data, timeout=None):
         """Send *data* to the socket, encoded as JSON.
@@ -380,29 +480,42 @@ class UnixSocket(threading.Thread):
         reports the death through quit_callback) instead of letting the
         next command glue onto the truncated line.
         """
+        # Normalize before touching the socket: inf means indefinite
+        # (like None), huge is capped, nan raises here -- none of
+        # them may reach settimeout and tear down a healthy stream.
+        timeout = _normalize_timeout(timeout)
         sock = self.socket
         if sock is None:
             raise BrokenPipeError("socket is closed")
         # sendall: a short write would silently truncate the JSON line
         # and glue the remainder onto the next command.
         payload = json.dumps(data).encode('utf-8') + b'\n'
+        if timeout is not None:
+            # A settimeout failure happens before any byte is written,
+            # so it is not a desync: propagate without _fail_send.
+            sock.settimeout(max(timeout, 0.001))
         try:
-            if timeout is not None:
-                sock.settimeout(max(timeout, 0.001))
-            try:
-                sock.sendall(payload)
-            finally:
-                if timeout is not None:
-                    try:
-                        sock.settimeout(None)
-                    except Exception:
-                        pass # Closed concurrently; send outcome stands.
+            sock.sendall(payload)
         except (socket.timeout, TimeoutError) as ex:
             self._fail_send(sock)
             raise TimeoutError("timed out sending to MPV") from ex
-        except Exception:
+        except BaseException:
+            # Includes KeyboardInterrupt/SystemExit landing mid-write:
+            # a partial JSON line may be on the wire, so the stream is
+            # desynchronized exactly as for an OSError. Close + quit,
+            # then let the BaseException propagate.
             self._fail_send(sock)
             raise
+        if timeout is not None:
+            try:
+                sock.settimeout(None)
+            except BaseException:
+                # Restore failed (e.g. Ctrl-C, concurrent close): the
+                # socket is left with a send timeout the recv thread
+                # would spin on, so treat the stream as unusable
+                # rather than silently keeping it.
+                self._fail_send(sock)
+                raise
 
     def _fail_send(self, sock):
         # Symmetric with the Windows path: mark the socket gone and
@@ -420,15 +533,20 @@ class UnixSocket(threading.Thread):
     def _shutdown(sock):
         try:
             sock.shutdown(socket.SHUT_RDWR)
-        except Exception:
-            pass # Already disconnected.
+        except BaseException:
+            pass # Already disconnected; never mask the original error.
 
     @classmethod
     def _close_socket(cls, sock):
+        # Each step isolated even for BaseException: a Ctrl-C in
+        # shutdown must not skip close (and vice versa), and neither
+        # may mask the error that brought us here. UnixSocket.stop
+        # re-raises a pending BaseException from its own close path
+        # via _close_socket_strict below.
         cls._shutdown(sock)
         try:
             sock.close()
-        except Exception:
+        except BaseException:
             pass # Already closed; never mask the original error.
 
     def run(self):
@@ -535,12 +653,18 @@ class MPVProcess:
 
     def stop(self):
         """Terminate the process."""
-        self.process.terminate()
+        pending = None
+        try:
+            self.process.terminate()
+        except BaseException as ex:
+            pending = ex
         if os.name != 'nt':
             try:
                 os.remove(self.ipc_socket)
             except OSError:
                 pass # Already gone (mpv or a concurrent cleanup removed it).
+        if pending is not None:
+            raise pending
 
 class MPVInter:
     """
@@ -576,6 +700,11 @@ class MPVInter:
         # sleeping until its (default 120s) timeout.
         self._closed = threading.Event()
         self.socket = Socket(ipc_socket, self.event_callback, self._socket_quit)
+        # Synchronous at quit-claim time, before async delivery:
+        # mark closed and wake waiters immediately so is_alive() and
+        # in-flight commands do not see a live connection during the
+        # dispatch window.
+        self.socket._quit_claimed_callback = self._close
         self.socket.start()
 
     def _close(self):
@@ -643,6 +772,7 @@ class MPVInter:
         waits indefinitely. A connection that closes at any stage raises
         BrokenPipeError promptly instead of at the deadline.
         """
+        timeout = _normalize_timeout(timeout)
         deadline = None if timeout is None else time.monotonic() + timeout
 
         def remaining():
@@ -735,10 +865,16 @@ class EventHandler(threading.Thread):
 
     def stop(self, join=True):
         """Terminate the thread."""
-        self.queue.put("quit")
+        pending = None
+        try:
+            self.queue.put("quit")
+        except BaseException as ex:
+            pending = ex
         if join and self.ident is not None and threading.current_thread() is not self:
             # A user callback may block; cleanup must stay bounded.
             self.join(timeout=2)
+        if pending is not None:
+            raise pending
 
     def run(self):
         """Process socket events. Do not run this directly. Use *start*."""
@@ -805,6 +941,12 @@ class MPV:
         # notice a peer death that arrived while handler.start() ran
         # (terminate() itself blocks on the state lock until then).
         self._quit_received = threading.Event()
+        # Set when no terminate() cleanup is in flight; a concurrent
+        # terminate(join=True) waits on it instead of returning while
+        # process/socket teardown is still running.
+        self._cleanup_done = threading.Event()
+        self._cleanup_done.set()
+        self._cleanup_thread = None
         # Started at the end of __init__: a failed connection must not leak
         # this thread, and tasks queued before start are still processed.
         self.event_handler = EventHandler()
@@ -910,11 +1052,14 @@ class MPV:
         quit_received = getattr(self, "_quit_received", None)
         if quit_received is not None:
             quit_received.set()
+        # Teardown first: a blocking (or raising) user callback must
+        # not delay process/socket cleanup. The connection is already
+        # closed at this point, so the callback loses nothing.
         try:
-            if self.quit_callback:
-                self.quit_callback()
-        finally:
             self.terminate(join=False)
+        finally:
+            if self.quit_callback is not None:
+                self.quit_callback()
 
     def is_alive(self):
         """Whether the IPC connection is still usable.
@@ -927,8 +1072,10 @@ class MPV:
         """
         inter = getattr(self, "mpv_inter", None)
         quit_received = getattr(self, "_quit_received", None)
+        gate = getattr(getattr(inter, "socket", None), "_quit_gate", None)
         return (inter is not None and not inter._closed.is_set()
                 and not getattr(self, "_terminated", False)
+                and not (gate is not None and gate.quit_claimed)
                 and not (quit_received is not None and quit_received.is_set()))
 
     def _dispatch_property_change(self, data):
@@ -1037,6 +1184,7 @@ class MPV:
         Returns a unique observer ID needed to destroy the observer.
         On failure no binding is left behind.
         """
+        timeout = _normalize_timeout(timeout)
         with self.observer_lock:
             observer_id = self.observer_id
             self.observer_id += 1
@@ -1048,39 +1196,65 @@ class MPV:
             # The handler must not outlive a failed bind: it would be
             # called for every later property change with nobody waiting.
             self.property_bindings.pop(observer_id, None)
-            if isinstance(ex, Exception):
-                # Any failure after the command may have been sent --
-                # reply timeout, MPVError on a later stage, connection
-                # dropping mid-reply -- can leave the observer
-                # registered server-side, streaming events for the
-                # rest of the session. Only a failure provably before
-                # sending would be safe to skip, and command() does
-                # not distinguish those, so always best-effort
-                # unobserve: for an observer that never registered it
-                # is a harmless no-op, and on a dead connection it
-                # fails fast in the background. IPC commands on one
-                # connection are processed in order, so an unobserve
-                # sent now lands after the observe. The caller must
-                # not wait another timeout for cleanup.
+            # Any failure after the command may have been sent --
+            # including KeyboardInterrupt/SystemExit landing after
+            # observe was written --
+            # reply timeout, MPVError on a later stage, connection
+            # dropping mid-reply -- can leave the observer
+            # registered server-side, streaming events for the
+            # rest of the session. Only a failure provably before
+            # sending would be safe to skip, and command() does
+            # not distinguish those, so always best-effort
+            # unobserve: for an observer that never registered it
+            # is a harmless no-op, and on a dead connection it
+            # fails fast in the background. IPC commands on one
+            # connection are processed in order, so an unobserve
+            # sent now lands after the observe. The caller must
+            # not wait another timeout for cleanup.
+            try:
                 threading.Thread(target=self._best_effort_unobserve,
                                  args=(observer_id,), daemon=True).start()
+            except BaseException:
+                # Thread creation failed: a short synchronous
+                # attempt beats leaking the observer, and must
+                # not mask the original bind failure.
+                try:
+                    self._best_effort_unobserve(observer_id, budget=4)
+                except BaseException:
+                    log.error("synchronous unobserve fallback failed.",
+                              exc_info=1)
             raise
         return observer_id
 
-    def _best_effort_unobserve(self, observer_id):
-        # Two attempts: the first unobserve's 2s budget includes
-        # acquiring the send lock, so a stuck sender can starve it
-        # entirely; retrying once gives the cleanup a second window
-        # after that sender times out. A dead connection
-        # (BrokenPipeError) will not recover, so do not retry it.
-        for _attempt in range(2):
+    def _best_effort_unobserve(self, observer_id, budget=130):
+        # The unobserve budget includes acquiring the send lock, so a
+        # stuck sender can starve an attempt entirely. The old 2x2s
+        # window could not cover its own stated case: a sender stuck
+        # in send for >4s that eventually succeeds (connection stays
+        # alive, observer streams all session). A default-timeout
+        # sender holds the lock up to TIMEOUT seconds, so retry for
+        # budget=130s in a daemon thread; a dead connection
+        # (BrokenPipeError/MPVError) ends it immediately, as does
+        # terminate() closing the inter.
+        deadline = time.monotonic() + budget
+        while True:
+            inter = getattr(self, "mpv_inter", None)
+            if inter is None or inter._closed.is_set():
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
             try:
-                self.command("unobserve_property", observer_id, timeout=2)
+                self.command("unobserve_property", observer_id,
+                             timeout=min(2, remaining))
                 return
             except TimeoutError:
-                continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(1.0, remaining))
             except Exception:
-                return # Peer gone; nothing more can be done.
+                return # Peer gone / rejected; nothing more can be done.
 
     def unbind_property_observer(self, observer_id, timeout=2):
         """
@@ -1091,6 +1265,7 @@ class MPV:
         unobserve command is skipped entirely (mpv keeps the observer,
         whose events then find no binding and are ignored).
         """
+        timeout = _normalize_timeout(timeout)
         try:
             if timeout is None or timeout > 0:
                 self.command("unobserve_property", observer_id, timeout=timeout)
@@ -1131,9 +1306,11 @@ class MPV:
         both: an initial event equal to the pre-bind value is ignored,
         a different first value is a change that already happened.
         """
+        timeout = _normalize_timeout(timeout)
         if timeout is not None and timeout <= 0:
             raise TimeoutError(
                 "property {0!r} did not change within {1}s".format(name, timeout))
+        timeout = _normalize_timeout(timeout)
         deadline = None if timeout is None else time.monotonic() + timeout
         # Reserve a slice of the budget for the unbind so cleanup also
         # finishes inside the deadline.
@@ -1229,10 +1406,18 @@ class MPV:
         or stop anything twice. References are claimed under the state
         lock first; the (bounded) joins happen outside it so a concurrent
         ``command()`` fails fast instead of waiting on cleanup.
+
+        With ``join=True`` this also waits (bounded, 2s) for a quit
+        callback claimed but still being delivered asynchronously, and
+        for a concurrent terminate()'s cleanup, so it does not return
+        while teardown -- or a callback that could resurrect the
+        player -- is still in flight. A blocking user callback past
+        that bound is not waited on forever.
         """
         lock = getattr(self, "_state_lock", None)
         if lock is None:  # __init__ did not get far enough to create it
             return
+        cleanup_done = getattr(self, "_cleanup_done", None)
         with lock:
             # No early return on _terminated: a quit during __init__ can
             # run terminate() before mpv_inter is even assigned, and the
@@ -1243,20 +1428,51 @@ class MPV:
             process, self.mpv_process = self.mpv_process, None
             inter, self.mpv_inter = self.mpv_inter, None
             handler, self.event_handler = self.event_handler, None
-        # Each cleanup step is isolated: one failing (e.g. process.stop
-        # racing socket-file removal) must not skip the rest, whose
-        # references are already claimed above and could never be retried.
-        for label, cleanup in (("process", process), ("connection", inter),
-                               ("event handler", handler)):
-            if cleanup is None:
-                continue
-            try:
-                if cleanup is process:
-                    cleanup.stop()
-                else:
-                    cleanup.stop(join)
-            except Exception:
-                log.error("MPV terminate: %s cleanup failed.", label, exc_info=1)
+            gate = getattr(getattr(inter, "socket", None),
+                           "_quit_gate", None)
+            claimed_any = any(x is not None
+                              for x in (process, inter, handler))
+            if claimed_any and cleanup_done is not None:
+                cleanup_done.clear()
+                self._cleanup_thread = threading.current_thread()
+        pending = None
+        try:
+            # Each cleanup step is isolated -- even for BaseException:
+            # one failing (process.stop raising KeyboardInterrupt)
+            # must not skip the rest, whose references are already
+            # claimed above and could never be retried. The first
+            # BaseException is re-raised after all steps ran.
+            for label, cleanup in (("process", process),
+                                   ("connection", inter),
+                                   ("event handler", handler)):
+                if cleanup is None:
+                    continue
+                try:
+                    if cleanup is process:
+                        cleanup.stop()
+                    else:
+                        cleanup.stop(join)
+                except BaseException as ex:
+                    log.error("MPV terminate: %s cleanup failed.",
+                              label, exc_info=1)
+                    if pending is None and not isinstance(ex, Exception):
+                        pending = ex
+            if join and gate is not None:
+                gate.wait_delivery(timeout=2)
+            if join and not claimed_any and cleanup_done is not None \
+                    and threading.current_thread() is not getattr(
+                        self, "_cleanup_thread", None):
+                # Another thread's cleanup is in flight; do not report
+                # teardown complete before it is.
+                cleanup_done.wait(timeout=10)
+        finally:
+            if claimed_any and cleanup_done is not None:
+                with lock:
+                    if self._cleanup_thread is threading.current_thread():
+                        self._cleanup_thread = None
+                cleanup_done.set()
+        if pending is not None:
+            raise pending
 
     def command(self, command, *args, timeout=TIMEOUT):
         """

@@ -351,8 +351,8 @@ def _close_connections(connections):
     for conn in connections:
         try:
             conn.close()
-        except OSError:
-            pass
+        except Exception:
+            pass  # 关闭是 best-effort，绝不能掩盖原结果/中断清理
 
 
 def _connection_has_unread_data(conn):
@@ -362,20 +362,35 @@ def _connection_has_unread_data(conn):
     响应的解析（desync）；FIN 可读同理是死连接。TLS 已解密缓冲
     用 pending() 查，底层 socket 用 select 非阻塞查。
     """
-    sock = getattr(conn, 'sock', None)
+    try:
+        sock = getattr(conn, 'sock', None)
+        pending = getattr(sock, 'pending', None) if sock is not None \
+            else None
+    except Exception:
+        return True  # 属性访问本身抛错：无法确证，保守判死
     if sock is None:
         return True  # 无 socket 的连接已死，绝不能借出
-    try:
-        pending = sock.pending()
-        if isinstance(pending, int) and pending > 0:
+    if callable(pending):
+        # pending() 是 TLS 已解密缓冲的唯一窗口：它抛错（SSLError
+        # 等）或返回非 int 时无法确证缓冲为空，绝不能退回 fd
+        # poll——解密字节可能全在用户态缓冲里、fd 上毫无动静，
+        # 照样借出就是 desync。普通 socket 没有 pending 方法，
+        # 才走下面的 fd 检查。
+        try:
+            buffered = pending()
+        except Exception:
             return True
-    except (AttributeError, OSError, ValueError):
-        pass
+        if type(buffered) is not int or buffered < 0:
+            return True  # 返回值不可信：保守当作不可复用
+        if buffered > 0:
+            return True
     try:
         fileno = sock.fileno()
-    except (AttributeError, OSError, ValueError):
+    except Exception:
         return True  # 检查失败保守当作不可复用（与 poll 失败一致）
-    if not isinstance(fileno, int) or fileno < 0:
+    # bool 是 int 子类：fileno()=True 会去 poll fd 1（stdout），
+    # 必须用 type 精确判 int。负数/超大值同理不可信。
+    if type(fileno) is not int or fileno < 0:
         return True  # fd 已关/无效：死连接，不能借出
     try:
         if hasattr(select, 'poll'):
@@ -387,15 +402,21 @@ def _connection_has_unread_data(conn):
             return bool(poller.poll(0))
         readable, _, _ = select.select([sock], [], [], 0)
         return bool(readable)
-    except (OSError, ValueError, TypeError):
-        # 检查本身失败（fd 已关等）：保守当作不可复用，宁可新建
-        # 连接也不能借出可能 desync 的。
+    except Exception:
+        # 检查本身失败（fd 已关、fileno 超大 OverflowError 等）：
+        # 保守当作不可复用，宁可新建连接也不能借出可能 desync 的，
+        # 更不能让异常穿透把已 pop 出池的连接丢弃不关。
         return True
 
 
 def _pool_entry_alive(entry, now):
     conn, stamp, born = entry
-    return conn.sock is not None and now - stamp <= _HTTP_POOL_IDLE_SEC \
+    try:
+        has_sock = getattr(conn, 'sock', None) is not None
+    except Exception:
+        has_sock = False
+    return has_sock \
+        and now - stamp <= _HTTP_POOL_IDLE_SEC \
         and now - born <= _HTTP_POOL_MAX_LIFE_SEC \
         and not _connection_has_unread_data(conn)
 
@@ -452,7 +473,7 @@ def _take_http_connection(key, timeout):
         conn.timeout = timeout
         try:
             conn.sock.settimeout(timeout)
-        except OSError:
+        except (OSError, AttributeError):
             pass
         return conn, True, chosen[2]
     return _new_http_connection(key, timeout), False, now
@@ -731,7 +752,9 @@ class _RedirectState:
     def __init__(self, redirects=0):
         self.redirects = redirects
         self.pending = None  # (url, method, body, headers)
-        self._seen_request = False  # 是否已服务过一条逻辑请求链
+        # 同一 state 被显式共享给并发请求时跳数增减也要原子，
+        # 上限才能真正界住总跳数。
+        self._lock = threading.Lock()
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -749,7 +772,15 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def __init__(self, state=None):
         super().__init__()
+        # 构造时携带的 state（池化回退的已跟随跳数）只供第一条
+        # 逻辑请求链使用，之后每条链各自新建，见 _begin_request。
+        # self.state 仅是“最近一条链”的引用（供调用方/测试查看
+        # pending 与跳数），权威状态挂在请求对象上随链传递：
+        # handler/opener 被多线程共享时各链互不干扰，不再有共享
+        # 计数器被并发重置/累加、跳数上限失效甚至递归爆栈。
         self.state = state or _RedirectState()
+        self._preset_state = self.state
+        self._state_lock = threading.Lock()
 
     def http_error_301(self, req, fp, code, msg, hdrs):
         return self._follow_redirect(req, fp, code, msg, hdrs)
@@ -759,28 +790,42 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def http_request(self, req):
         # opener 对每条请求（含直达、不重定向的）都会走 request
-        # 链：handler 复用时在这里重置上一条逻辑请求的跳数/
-        # pending。只在 _follow_redirect 里重置的话，先跟随一次
-        # 重定向、再发直达请求，pending 会残留旧目标被重试误用。
-        # 重定向生成的请求与 _urllib_request 的重试都打了同一
-        # state 标记，_begin_request 对它们不重置。
+        # 链：在这里为本条逻辑请求链绑定状态。只在重定向时绑定
+        # 的话，先跟随一次重定向、再发直达请求，旧 pending/跳数
+        # 会残留被下一条链误用。
         self._begin_request(req)
         return req
 
     https_request = http_request
 
     def _begin_request(self, req):
-        # handler 被复用服务下一条逻辑请求时重置跳数/pending，
-        # 否则状态随实例累积、第 11 条单跳重定向就误报超限。
-        # 本链的后续跳（redirect_request 打了标记）与 _urllib_request
-        # 的重试（打了同一 state 标记）不重置，跳数继续累计；
-        # 构造时携带的初始跳数（池化回退）只在第一条链生效。
-        if getattr(req, '_etlp_redirect_state', None) is self.state:
-            return
-        if self.state._seen_request:
-            self.state.redirects = 0
-            self.state.pending = None
-        self.state._seen_request = True
+        """返回 req 所属逻辑请求链的 _RedirectState，幂等。
+
+        同一请求对象重复调用（http_request 后 _follow_redirect
+        再调、或直达 redirect_request）返回同一 state，绝不重置
+        预置跳数。链的后续跳与 _urllib_request 的重试通过
+        _etlp_redirect_state 显式携带同一 state，跳数继续累计。
+        未标记的新请求是新逻辑链：第一条链用构造时预置的 state
+        （含池化回退跳数），其后每条链新建零状态，旧 pending/
+        跳数不泄漏到下一条链——哪怕第一条链是显式标记或直达
+        redirect_request 开始的，预置 state 也随之消费掉。
+        """
+        attached = getattr(req, '_etlp_chain_state', None)
+        if isinstance(attached, _RedirectState):
+            return attached
+        explicit = getattr(req, '_etlp_redirect_state', None)
+        if not isinstance(explicit, _RedirectState):
+            explicit = None  # 垃圾标记不当状态用
+        with self._state_lock:
+            preset, self._preset_state = self._preset_state, None
+            state = explicit if explicit is not None \
+                else preset or _RedirectState()
+            self.state = state
+        try:
+            req._etlp_chain_state = state
+        except AttributeError:
+            pass  # 无法挂属性的请求对象靠显式标记/预置消费兜底
+        return state
 
     def _follow_redirect(self, req, fp, code, msg, hdrs):
         self._begin_request(req)
@@ -796,6 +841,9 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return self.parent.open(new, timeout=req.timeout)
 
     def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+        # 直达调用（未经 http_request）也算一条链的开始：绑定/
+        # 消费预置状态，否则 stale pending 会泄漏到下一条链。
+        state = self._begin_request(req)
         newurl = safe_url(newurl)
         if urllib.parse.urlsplit(newurl).scheme.lower() not in ('http', 'https'):
             return None  # 交给默认错误处理抛 HTTPError，绝不跟随
@@ -815,8 +863,10 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             drop = ('content-length',)  # 由 http.client 按 body 重算
         else:
             return None
-        self.state.redirects += 1
-        if self.state.redirects > _MAX_REDIRECTS:
+        with state._lock:
+            state.redirects += 1
+            over_limit = state.redirects > _MAX_REDIRECTS
+        if over_limit:
             raise ConnectionError(
                 f'too many redirects: {_mask_url_userinfo(req.full_url)}')
         headers = {k: v for k, v in req.headers.items()
@@ -824,11 +874,12 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         newurl, userinfo_headers = _extract_userinfo(newurl, override=True)
         headers = _headers_for_redirect(req.full_url, newurl, headers)
         headers.update(userinfo_headers or {})
-        self.state.pending = (newurl, new_method, body, dict(headers))
+        state.pending = (newurl, new_method, body, dict(headers))
         new = _make_request(
             newurl, data=body, headers=headers, method=new_method,
             origin_req_host=req.origin_req_host, unverifiable=True)
-        new._etlp_redirect_state = self.state
+        new._etlp_redirect_state = state
+        new._etlp_chain_state = state
         # 重定向响应体没人需要：限量读掉并关闭，避免标准库 fp.read()
         # 把大 body 全量读入内存。走到这里说明方法/状态允许跟随。
         try:
@@ -882,9 +933,13 @@ def _build_http_opener(proxy='', redirect_handler=None):
 # 错误状态变成 ConnectionError 整请求重试、重定向不跟随、
 # 不需要 body 的成功请求抛错，与 urllib 路径不一致。相邻形态
 # 同理：Windows 的 ConnectionAbortedError(10053)、TLS 突然关闭
-# 的 ssl.SSLError/SSLEOFError、畸形 chunk 大小的 ValueError
-# （http.client 解析 chunk 头失败）都是"状态码可信、body 截断"。
+# 的 ssl.SSLError/SSLEOFError 都是"状态码可信、body 截断"。
+# chunk 形态要分清：畸形 chunk-size（如 zz）被 http.client 转成
+# IncompleteRead，而 chunk-size/trailer 行超过 64KiB 抛的是
+# LineTooLong（HTTPException 子类，不是 ValueError）——漏了它，
+# 错误状态会丢状态码变 ConnectionError、重定向不跟随。
 _TRUNCATED_BODY_ERRORS = (http.client.IncompleteRead,
+                          http.client.LineTooLong,
                           ConnectionResetError, ConnectionAbortedError,
                           BrokenPipeError, TimeoutError, ssl.SSLError)
 
@@ -900,12 +955,15 @@ def _read_pooled_body(response, status, need_body):
         return b'', False
     length = response.length
     if need_body and 200 <= status < 300:
+        # 有意不对称：调用方需要完整 body 时截断必须抛错（走
+        # 传输失败重试/契约异常），不能把 partial 当成功返回；
+        # 下面不需要 body/错误/重定向分支才吞截断保状态码。
         return response.read(), True
     if 200 <= status < 300 and not need_body:
         if length is not None and length <= _HTTP_POOL_REUSE_MAX_BODY:
             try:
                 data = response.read()
-            except _TRUNCATED_BODY_ERRORS + (ValueError,) as e:
+            except _TRUNCATED_BODY_ERRORS as e:
                 # body 本就不需要：请求已成功，截断（FIN/RST/超时）
                 # 只影响连接复用，不能把“发完不管”变成重试/抛错
                 # （与 urllib 一致）。RST 时已读字节可能随异常丢失，
@@ -921,6 +979,18 @@ def _read_pooled_body(response, status, need_body):
     # 保留已读 chunks 按截断处理（错误抛带状态码的 HTTPError、
     # 重定向照常跟随、瞬时状态照常退避重试），与 urllib 路径
     # _cap_http_error 的语义一致，不当传输失败整请求重试。
+    if length == 0:
+        # 零长 body 也必须 read(0) 一次：http.client 靠这次读
+        # 关闭 fp 并把连接状态从 _CS_REQ_SENT 复位。跳过它就
+        # 回池的话，下一次请求会先把请求（含 POST body）全发
+        # 出去再抛 CannotSendRequest，调用方重试即重复副作用。
+        # 304/HEAD 等 length 被强制为 0 的形态同理。2xx 分支
+        # 上面已无条件 read()，所以只有错误/重定向/304 中招。
+        try:
+            response.read(0)
+        except _TRUNCATED_BODY_ERRORS as e:
+            return getattr(e, 'partial', None) or b'', False
+        return b'', True
     limit = min(length, _ERROR_BODY_MAX) if length is not None \
         else _ERROR_BODY_MAX + 1
     chunks, received = [], 0
@@ -930,7 +1000,7 @@ def _read_pooled_body(response, status, need_body):
     while received < limit:
         try:
             chunk = reader(limit - received)
-        except _TRUNCATED_BODY_ERRORS + (ValueError,) as e:
+        except _TRUNCATED_BODY_ERRORS as e:
             chunks.append(getattr(e, 'partial', None) or b'')
             data = b''.join(chunks)[:_ERROR_BODY_MAX]
             return data, False
@@ -993,7 +1063,17 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
                 status, reason, response_headers = response.status, response.reason, response.msg
                 length = response.length
                 data, consumed = _read_pooled_body(response, status, need_body)
+                # consumed 只说明字节数对得上；fp 没关（isclosed
+                # 为假）说明 http.client 状态机还没复位，连接回池
+                # 后下一次请求会 CannotSendRequest。两道都过才回池
+                # （无 isclosed 的假响应以 consumed 为准）。
+                isclosed = getattr(response, 'isclosed', None)
+                try:
+                    fp_closed = not callable(isclosed) or isclosed()
+                except Exception:
+                    fp_closed = False
                 reusable = consumed and not response.will_close and method != 'HEAD' \
+                    and fp_closed \
                     and len(data) <= _HTTP_POOL_REUSE_MAX_BODY \
                     and (length is None or length <= _HTTP_POOL_REUSE_MAX_BODY) \
                     and not _connection_has_unread_data(conn)

@@ -1702,10 +1702,6 @@ class FifthReviewNetTest(_NetToolsServerBase):
         self.assertNotIn('secretcookie', output.getvalue())
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class SixthReviewNetTest(_NetToolsServerBase):
     """第六轮审查修复的回归测试（旧代码上应失败）。"""
 
@@ -1742,6 +1738,7 @@ class SixthReviewNetTest(_NetToolsServerBase):
             self.assertIn(name, received, name)
 
     def test_truncated_body_error_family(self):
+        import http.client
         import ssl as ssl_module
 
         class RaisingReply(_FakeReply):
@@ -1754,10 +1751,13 @@ class SixthReviewNetTest(_NetToolsServerBase):
 
             read1 = read
 
+        # 畸形 chunk-size 在真实 http.client 里是 IncompleteRead，
+        # chunk-size/trailer 超长是 LineTooLong；ValueError 是
+        # 假绿 mock（第七轮已删，真实形态见 SeventhReviewNetTest）。
         errors = (ConnectionAbortedError('aborted'),
                   ssl_module.SSLError('tls'),
                   ssl_module.SSLEOFError('eof'),
-                  ValueError('invalid chunk size'))
+                  http.client.LineTooLong('chunk size'))
         for error in errors:
             for status, need_body in ((404, True), (302, True),
                                       (200, False)):
@@ -1790,14 +1790,22 @@ class SixthReviewNetTest(_NetToolsServerBase):
         # 删掉 poll 分支也能靠 except 返回 True 通过）。
         if not hasattr(net_tools.select, 'poll'):
             self.skipTest('no select.poll')
+        try:
+            import fcntl
+        except ImportError:
+            self.skipTest('no fcntl')
         left, right = socket.socketpair()
         high = None
         try:
+            # F_DUPFD 原子地复制到 >=1025 的最低空闲 fd，绝不
+            # dup2 到固定 1025——该 fd 若已被占用会被静默顶掉，
+            # 关掉别人的文件/socket。
             try:
-                os.dup2(left.fileno(), 1025)
+                high_fd = fcntl.fcntl(left.fileno(), fcntl.F_DUPFD, 1025)
             except OSError:
-                self.skipTest('cannot dup2 to high fd')
-            high = socket.socket(fileno=1025)
+                self.skipTest('cannot dup to high fd')
+            self.assertGreaterEqual(high_fd, 1025)
+            high = socket.socket(fileno=high_fd)
             conn = _FakeConn()
             conn.sock = high
             try:
@@ -1868,3 +1876,720 @@ class SixthReviewNetTest(_NetToolsServerBase):
             with self.assertRaises(TypeError):
                 dl.get_size()
         self.assertNotIn('secretcookie', output.getvalue())
+
+
+class SeventhReviewNetTest(_NetToolsServerBase):
+    """第七轮审查修复的回归测试（旧代码上应失败）。"""
+
+    def _raw_server(self, responses):
+        """原始 socket 服务端：按请求顺序回 responses，记录请求。
+
+        记录 (连接序号, 请求行, body)，可断言连接复用与命中次数
+        （含 POST 是否被重复发送）。超出 responses 的请求回 500，
+        让多余命中显形而不是挂死。
+        """
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(5)
+        requests = []
+        lock = threading.Lock()
+        conn_seq = [0]
+
+        def handle(conn, cid):
+            buf = b''
+            conn.settimeout(5)
+            try:
+                while True:
+                    while b'\r\n\r\n' not in buf:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            return
+                        buf += chunk
+                    head, buf = buf.split(b'\r\n\r\n', 1)
+                    length = 0
+                    for line in head.split(b'\r\n')[1:]:
+                        if line.lower().startswith(b'content-length:'):
+                            length = int(line.split(b':', 1)[1])
+                    while len(buf) < length:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            return
+                        buf += chunk
+                    body, buf = buf[:length], buf[length:]
+                    with lock:
+                        index = len(requests)
+                        requests.append(
+                            (cid, head.split(b'\r\n')[0], body))
+                    response = responses[index] if index < len(responses) \
+                        else b'HTTP/1.1 500 Extra\r\nContent-Length: 0\r\n\r\n'
+                    conn.sendall(response)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                with lock:
+                    conn_seq[0] += 1
+                    cid = conn_seq[0]
+                threading.Thread(target=handle, args=(conn, cid),
+                                 daemon=True).start()
+
+        threading.Thread(target=serve, daemon=True).start()
+        self.addCleanup(listener.close)
+        return f'http://127.0.0.1:{listener.getsockname()[1]}', requests
+
+    _OK = b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}'
+
+    def test_cl0_error_redirect_304_reuse_real_wire(self):
+        # H1：CL=0 的错误/重定向/304 响应没被 read 过就回池，
+        # 连接状态停在 _CS_REQ_SENT，下一次请求先全量发出
+        # （含 POST body）再 CannotSendRequest，重试即重复副作用。
+        cases = [
+            # (首响应, 首请求方法/body, 首请求期望)
+            (b'HTTP/1.1 404 NF\r\nContent-Length: 0\r\n\r\n',
+             'GET', None, 404),
+            (b'HTTP/1.1 404 NF\r\nContent-Length: 0\r\n\r\n',
+             'POST', b'{"a":1}', 404),
+            (b'HTTP/1.1 304 NM\r\nContent-Length: 0\r\n\r\n',
+             'GET', None, 304),
+            # 304 声明 CL>0 时 length 被 http.client 强制为 0，
+            # 同一形态。
+            (b'HTTP/1.1 304 NM\r\nContent-Length: 5\r\n\r\n',
+             'GET', None, 304),
+            (b'HTTP/1.1 302 F\r\nContent-Length: 0\r\n'
+             b'Location: /final\r\n\r\n', 'GET', None, 'redirect'),
+            (b'HTTP/1.1 307 F\r\nContent-Length: 0\r\n'
+             b'Location: /final\r\n\r\n', 'POST', b'{"a":1}', 'redirect'),
+            (b'HTTP/1.1 308 F\r\nContent-Length: 0\r\n'
+             b'Location: /final\r\n\r\n', 'POST', b'{"a":1}', 'redirect'),
+        ]
+        for first, method, body, expected in cases:
+            with self.subTest(first=first.split(b'\r\n')[0], method=method):
+                net_tools.close_http_pool()
+                base, requests = self._raw_server(
+                    [first, self._OK, self._OK])
+                if expected == 'redirect':
+                    data = net_tools._pooled_request(
+                        base + '/x', method, body, {}, timeout=2, retry=1)
+                    self.assertEqual(data, b'{}')
+                else:
+                    with self.assertRaises(urllib.error.HTTPError) as raised:
+                        net_tools._pooled_request(
+                            base + '/x', method, body, {},
+                            timeout=2, retry=1)
+                    self.assertEqual(raised.exception.code, expected)
+                    raised.exception.close()
+                # 紧接着的 POST 必须在同一连接上成功且只发一次。
+                data = net_tools._pooled_request(
+                    base + '/y', 'POST', b'{"b":2}', {},
+                    timeout=2, retry=1)
+                self.assertEqual(data, b'{}')
+                paths = [line.split(b' ')[1] for _, line, _ in requests]
+                expected_paths = [b'/x', b'/final', b'/y'] \
+                    if expected == 'redirect' else [b'/x', b'/y']
+                self.assertEqual(paths, expected_paths)
+                # 全部请求同一连接（真复用，不是关掉重连蒙混）。
+                self.assertEqual(len({cid for cid, _, _ in requests}), 1)
+                # POST body 各只出现一次，无重复副作用。
+                bodies = [req_body for _, _, req_body in requests
+                          if req_body]
+                self.assertEqual(bodies.count(b'{"b":2}'), 1)
+                if body:
+                    # 307/308 跟随保留 body（/x 与 /final 各一份），
+                    # 其余只发一次。
+                    self.assertEqual(
+                        bodies.count(body),
+                        2 if expected == 'redirect' else 1)
+
+    def test_cl0_transient_and_success_reuse_real_wire(self):
+        # 瞬时 503 CL=0 重试必须同连接成功、只命中两次；
+        # 200/204 CL=0（need_body 与否）本来就 read 过，保持复用。
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n'
+            b'Retry-After: 0\r\n\r\n', self._OK])
+        data = net_tools._pooled_request(base + '/x', 'GET', None, {},
+                                         timeout=2, retry=2)
+        self.assertEqual(data, b'{}')
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(len({cid for cid, _, _ in requests}), 1)
+        for first, need_body in (
+                (b'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n', True),
+                (b'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n', False),
+                (b'HTTP/1.1 204 NC\r\nContent-Length: 0\r\n\r\n', True),
+                (b'HTTP/1.1 204 NC\r\nContent-Length: 0\r\n\r\n', False)):
+            with self.subTest(first=first.split(b'\r\n')[0],
+                              need_body=need_body):
+                net_tools.close_http_pool()
+                base, requests = self._raw_server([first, self._OK])
+                net_tools._pooled_request(base + '/x', 'GET', None, {},
+                                          timeout=2, retry=1,
+                                          need_body=need_body)
+                data = net_tools._pooled_request(
+                    base + '/y', 'POST', b'{}', {}, timeout=2, retry=1)
+                self.assertEqual(data, b'{}')
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(len({cid for cid, _, _ in requests}), 1)
+
+    def test_cl0_adjacent_variants_real_wire(self):
+        # 相邻形态：chunked 空 body 错误、301 POST 转 GET、
+        # HEAD 重定向（不回池但必须成功）、429 CL=0 POST 重试。
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 404 NF\r\nTransfer-Encoding: chunked\r\n\r\n'
+            b'0\r\n\r\n', self._OK])
+        with self.assertRaises(urllib.error.HTTPError):
+            net_tools._pooled_request(base + '/x', 'GET', None, {},
+                                      timeout=2, retry=1)
+        self.assertEqual(net_tools._pooled_request(
+            base + '/y', 'POST', b'{}', {}, timeout=2, retry=1), b'{}')
+        self.assertEqual(len({cid for cid, _, _ in requests}), 1)
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 301 M\r\nContent-Length: 0\r\n'
+            b'Location: /final\r\n\r\n', self._OK, self._OK])
+        self.assertEqual(net_tools._pooled_request(
+            base + '/x', 'POST', b'{"a":1}', {}, timeout=2, retry=1),
+            b'{}')
+        self.assertEqual(net_tools._pooled_request(
+            base + '/y', 'POST', b'{}', {}, timeout=2, retry=1), b'{}')
+        self.assertEqual([line.split(b' ')[0] for _, line, _ in requests],
+                         [b'POST', b'GET', b'POST'])
+        self.assertEqual(len({cid for cid, _, _ in requests}), 1)
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 302 F\r\nContent-Length: 0\r\n'
+            b'Location: /final\r\n\r\n', self._OK])
+        self.assertEqual(net_tools._pooled_request(
+            base + '/x', 'HEAD', None, {}, timeout=2, retry=1), b'')
+        self.assertEqual(len(requests), 2)
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 429 Slow\r\nContent-Length: 0\r\n'
+            b'Retry-After: 0\r\n\r\n', self._OK])
+        self.assertEqual(net_tools._pooled_request(
+            base + '/x', 'POST', b'{}', {}, timeout=2, retry=2), b'{}')
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(len({cid for cid, _, _ in requests}), 1)
+
+    def test_cl0_read_zero_is_called(self):
+        # 单元级区分：length==0 也必须 read(0) 关 fp，旧实现
+        # 循环不进、一次都不读却报 consumed。
+        for status in (302, 304, 404, 503):
+            reply = _FakeReply(status=status, body=b'')
+            data, consumed = net_tools._read_pooled_body(reply, status, True)
+            self.assertEqual((data, consumed), (b'', True), status)
+            self.assertEqual(reply.read_amts, [0], status)
+
+    def test_line_too_long_truncation_real_wire(self):
+        # M4：chunk-size/trailer 行 >64KiB 抛 LineTooLong，
+        # 不是 ValueError；错误保状态码、重定向照常跟随、
+        # 不需要 body 的成功不抛错，整请求不重试。
+        long_line = b'f' * 70000
+        # 404 + 超长 chunk-size：带状态码 HTTPError，只命中一次。
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 404 NF\r\nTransfer-Encoding: chunked\r\n\r\n'
+            + long_line + b'\r\n'])
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            net_tools._pooled_request(base + '/x', 'GET', None, {},
+                                      timeout=2, retry=3)
+        self.assertEqual(raised.exception.code, 404)
+        raised.exception.close()
+        self.assertEqual(len(requests), 1)
+        # 404 + 超长 trailer：已读 chunk 保留在错误体里。
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 404 NF\r\nTransfer-Encoding: chunked\r\n\r\n'
+            b'5\r\nhello\r\n0\r\nX-T: ' + long_line + b'\r\n\r\n'])
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            net_tools._pooled_request(base + '/x', 'GET', None, {},
+                                      timeout=2, retry=3)
+        self.assertEqual(raised.exception.code, 404)
+        self.assertIn(b'hello', raised.exception.read())
+        raised.exception.close()
+        self.assertEqual(len(requests), 1)
+        # 302 + 超长 trailer：照常跟随到目标。
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 302 F\r\nLocation: ' + self.base.encode()
+            + b'/final\r\nTransfer-Encoding: chunked\r\n\r\n'
+            b'5\r\nhello\r\n0\r\nX-T: ' + long_line + b'\r\n\r\n'])
+        data = net_tools._pooled_request(base + '/x', 'GET', None, {},
+                                         timeout=2, retry=1)
+        self.assertIn(b'/final', data)
+        # 200 不需要 body + 超长 chunk-size + POST：成功不抛错。
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
+            + long_line + b'\r\n'])
+        net_tools._pooled_request(base + '/x', 'POST', b'{}', {},
+                                  timeout=2, retry=1, need_body=False)
+        self.assertEqual(net_tools._http_pool, {})
+        # 畸形 chunk-size（zz）真实形态是 IncompleteRead：
+        # 同样保状态码（旧注释误称 ValueError）。
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 404 NF\r\nTransfer-Encoding: chunked\r\n\r\n'
+            b'zz\r\nhello\r\n'])
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            net_tools._pooled_request(base + '/x', 'GET', None, {},
+                                      timeout=2, retry=3)
+        self.assertEqual(raised.exception.code, 404)
+        raised.exception.close()
+        self.assertEqual(len(requests), 1)
+
+    def test_line_too_long_transient_retry_and_redirect(self):
+        # 瞬时 503 + 超长 trailer：保状态走退避重试（新连接），
+        # 不是传输失败；302 + 超长 chunk-size 同样跟随。
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 503 Busy\r\nRetry-After: 0\r\n'
+            b'Transfer-Encoding: chunked\r\n\r\n'
+            b'5\r\nhello\r\n0\r\nX-T: ' + b'f' * 70000 + b'\r\n\r\n',
+            self._OK])
+        self.assertEqual(net_tools._pooled_request(
+            base + '/x', 'GET', None, {}, timeout=2, retry=2), b'{}')
+        self.assertEqual(len(requests), 2)
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 302 F\r\nLocation: ' + self.base.encode()
+            + b'/final\r\nTransfer-Encoding: chunked\r\n\r\n'
+            + b'f' * 70000 + b'\r\n'])
+        data = net_tools._pooled_request(base + '/x', 'GET', None, {},
+                                         timeout=2, retry=1)
+        self.assertIn(b'/final', data)
+
+    def test_need_body_truncation_still_raises(self):
+        # 有意不对称：需要完整 body 时 LineTooLong/IncompleteRead
+        # 走传输失败契约（ConnectionError），不把 partial 当成功。
+        net_tools.close_http_pool()
+        base, requests = self._raw_server([
+            b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
+            + b'f' * 70000 + b'\r\n'])
+        with self.assertRaises(ConnectionError):
+            net_tools._pooled_request(base + '/x', 'GET', None, {},
+                                      timeout=2, retry=1, need_body=True)
+        # ValueError 不再被当截断吞掉（真实 chunk 解析不抛它，
+        # 吞掉只会掩盖编程错误）。
+        class _ValueReply(_FakeReply):
+            def read(self, amt=None):
+                raise ValueError('bug')
+
+            read1 = read
+
+        with self.assertRaises(ValueError):
+            net_tools._read_pooled_body(_ValueReply(status=404, body=b''),
+                                        404, True)
+
+    def test_begin_request_idempotent_preserves_preset(self):
+        # M5：_begin_request 双调（http_request + _follow_redirect）
+        # 不能清掉预置跳数；未标记首请求 + 重定向同样保留。
+        state = net_tools._RedirectState(
+            redirects=net_tools._MAX_REDIRECTS)
+        handler = net_tools._SafeRedirectHandler(state)
+        req = net_tools._make_request(f'{self.base}/loop-a', method='GET')
+        self.assertIs(handler._begin_request(req), state)
+        self.assertIs(handler._begin_request(req), state)
+        self.assertEqual(state.redirects, net_tools._MAX_REDIRECTS)
+        # 预置已满：第一跳即超限，只命中一次（旧实现双调重置
+        # 后会绕圈 11 次）。上面单元断言已消费预置，集成部分
+        # 用新的 handler/state。
+        handler = net_tools._SafeRedirectHandler(net_tools._RedirectState(
+            redirects=net_tools._MAX_REDIRECTS))
+        opener = net_tools._build_http_opener('', handler)
+        with self.assertRaises(ConnectionError):
+            opener.open(f'{self.base}/loop-a', timeout=5)
+        self.assertEqual(_Handler.hits.get('/loop-a', 0), 1)
+        # 之后的新逻辑链从零开始，不带 stale 跳数/pending。
+        response = opener.open(f'{self.base}/redirect', timeout=5)
+        try:
+            result = json.loads(response.read().decode())
+        finally:
+            response.close()
+        self.assertEqual(result['path'], '/json')
+        self.assertEqual(handler.state.redirects, 1)
+
+    def test_garbage_redirect_state_marker_ignored(self):
+        handler = net_tools.FollowHTTPRedirectHandler()
+        req = net_tools._make_request(f'{self.base}/redirect',
+                                      method='GET')
+        req._etlp_redirect_state = 'garbage'
+        req._etlp_chain_state = object()
+        state = handler._begin_request(req)
+        self.assertIsInstance(state, net_tools._RedirectState)
+        self.assertEqual(state.redirects, 0)
+
+    def test_marked_first_chain_does_not_leak_stale_state(self):
+        # 首链显式标记（_urllib_request 形态）：旧实现从不置
+        # _seen_request，下一条未标记链继承 stale 跳数误报超限。
+        handler = net_tools.FollowHTTPRedirectHandler()
+        opener = net_tools._build_http_opener('', handler)
+        external = net_tools._RedirectState(
+            redirects=net_tools._MAX_REDIRECTS - 1)
+        req = net_tools._make_request(f'{self.base}/redirect',
+                                      method='GET')
+        req._etlp_redirect_state = external
+        response = opener.open(req, timeout=5)
+        response.read()
+        response.close()
+        self.assertEqual(external.redirects, net_tools._MAX_REDIRECTS)
+        self.assertIsNotNone(external.pending)
+        for _ in range(3):
+            response = opener.open(f'{self.base}/redirect', timeout=5)
+            try:
+                result = json.loads(response.read().decode())
+            finally:
+                response.close()
+            self.assertEqual(result['path'], '/json')
+            self.assertEqual(handler.state.redirects, 1)
+            self.assertIsNot(handler.state, external)
+
+    def test_direct_redirect_request_does_not_leak_stale_state(self):
+        # 直达 redirect_request（未经 http_request）开始的链：
+        # 其 pending/跳数不能残留到下一条直达请求（旧实现从不
+        # 置 _seen_request，下一条链不重置）。
+        handler = net_tools.FollowHTTPRedirectHandler()
+        req = net_tools._make_request(f'{self.base}/a', method='GET')
+        fp = mock.Mock()
+        fp.read.return_value = b''
+        new = handler.redirect_request(req, fp, 302, 'found', {},
+                                       f'{self.base}/b')
+        self.assertIsNotNone(new)
+        self.assertIsNotNone(handler.state.pending)
+        opener = net_tools._build_http_opener('', handler)
+        response = opener.open(f'{self.base}/json', timeout=5)
+        response.read()
+        response.close()
+        self.assertIsNone(handler.state.pending)
+        self.assertEqual(handler.state.redirects, 0)
+        # 预置跳数对直达链生效且消费掉，下一条链从零开始。
+        state = net_tools._RedirectState(
+            redirects=net_tools._MAX_REDIRECTS)
+        handler = net_tools._SafeRedirectHandler(state)
+        req = net_tools._make_request(f'{self.base}/loop-a', method='GET')
+        fp = mock.Mock()
+        fp.read.return_value = b''
+        with self.assertRaises(ConnectionError):
+            handler.redirect_request(req, fp, 302, 'found', {},
+                                     f'{self.base}/loop-b')
+        opener = net_tools._build_http_opener('', handler)
+        response = opener.open(f'{self.base}/redirect', timeout=5)
+        try:
+            result = json.loads(response.read().decode())
+        finally:
+            response.close()
+        self.assertEqual(result['path'], '/json')
+        self.assertEqual(handler.state.redirects, 1)
+        # 直达链的 pending 不泄漏：直达请求后 pending 为空。
+        response = opener.open(f'{self.base}/json', timeout=5)
+        response.read()
+        response.close()
+        self.assertIsNone(handler.state.pending)
+        self.assertEqual(handler.state.redirects, 0)
+
+    def test_shared_opener_concurrent_redirects_bounded(self):
+        # 交错两条链（并发的确定性版本）：B 开始不能重置 A 的
+        # 跳数，A/B 计数互不干扰（旧共享 state 在此必失败）。
+        handler = net_tools.FollowHTTPRedirectHandler()
+        fp = mock.Mock()
+        fp.read.return_value = b''
+        req_a = net_tools._make_request(f'{self.base}/loop-a',
+                                        method='GET')
+        state_a = handler._begin_request(req_a)
+        next_a = handler.redirect_request(req_a, fp, 302, 'found', {},
+                                          f'{self.base}/loop-b')
+        req_b = net_tools._make_request(f'{self.base}/loop-a',
+                                        method='GET')
+        state_b = handler._begin_request(req_b)
+        self.assertIsNot(state_a, state_b)
+        handler.redirect_request(req_b, fp, 302, 'found', {},
+                                 f'{self.base}/loop-b')
+        handler.redirect_request(next_a, fp, 302, 'found', {},
+                                 f'{self.base}/loop-a')
+        self.assertEqual(state_a.redirects, 2)
+        self.assertEqual(state_b.redirects, 1)
+        # 共享 opener 多线程：各链独立计数，循环重定向每条链
+        # 都在上限内以 ConnectionError 收尾，不递归爆栈、
+        # 总命中被界住（旧共享计数器被并发重置可绕圈上百次）。
+        handler = net_tools.FollowHTTPRedirectHandler()
+        opener = net_tools._build_http_opener('', handler)
+        threads_count = 12
+        barrier = threading.Barrier(threads_count)
+        outcomes = []
+
+        def follow_loop():
+            barrier.wait(timeout=5)
+            try:
+                opener.open(f'{self.base}/loop-a', timeout=5)
+                outcomes.append('no-error')
+            except ConnectionError:
+                outcomes.append('connection-error')
+            except BaseException as e:  # RecursionError 等
+                outcomes.append(type(e).__name__)
+
+        threads = [threading.Thread(target=follow_loop)
+                   for _ in range(threads_count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(outcomes, ['connection-error'] * threads_count)
+        total_hits = _Handler.hits.get('/loop-a', 0) \
+            + _Handler.hits.get('/loop-b', 0)
+        # 每条链 11 次请求（10 跳成功 + 第 11 跳超限）封顶。
+        self.assertLessEqual(
+            total_hits, threads_count * (net_tools._MAX_REDIRECTS + 1))
+        # 并发成功重定向同样互不干扰。
+        results = []
+
+        def follow_ok():
+            barrier.wait(timeout=5)
+            response = opener.open(f'{self.base}/redirect', timeout=5)
+            try:
+                results.append(
+                    json.loads(response.read().decode())['path'])
+            finally:
+                response.close()
+
+        barrier = threading.Barrier(threads_count)
+        threads = [threading.Thread(target=follow_ok)
+                   for _ in range(threads_count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(sorted(results), ['/json'] * threads_count)
+
+    def test_unread_check_pending_and_fileno_hardening(self):
+        # Low：pending() 是 TLS 缓冲唯一窗口，抛错/返回值不可信
+        # 必须保守判不可复用，不能退回 fd poll 蒙混借出。
+        import ssl as ssl_module
+        left, right = socket.socketpair()
+        try:
+            def conn_with(pending, fileno):
+                conn = _FakeConn()
+                conn.sock = mock.Mock()
+                if isinstance(pending, BaseException):
+                    conn.sock.pending.side_effect = pending
+                else:
+                    conn.sock.pending.return_value = pending
+                if isinstance(fileno, BaseException):
+                    conn.sock.fileno.side_effect = fileno
+                else:
+                    conn.sock.fileno.return_value = fileno
+                return conn
+
+            empty_fd = left.fileno()
+            # pending()>0 区分性断言：fd 上无数据，删掉 pending
+            # 检查就会误判可复用（旧假绿）。
+            self.assertTrue(net_tools._connection_has_unread_data(
+                conn_with(5, empty_fd)))
+            self.assertFalse(net_tools._connection_has_unread_data(
+                conn_with(0, empty_fd)))
+            # pending 抛 SSLError/OSError：旧实现吞掉后 poll 空 fd
+            # 返回 False 借出。
+            for error in (ssl_module.SSLError('tls'), OSError('closed'),
+                          ValueError('bad'), RuntimeError('bug')):
+                self.assertTrue(net_tools._connection_has_unread_data(
+                    conn_with(error, empty_fd)), error)
+            # pending 返回不可信值。
+            for pending in (None, 'x', -1, True, 1.5):
+                self.assertTrue(net_tools._connection_has_unread_data(
+                    conn_with(pending, empty_fd)), pending)
+            # bool fileno 不能去 poll fd 0/1；超大 fileno 的
+            # OverflowError 不能穿透（连接会被 pop 后丢弃不关）。
+            for fileno in (True, False, 10 ** 20, -2, 'x', None, 1.5):
+                self.assertTrue(net_tools._connection_has_unread_data(
+                    conn_with(0, fileno)), fileno)
+            for error in (OSError('closed'), OverflowError('huge'),
+                          RuntimeError('bug')):
+                self.assertTrue(net_tools._connection_has_unread_data(
+                    conn_with(0, error)), error)
+            # pending==0 但 fd 可读仍判未读；无 pending 的普通
+            # socket 走 fd 检查（空 False、有数据 True）。
+            right.sendall(b'EXTRA')
+            self.assertTrue(net_tools._connection_has_unread_data(
+                conn_with(0, empty_fd)))
+            conn = _FakeConn()
+            conn.sock = left
+            self.assertTrue(net_tools._connection_has_unread_data(conn))
+            left.recv(5)
+            self.assertFalse(net_tools._connection_has_unread_data(conn))
+        finally:
+            left.close()
+            right.close()
+
+    def test_pool_entry_alive_missing_sock_attribute(self):
+        # conn 无 sock 属性不能 AttributeError 穿透；池中此类
+        # 条目被丢弃并关闭、借出新连接。
+        class _Bare:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        now = time.monotonic()
+        self.assertFalse(net_tools._pool_entry_alive((_Bare(), now, now),
+                                                     now))
+        bare = _Bare()
+        key = ('http', 'bare.example', 80)
+        with net_tools._http_pool_lock:
+            net_tools._http_pool[key] = [(bare, now, now)]
+        sentinel = _FakeConn()
+        with mock.patch.object(net_tools, '_new_http_connection',
+                               return_value=sentinel):
+            taken, reused, _ = net_tools._take_http_connection(key,
+                                                               timeout=1)
+        self.assertIs(taken, sentinel)
+        self.assertFalse(reused)
+        self.assertTrue(bare.closed)
+        sentinel.close()
+        # 超大 fileno 的池条目：借出检查不能 OverflowError
+        # 穿透把已 pop 的连接丢弃不关，必须关闭并换新连接。
+        huge = _FakeConn()
+        huge.sock = mock.Mock()
+        huge.sock.pending.return_value = 0
+        huge.sock.fileno.return_value = 10 ** 20
+        with net_tools._http_pool_lock:
+            net_tools._http_pool[key] = [(huge, now, now)]
+        sentinel = _FakeConn()
+        with mock.patch.object(net_tools, '_new_http_connection',
+                               return_value=sentinel):
+            taken, reused, _ = net_tools._take_http_connection(key,
+                                                               timeout=1)
+        self.assertIs(taken, sentinel)
+        self.assertFalse(reused)
+        self.assertTrue(huge.closed)
+        sentinel.close()
+        # sock/pending 属性访问本身抛错也不能穿透。
+        class _Exploding:
+            @property
+            def sock(self):
+                raise RuntimeError('boom')
+
+            def close(self):
+                pass
+
+        self.assertFalse(net_tools._pool_entry_alive(
+            (_Exploding(), now, now), now))
+        self.assertTrue(net_tools._connection_has_unread_data(_Exploding()))
+
+        class _ExplodingPending:
+            @property
+            def pending(self):
+                raise RuntimeError('boom')
+
+            def fileno(self):
+                return 0
+
+        conn = _FakeConn()
+        conn.sock = _ExplodingPending()
+        self.assertTrue(net_tools._connection_has_unread_data(conn))
+        conn.close()
+        # 连 close 都没有的条目清理时也不能崩。
+        class _NoClose:
+            pass
+
+        net_tools._close_connections([_NoClose()])
+
+    def test_read1_partial_preservation_distinguishing(self):
+        # read1 增量读区分性断言：read(amt) 会丢已读 chunk，
+        # 实现若退化为 read 必须失败（旧测试删 read1 也绿）。
+        class _ChunkedReply(_FakeReply):
+            def __init__(self, chunks, error=None):
+                super().__init__(status=404, body=b'')
+                self.length = None
+                self.chunks = list(chunks)
+                self.error = error
+                self.read_called = False
+
+            def read(self, amt=None):
+                self.read_called = True
+                raise ConnectionResetError('read loses buffered chunk')
+
+            def read1(self, amt=None):
+                if self.chunks:
+                    return self.chunks.pop(0)
+                if self.error:
+                    raise self.error
+                return b''
+
+        reply = _ChunkedReply([b'hello'],
+                              error=ConnectionResetError('rst'))
+        data, consumed = net_tools._read_pooled_body(reply, 404, True)
+        self.assertEqual((data, consumed), (b'hello', False))
+        self.assertFalse(reply.read_called)
+        reply = _ChunkedReply([b'he', b'llo'])
+        data, consumed = net_tools._read_pooled_body(reply, 404, True)
+        self.assertEqual((data, consumed), (b'hello', True))
+        self.assertFalse(reply.read_called)
+
+    def test_error_body_read_bounded_across_sizes(self):
+        # 多尺寸验读取量上限（确定性界，不靠单尺寸宽松计时）：
+        # 无论 body 多大，请求读取量与保留量都被 _ERROR_BODY_MAX
+        # 界住；未知长度至多多读 1 字节判截断。
+        cap = net_tools._ERROR_BODY_MAX
+        for size in (0, 1, cap - 1, cap, cap + 1, cap * 16, cap * 160):
+            with self.subTest(size=size):
+                reply = _FakeReply(status=404, body=b'x' * size)
+                data, consumed = net_tools._read_pooled_body(
+                    reply, 404, True)
+                self.assertEqual(len(data), min(size, cap))
+                self.assertEqual(consumed, size <= cap)
+                # 每次读取都带上限（全量 read() 的 amt=None 在此
+                # 显形），保留量已被上面的 len 断言界住。
+                self.assertTrue(all(
+                    a is not None and a <= cap for a in reply.read_amts),
+                    reply.read_amts)
+                reply = _FakeReply(status=404, body=b'x' * size)
+                reply.length = None
+                data, consumed = net_tools._read_pooled_body(
+                    reply, 404, True)
+                self.assertEqual(len(data), min(size, cap))
+                self.assertEqual(consumed, size <= cap)
+                self.assertTrue(all(
+                    a is not None and a <= cap + 1
+                    for a in reply.read_amts), reply.read_amts)
+
+    def test_credential_header_seventh_family_stripped(self):
+        # 跨主机剥离与 configs.is_sensitive_header_name 共用判断：
+        # 弱词干缺口族必须剥离，元数据/公开 Key 族必须保留。
+        strip = ('sessdata', 'keyx', 'authx', 'passx', 'sigx', 'pinx',
+                 'otpx', 'keystr', 'authstr', 'passport', 'keychain',
+                 'authenticator', 'access_code', 'verification_code',
+                 'recovery_code', 'mfa_code', 'client_id', 'refresh',
+                 'access', 'code')
+        keep = ('X-Cache-Key', 'Idempotency-Key', 'Sec-WebSocket-Key',
+                'Public-Key-Id', 'X-Custom')
+        headers = {name: 'v' for name in strip + keep}
+        result = net_tools._headers_for_redirect(
+            'http://a.example/x', 'http://b.example/x', headers)
+        for name in strip:
+            self.assertNotIn(name, result, name)
+        for name in keep:
+            self.assertIn(name, result, name)
+        # 同主机不剥离（剥离只发生在跨主机/降级）。
+        same = net_tools._headers_for_redirect(
+            'http://a.example/x', 'http://a.example/y', headers)
+        self.assertEqual(same, headers)
+        # 集成：真实跨主机重定向收到的头与上面一致。
+        result = net_tools.requests_urllib(
+            f'{self.base}/redirect-cross-host', headers=dict(headers),
+            get_json=True)
+        received = result['headers']
+        for name in strip:
+            self.assertNotIn(name.lower(), received, name)
+        for name in keep:
+            self.assertIn(name.lower(), received, name)
+
+
+if __name__ == '__main__':
+    unittest.main()

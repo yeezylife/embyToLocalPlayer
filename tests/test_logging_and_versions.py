@@ -552,7 +552,9 @@ class FifthReviewLoggingTest(unittest.TestCase):
     """第五轮审查修复的回归测试（旧代码上应失败）。"""
 
     def test_masking_adjacent_forms(self):
-        secret = 'SECRETVAL'
+        # 中性标记：不能含 secret/token 等提示词，否则预检被
+        # 值本身触发、全角/点分名字假绿（第七轮审查）。
+        secret = 'ZQXW9876'
         cases = [
             'user:p@ss@proxy:8080',
             f'user:my pass@proxy:8080',
@@ -669,12 +671,26 @@ class FifthReviewLoggingTest(unittest.TestCase):
 class SixthReviewLoggingTest(unittest.TestCase):
     """第六轮审查修复的回归测试：按相邻变体族覆盖，旧代码应失败。"""
 
-    SECRET = 'SECRETVAL'
+    # 中性标记，理由同第五轮 secret：值不能自触发提示词预检。
+    SECRET = 'ZQXW9876'
 
     def assert_masked(self, cases):
         for text in cases:
             with self.subTest(text=text[:70]):
-                self.assertNotIn(self.SECRET, mask_sensitive_text(text))
+                masked = mask_sensitive_text(text)
+                self.assertNotIn(self.SECRET, masked)
+                # 周边文本必须保留：整行删除式的假打码不能过。
+                self.assertIn('_hide', masked)
+                if self.SECRET in text:
+                    fragments = [
+                        run for part in text.split(self.SECRET)
+                        for run in __import__('re').findall(
+                            r'\w{3,}', part)]
+                    self.assertTrue(
+                        any(run[:3] in masked for run in fragments),
+                        f'surrounding text lost: {text!r} -> {masked!r}')
+                else:
+                    self.assertNotEqual(masked, text)
 
     def test_weak_stem_and_session_name_family(self):
         names = ('pwd2', 'pass2', 'key2', 'sig2', 'pin2', 'sign2',
@@ -904,6 +920,343 @@ class SixthReviewLoggingTest(unittest.TestCase):
                     orphan.close()
             with open(path, encoding='utf-8') as file:
                 self.assertIn('child-line', file.read())
+
+class SeventhReviewLoggingTest(unittest.TestCase):
+    """第七轮审查修复回归：按变体族覆盖，中性标记防假绿。"""
+
+    SECRET = 'ZQXW9876'
+
+    def assert_masked(self, cases):
+        for text in cases:
+            with self.subTest(text=text[:70]):
+                masked = mask_sensitive_text(text)
+                self.assertNotIn(self.SECRET, masked)
+                self.assertIn('_hide', masked)
+
+    def test_hint_normalization_family(self):
+        s = self.SECRET
+        self.assert_masked([
+            f'ａｐｉ＿ｋｅｙ={s}', f'ｔｏｋｅｎ={s}',
+            f'ｐａｓｓｗｏｒｄ：{s}', f't%6Fken={s}',
+            f's%65cret={s}', f't.o.k.e.n={s}', f'a.p.i.k.e.y={s}',
+            f't_o_k_e_n={s}', f'<t.o.k.e.n>{s}</t.o.k.e.n>',
+            f'123456789:AA{s}xyz', f'access_code={s}',
+            f'verification_code={s}', f'client_id={s}',
+            f'refresh={s}', f'code={s}',
+        ])
+
+    def test_userinfo_terminator_and_bare_family(self):
+        s = self.SECRET
+        self.assert_masked([
+            f'http://user:{s}@example.com**',
+            f'http://user:{s}@host*', f'http://user:{s}@host+path',
+            f'http://user:{s}@host=1', f'http://user:{s}@host$',
+            f'http://user:{s}@host^', f'http://user:{s}@[::1]*',
+            f'user:{s}@host*', f'user:{s}@host-/x',
+            f'user:{s}@.example.com', f'alice: {s}@host.com',
+            f'user_name: {s}@host.com', f'proxy_user: {s}@host.com',
+            f'user :{s}@host.com', f'user:my {s};word@example.com',
+            f'user:pa/ss@host.com', f'{"u" * 200}:{s}@host.com',
+        ])
+        for text in ('note: alice@example.com', 'meeting 12:30@cafe',
+                     'ratio a:b@c'):
+            self.assertEqual(mask_sensitive_text(text), text)
+
+    def test_xml_php_space_sep_family(self):
+        s = self.SECRET
+        self.assert_masked([
+            f'<ns:token>{s}</ns:token>', f'<token value="{s}"/>',
+            f'<token value="{s}">x</token>',
+            f'<input name="token" value="{s}">',
+            f'data[user][auth][token]={s}', f'foo [token]={s}',
+            f'--pwd {s}123', f'pwd {s}123', f'auth {s}123',
+            f'credential {s}123', f'private {s}123', f'jwt {s}123',
+            'otp 123456', f'X-Api-Key "{s}"', f"'X-Api-Key <{s}>'",
+            f'Bearer "{s}"', f'X-Api-Key\n{s}', f'token\n{s}',
+            'X-Api-Key abcdefghij',
+            '<token ' + 'a="x" ' * 600 + f'>{s}</token>'
+            f'<api_key>{s}</api_key>',
+        ])
+
+    def test_eol_and_continuation_family(self):
+        s = self.SECRET
+        self.assert_masked([
+            f'pwd=my {s} phrase', f'pass=my {s}',
+            f'api_key=abc {s}', f'session=abc {s}',
+            f'signature=abc {s}', f'jwt=abc {s}',
+            f'auth=Digest response={s}', f'pass%77ord=abc {s}',
+            f'token=[abc]{s}', f'token=<abc>{s}',
+            f'token={{abc}}{s}', f'token=(abc){s}',
+            f'token=abc"{s}"', f"token=abc'{s}'",
+            f'token=abc<{s}>', f'password=abc"{s}"',
+            f"token=f'{s}'", f'token =: {s}', f'`token`=`{s}`',
+            f'[token]={s}', f'{{token}}={s}', f'token;{s}', f'token ~ {s}', f'token#{s}',
+            f'mfa={s}', f'seed={s}', f'mnemonic={s}',
+            f'token|{s}', f'token,{s}', f'token%20{s}',
+            'token\u00a0' + s, 'token\u3000' + s,
+            '{"tok\\u0065n":"' + s + '"}',
+            f"Token(value='{s}')", f"ApiKey('{s}')",
+            'token=' + ' ' * 65 + s, 'x' * 65 + f'token={s}',
+        ])
+
+    def test_path_bot_jwt_family(self):
+        s = self.SECRET
+        self.assert_masked([
+            f'/tokens/{s}abcd', f'/secret-key/{s}abcd',
+            f'/private/{s}abcd', f'/credentials/{s}abcd',
+            f'/pwd/{s}abcd', f'/cookie/{s}abcd', f'/jwt/{s}abcd',
+            f'/bearer/{s}abcd', f'/signature/{s}abcd',
+            f'/csrf/{s}abcd', f'/token/abc%2F{s}',
+            f'/token/abc:{s}', f'token/{s}abcd1234',
+            f'/bot123456\uff1aAA{s}', f'123456\uff1aAA{s}xyz',
+            f'/bot123456:AA.{s}', f'/bot1234:AA{s}xyz',
+            '123456:abcdefghijklmnop',
+            'eyAhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.'
+            'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+            'aaa111bbb222.ccc333ddd444.eee555fff666',
+        ])
+        self.assertEqual(
+            mask_sensitive_text(
+                'WWW-Authenticate: Bearer realm="example"'),
+            'WWW-Authenticate: Bearer realm="example"')
+        self.assertEqual(mask_sensitive_text('archive.tar.gz'),
+                         'archive.tar.gz')
+
+    def test_weak_stem_and_overmask_names(self):
+        from utils.configs import is_sensitive_header_name
+        for name in ('sessdata', 'xsess', 'mysess', 'sessvalue',
+                     'keyx', 'authx', 'passx', 'sigx', 'pinx', 'otpx',
+                     'keystr', 'authstr', 'passport', 'keychain',
+                     'authenticator', 'access_code',
+                     'verification_code', 'recovery_code', 'mfa_code',
+                     'client_id', 'refresh', 'access', 'code'):
+            with self.subTest(name=name):
+                self.assertTrue(is_sensitive_header_name(name), name)
+        for name in ('X-Cache-Key', 'Idempotency-Key',
+                     'Sec-WebSocket-Key', 'Public-Key-Id',
+                     'Access-Control-Allow-Origin', 'monkey',
+                     'keyboard', 'compass'):
+            with self.subTest(name=name):
+                self.assertFalse(is_sensitive_header_name(name), name)
+
+    def test_masking_and_safe_cut_not_quadratic(self):
+        import time
+        from utils.configs import _safe_cut, is_sensitive_header_name
+        cases = [
+            ('safe-dash', lambda n: _safe_cut('a-' * n)),
+            ('safe-dot', lambda n: _safe_cut('a.' * n)),
+            ('safe-colon', lambda n: _safe_cut('a:' * n)),
+            ('safe-token-run', lambda n: _safe_cut('x-token-' * n)),
+            ('mask-colon-at',
+             lambda n: mask_sensitive_text(
+                 'u:' + 'p:' * n + ' q:@host.example')),
+            ('mask-unclosed-xml',
+             lambda n: mask_sensitive_text('<token>x\n' * n)),
+            ('mask-value-repeat',
+             lambda n: mask_sensitive_text('token="a" foo ' * n)),
+            ('mask-bracket-repeat',
+             lambda n: mask_sensitive_text('token=<x ' * n)),
+            ('name-long-run',
+             lambda n: is_sensitive_header_name('s' * n + 'a')),
+        ]
+        for label, func in cases:
+            for size in (4000, 16000):
+                start = time.monotonic()
+                func(size)
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 1.0, f'{label} size={size}')
+
+    def _stdout_with_mix(self, folder):
+        stdout, raw, log_path, cleanup = _make_stdout(folder)
+        MyLogger.need_mix = True
+        return stdout, raw, log_path, cleanup
+
+    def test_stdout_split_family_never_leaks(self):
+        s = self.SECRET
+        splits = [
+            ('t', f'oken={s}'), ('B', f'earer {s}'),
+            ('e', f'yJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.{s}'),
+            ('X-Plex-To', f'ken: {s}'), ('connect.s', f'id={s}'),
+            ('userp', f'wd={s}'), ('access_to', f'ken={s}'),
+            ('x|p', f'ass={s}'), ('api%5Fk', f'ey={s}'),
+            ('"api_key"', f': "{s}"'),
+            ("{b'X-Api-Key'", f": b'{s}'}}"),
+            ('api_key[]', f'={s}'), ('foo[token]', f'={s}'),
+            ('foo[to', f'ken]={s}'), ('token%', f'3D{s}'),
+            ('token >', f'= {s}'), ('ａｐｉ＿ｋ', f'ｅｙ={s}'),
+            ('/to', f'ken/{s}abcd'), ('/bo', f't123456:AA{s}'),
+            ('<', f'token>{s}</token>'), ('user', f':{s}@host.com'),
+            (f'token=my{s}value123 ', 'suffix'),
+            ('password=abc ', s), ('secret=abc ', s),
+            ('cookie=abc; ', s), ('token=rb"', f'{s}"'),
+            ('token=<', f'{s}>'), ('tok', f'en={s}'),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = self._stdout_with_mix(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = None
+                for first, rest in splits:
+                    with self.subTest(first=first):
+                        stdout.write(first)
+                        stdout.flush()
+                        stdout.write(rest + '\n')
+                        stdout.flush()
+                        self.assertNotIn(s, raw.getvalue())
+            finally:
+                cleanup()
+            self.assertNotIn(s, raw.getvalue())
+            with open(log_path, encoding='utf-8') as file:
+                self.assertNotIn(s, file.read())
+
+    def test_stdout_pending_crlf_family(self):
+        s = self.SECRET
+        first_lines = [
+            'api_key:\r\n', 'token=\r\n', 'Bearer\r\n',
+            '"api_key":\r\n', '<api_key>\r\n', 'foo[token]=\n',
+            '<api_key\n', 'token=rb"\n', 'X-Api-Key\n', 'token\n',
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = self._stdout_with_mix(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = None
+                for first in first_lines:
+                    with self.subTest(first=first):
+                        stdout.write(first)
+                        stdout.write(s + '\n')
+                        stdout.flush()
+                        self.assertNotIn(s, raw.getvalue())
+            finally:
+                cleanup()
+
+    def test_stdout_suppression_kinds_and_flush_boundary(self):
+        s = self.SECRET
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = self._stdout_with_mix(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = None
+                stdout._BUFFER_MAX = 16
+                stdout.write('password=' + 'A' * 20)
+                stdout.write(f' {s}\n')
+                stdout.write('cookie=' + 'B' * 20)
+                stdout.write(f'; {s}\n')
+                stdout.write('Authorization: ' + 'C' * 20)
+                stdout.write(f' {s}\n')
+                stdout.write('token="' + 'D' * 20)
+                stdout.write(f' {s}"\n')
+                self.assertNotIn(s, raw.getvalue())
+                stdout.write('token=' + 'E' * 20)
+                stdout.flush()
+                stdout.write('important normal line\n')
+                self.assertIn('important normal line', raw.getvalue())
+            finally:
+                cleanup()
+            self.assertNotIn(s, raw.getvalue())
+
+    def test_stdout_close_does_not_revive_and_closes_log(self):
+        s = self.SECRET
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = self._stdout_with_mix(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = None
+                stdout.write('tok')
+                stdout.close()
+                self.assertTrue(stdout.log_file.closed)
+                stdout.write(f'en={s}\n')
+                stdout.flush()
+                self.assertNotIn(s, raw.getvalue())
+            finally:
+                cleanup()
+            with open(log_path, encoding='utf-8') as file:
+                self.assertNotIn(s, file.read())
+
+    def test_stdout_held_tail_timer_does_not_rescan_forever(self):
+        import threading
+        s = self.SECRET
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = self._stdout_with_mix(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = 0.05
+                stdout.write('tok')
+                threading.Event().wait(0.3)
+                self.assertEqual(stdout._deadlines, {})
+                self.assertNotIn('tok', raw.getvalue())
+                stdout.write(f'en={s}\n')
+                self.assertNotIn(s, raw.getvalue())
+            finally:
+                cleanup()
+
+    def test_stdout_single_scheduler_and_no_double_mask(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = self._stdout_with_mix(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = 0.05
+                for i in range(50):
+                    stdout.write(f'line-{i}')
+                    stdout.write('\n')
+                self.assertEqual(stdout._deadlines, {})
+                self.assertIn('line-49\n', raw.getvalue())
+                from utils import configs as configs_module
+                with mock.patch.object(
+                        MyLogger, 'mix_args_str',
+                        wraps=MyLogger.mix_args_str) as mix:
+                    configs_module.Stdout._pre_masked.active = True
+                    try:
+                        stdout.write('pre-masked-line\n')
+                    finally:
+                        configs_module.Stdout._pre_masked.active = False
+                    mix.assert_not_called()
+            finally:
+                cleanup()
+
+    def test_rotating_logrotate_partial_failure_bytes_zero_cap(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'etlp.log')
+            log = RotatingLogFile(path, max_bytes=1000, max_files=3)
+            try:
+                log.write('before-rotate\n')
+                os.replace(path, path + '.moved')
+                log.write('after-rotate\n')
+                with open(path, encoding='utf-8') as file:
+                    self.assertEqual(file.read(), 'after-rotate\n')
+                with open(path + '.moved', encoding='utf-8') as file:
+                    self.assertEqual(file.read(), 'before-rotate\n')
+                log.write(b'bytes-line\n')
+                with open(path, encoding='utf-8') as file:
+                    self.assertIn('bytes-line', file.read())
+            finally:
+                log.close()
+            zero = RotatingLogFile(path, max_bytes=0, max_files=3)
+            try:
+                zero.write('zero-cap\n')
+                self.assertFalse(os.path.exists(path + '.1'))
+            finally:
+                zero.close()
+            for suffix, content in (('', 'current\n'),
+                                    ('.1', 'old1\n'), ('.2', 'old2\n')):
+                with open(path + suffix, 'w', encoding='utf-8') as file:
+                    file.write(content)
+            log = RotatingLogFile(path, max_bytes=1, max_files=3)
+            real_replace = os.replace
+
+            failed = []
+
+            def flaky_replace(src, dst):
+                if dst == path + '.1' and not failed:
+                    failed.append(True)
+                    raise OSError('occupied')
+                return real_replace(src, dst)
+
+            try:
+                with mock.patch('os.replace', side_effect=flaky_replace):
+                    log.write('trigger\n')
+            finally:
+                log.close()
+            contents = set()
+            for suffix in ('', '.1', '.2'):
+                with open(path + suffix, encoding='utf-8') as file:
+                    contents.add(file.read())
+            self.assertIn('old2\n', contents)
+            self.assertIn('old1\n', contents)
 
 
 

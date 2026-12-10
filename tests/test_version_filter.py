@@ -928,14 +928,16 @@ class SixthReviewRegressionTest(unittest.TestCase):
         for pattern in (r'([A-z]x|_x)+$', r'([Z-a]x|_x)+$',
                         r'([K-K]x|_x)+$', r'([S-ſ]x|_x)+$',
                         r'([i-İ]x|_x)+$', r'([0-５]x|_x)+$',
-                        r'([ -\xa0]x|_x)+$', r'([５-９]x|7x)+$',
+                        r'([ -\xa0]x|_x)+$', r'([５-９]x|７x)+$',
                         r'([a-ſ]x|sx)+$', r'([ſ-ſ]x|sx)+$',
                         r'([ı-ı]x|ix)+$', r'([\--0]x|-x)+$',
                         r'([À-Þ]x|àx)+$'):
             self.assertTrue(is_dangerous_regex(pattern), pattern)
         # Ranges that really exclude the sibling branch stay allowed.
+        # Digits keep their identity (seventh review): a fullwidth
+        # range does not contain the ASCII digit of the same value.
         for pattern in (r'([A-Y]x|_x)+$', r'([５-９]x|4x)+$',
-                        r'([a-m]x|zx)+$'):
+                        r'([５-９]x|7x)+$', r'([a-m]x|zx)+$'):
             self.assertFalse(is_dangerous_regex(pattern), pattern)
 
     # -- L1: digits/whitespace fold by identity, not to one char ---------
@@ -947,12 +949,16 @@ class SixthReviewRegressionTest(unittest.TestCase):
                         # Arabic-Indic brace counts are literal text.
                         r'(a{١,٢}a)+'):
             self.assertFalse(is_dangerous_regex(pattern), pattern)
-        # ...while \d / \s / fullwidth spellings still overlap literals.
+        # ...while \d / \s still overlap the literals they cover.
+        # A fullwidth digit is not the ASCII digit of the same value
+        # (seventh review, for (?a:\\d) to be distinguishable), so
+        # (５５|55) and ([0-9][0-9]|５５) are disjoint branches.
         for pattern in (r'(\d\d|５)+$', r'([0-9][0-9]|55)+$',
-                        r'(５５|55)+$', r'(\s\s|\xa0)+$',
-                        r'([\d]x|5x)+$', r'([\s]x|\xa0x)+$',
-                        r'([0-9a]x|5x)+$'):
+                        r'(\s\s|\xa0)+$', r'([\d]x|5x)+$',
+                        r'([\s]x|\xa0x)+$', r'([0-9a]x|5x)+$'):
             self.assertTrue(is_dangerous_regex(pattern), pattern)
+        for pattern in (r'(５５|55)+$', r'([0-9][0-9]|５５)+$'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
 
     # -- L2: many-branch overlap check is not quadratic -------------------
     def test_dangerous_regex_many_branches_not_quadratic(self):
@@ -1068,6 +1074,193 @@ class SixthReviewRegressionTest(unittest.TestCase):
         self.assertEqual(source_identity(ep, {}),
                          ('parent', 'item-parent'))
         self.assertEqual(source_identity({}, {}), (None, None))
+
+
+class SeventhReviewRegressionTest(unittest.TestCase):
+    """Cases from the seventh review of 34e0e59."""
+
+    def ids(self, result):
+        return [e['Id'] for e in result]
+
+    def prefer(self, rules, names=('S01E02.720.mkv', 'S01E02.remux.mkv')):
+        eps = [episode('a', 2, '/m/' + names[0]),
+               episode('b', 2, '/m/' + names[1])]
+        result = version_prefer_for_playlist(
+            ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
+            rules, True)
+        return self.ids(result) if result else None
+
+    # -- H1: sentinel-vs-sentinel branch overlap --------------------------
+    def test_sentinel_branches_overlap_each_other(self):
+        for pattern in (r'(\d\d\d|\d5)+$', r'([0-9]{3}|[0-9]5)+$',
+                        r'(\s\s\s|\s\xa0)+$', r'(\d\s\s|\d )+$',
+                        # Adjacent spellings: reversed order, ASCII
+                        # sentinel against Unicode sentinel, class form.
+                        r'(\d5|\d\d\d)+$', r'([0-9]5|\d\d\d)+$',
+                        r'((?a:\d)5|\d\d)+$', r'([\d][\d]|55)+$',
+                        r'(\d5x|\d\dx)+$'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+        for pattern in (r'(\d\s|\s\d)+$', r'(\d\dx|\d5y)+$',
+                        r'([0-9][0-9]|５５)+$', r'(\d{4}|720p)+'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+
+    # -- H2: repetition enumeration past four ------------------------------
+    def test_repetition_enumeration_is_exact(self):
+        for pattern in (r'(a{5}b|aaaaab)+$', r'([0-9]{5}x|12345x)+$',
+                        r'((ab|cd){5}x|abababababx)+$',
+                        r'(a{6}b|aaaaaab)+$', r'([ab]{6}x|abababx)+$',
+                        r'((ab|cd){6}x|cdcdcdcdcdcdx)+$'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+        # The mirror false positive: a truncated a{5} used to read as
+        # a prefix of a{4}b.
+        for pattern in (r'(a{5}|a{4}b)+$', r'(a{6}|a{5}b)+$',
+                        r'([a-z]{5}x|12345x)+$'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+
+    # -- H3: possessive/atomic unbounded repeats ---------------------------
+    def test_possessive_and_atomic_branches_overlap_siblings(self):
+        for pattern in (r'(a*+b|aaab)+$', r'((?>a*)b|aaab)+$',
+                        r'(a++b|aaab)+$', r'((ab)++c|abababc)+$',
+                        r'([ab]++c|ababc)+$', r'(a{2,5}+b|aaaaab)+$',
+                        r'(\d++x|123x)+$',
+                        r'((?>a{2,5})b|aaaaab)+$', r'(a{0,5}+b|aaaaab)+$',
+                        r'(a{3,}+b|aaab)+$', r'([ab]{2,}+c|abc)+$',
+                        r'(.++b|c)+$', r'(.?+b|b)+$'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+        # A disjoint first character still reads as disjoint: the
+        # open-ended prefix keeps the branch's literal start.
+        for pattern in (r'(a++b|c)+$', r'([ab]++c|d)+$',
+                        r'((?>a+)b|c)+$', r'(a{3,}+b|aab)+$',
+                        r'(\d{2,}+x|1x)+$'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+
+    # -- H4: named backreference -------------------------------------------
+    def test_named_backreference_is_content(self):
+        for pattern in (r'(?P<x>b)(abx|a(?P=x)x)+$',
+                        r'((?P<x>a)|(?P=x))+$',
+                        r'(?P<x>ab)(x(?P=x)|xab)+$'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+
+    # -- M7: casefold expansions do not invent overlaps ---------------------
+    def test_casefold_expansions_are_not_matches(self):
+        for pattern in ('(ßx|ssx)+$', '(ﬀx|ffx)+$', '([ß-ÿ]x|ssx)+$',
+                        '(straße|strasse)+$', '(weiß|weiss)+$',
+                        '(ﬀ|FF)+$', '(ǰx|jx)+$'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+        # The true case pair and the special folds still overlap.
+        for pattern in ('(ẞx|ßx)+$', '(İ|i)+$', '(ı|I)+$',
+                        '(K|k)+$', '(ſ|S)+$'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+
+    # -- inline flags --------------------------------------------------------
+    def test_scoped_flags_are_respected(self):
+        for pattern in (r'((?-i:A|a)x)+$', r'((?a:\d)x|５x)+$',
+                        r'((?-i:[A]|a)x)+$', r'(?-i)(A|a)+$',
+                        '((?a:ſ|s)x)+$', r'((?a:\s)x|\xa0x)+$'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+        for pattern in (r'((?-i:[A-Z])|a)+$', r'(A|(?-i:A))+$',
+                        r'(a|(?-i:A))+$', r'((?u:\d)x|５x)+$',
+                        r'((?a:(?u:\d))x|５x)+$',
+                        r'((?-i:A|a)(?i:B|b)x)+$',
+                        '((?a:[a-z])x|ſx)+$'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+
+    def test_prefer_scoped_case_sensitive_rule_fires(self):
+        # The basename is searched in its original case, so a
+        # (?-i:720P) rule can match the uppercase spelling only.
+        self.assertEqual(
+            self.prefer([r'(?-i:720P)'],
+                        ('S01E02.720p.mkv', 'S01E02.720P.mkv')), ['b'])
+        self.assertEqual(
+            self.prefer(['720P'],
+                        ('S01E02.720p.mkv', 'S01E02.720P.mkv')), ['a'])
+
+    # -- {0} group asymmetry --------------------------------------------------
+    def test_zero_count_group_never_executes(self):
+        for pattern in (r'((a+){0}b|ab)+$', r'(a{0}b|ab)+$',
+                        r'((a|aa){0}b|ab)+$', r'(((a+)+){0}b|ab)+$',
+                        r'(a{0,0}b|ab)+$', r'((?>a+){0}b|ab)+$'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+        for pattern in (r'((a|aa)+){2}', r'((a+){0,1}b|ab)+$'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+
+    # -- M2: find_current unique-match semantics ------------------------------
+    def test_find_current_stale_id_requires_unique_match(self):
+        eps = [episode('a', 1, '/m/S01E01.mkv'),
+               episode('b', 1, '/m/S01E01.mkv')]
+        # Duplicate exact paths are ambiguous, not first-wins.
+        self.assertIsNone(find_current(eps, '/m/S01E01.mkv', 'stale'))
+        # A shared source id with duplicate paths is ambiguous too.
+        for ep in eps:
+            ep['MediaSources'][0]['Id'] = 'shared'
+        self.assertIsNone(find_current(eps, '/m/S01E01.mkv', 'shared'))
+        # Unique item id + basename still identifies the version.
+        self.assertEqual(find_current(
+            eps, '/converted/S01E01.mkv', 'stale', item_id='b')['Id'], 'b')
+
+    def test_find_current_basename_spelling_drift(self):
+        import unicodedata
+        eps = [episode('a', 1, '/m/Café S01E01.mkv'),
+               episode('b', 1, '/m/Other S01E01.mkv')]
+        nfd = unicodedata.normalize('NFD', '/converted/Café S01E01.mkv')
+        self.assertEqual(find_current(
+            eps, nfd, 'stale', item_id='a')['Id'], 'a')
+        self.assertEqual(find_current(
+            eps, 'C:\\converted\\CAFÉ S01E01.MKV  ', 'stale',
+            item_id='a')['Id'], 'a')
+
+    # -- salvage: zero-width alternatives --------------------------------------
+    def test_prefer_zero_width_alternatives_salvaged(self):
+        for rule in ('(^|remux)', '((?:)|remux)', '(remux|(?:))',
+                     '(?x)remux | | 1080', '(?x)remux| #foo\n',
+                     '($|remux)', r'(\b|remux)', '((?:^)|remux)',
+                     'remux|^', 'remux|(?:)'):
+            self.assertEqual(self.prefer([rule]), ['b'], rule)
+        # A lookaround empty branch is load-bearing, not salvaged.
+        self.assertIsNone(self.prefer(['(?=|remux)']))
+        self.assertIsNone(self.prefer(['(?=(?:|remux))']))
+
+    def test_prefer_salvage_length_cap_runs_first(self):
+        # Salvage used to run before the 2048 cap and was quadratic
+        # on a crafted rule; over-cap rules are discarded quickly.
+        rule = ('a|' + '(?i)' * 400 + '|b|') * 400
+        start = time.perf_counter()
+        self.assertIsNone(self.prefer([rule]))
+        self.assertLess(time.perf_counter() - start, 0.5)
+
+    # -- prefer probes: domain-universal rules ----------------------------------
+    def test_prefer_domain_universal_rules_do_not_collapse(self):
+        for rule in (r'\.', r'\d', r'[._\- ]', r'[a-z]', r'[._]'):
+            self.assertIsNone(self.prefer([rule]), rule)
+        # Discriminating rules still fire.
+        self.assertEqual(self.prefer(['mkv'],
+                                     ('S01E02.720.mkv',
+                                      'S01E02.remux.mp4')), ['a'])
+        self.assertEqual(self.prefer(['720']), ['a'])
+        self.assertEqual(self.prefer(['_'],
+                                     ('S01E02.720.mkv',
+                                      'S01E02_remux.mkv')), ['b'])
+        self.assertEqual(self.prefer(['a|0'],
+                                     ('S01E02.720.mkv',
+                                      'show_s22e34.mov')), ['a'])
+
+    # -- id_key wrappers and sign spellings --------------------------------------
+    def test_id_key_nested_wrappers_and_fullwidth_sign(self):
+        guid = '01234567-89ab-cdef-0123-456789abcdef'
+        for spelling in ('{urn:uuid:' + guid + '}', '{{' + guid + '}}',
+                         '(urn:uuid:(' + guid + '))',
+                         'urn:uuid:{' + guid + '}'):
+            self.assertEqual(id_key(spelling), id_key(guid), spelling)
+        self.assertEqual(id_key('＋123'), '123')
+        self.assertEqual(id_key('−123'), '-123')
+        self.assertEqual(id_key('－123'), '-123')
+        self.assertEqual(id_key('＋１２３'), '123')
+        self.assertEqual(
+            episode_key({'ParentIndexNumber': '＋1',
+                         'IndexNumber': '−2'}), '1--2')
+        # Opaque wrapped ids keep their exact spelling.
+        self.assertEqual(id_key('{abc}'), '{abc}')
+
 
 
 if __name__ == '__main__':

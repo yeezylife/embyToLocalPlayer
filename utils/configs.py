@@ -37,8 +37,11 @@ class RotatingLogFile:
 
     def __init__(self, path, max_bytes=10 * 1024 * 1024, max_files=5):
         self.path = path
-        self.max_bytes = max_bytes
-        self.max_files = max_files
+        # max_bytes<=0 是误配置（ini 写 0 想关轮转）：按不轮转处理，
+        # 不能每写一条就轮转一次把历史刷光。
+        self.max_bytes = max_bytes if max_bytes and max_bytes > 0 \
+            else float('inf')
+        self.max_files = max(1, max_files or 1)
         self.written = 0
         self.lock = threading.Lock()
         self.file = None
@@ -73,14 +76,38 @@ class RotatingLogFile:
 
     def _rotate(self):
         self._close_file()
+        # 两阶段轮转：先把现有文件全部挪到暂存名，再挪到目标名。
+        # 直接降序 replace 时中途失败（如 .1->.2 成功、path->.1
+        # 失败）会把最旧历史覆盖掉；暂存阶段失败可完整回滚，
+        # 提交阶段目标名都已腾空、不会覆盖任何历史。
+        staged = []  # (暂存名, 原名, 目标名或 None=丢弃最旧)
         try:
-            for index in range(self.max_files - 1, 0, -1):
-                src = self.path if index == 1 else f'{self.path}.{index - 1}'
+            if self.max_files <= 1:
+                moves = []
+            else:
+                moves = [(self.path, f'{self.path}.1')]
+                moves += [(f'{self.path}.{i}', f'{self.path}.{i + 1}')
+                          for i in range(1, self.max_files - 1)]
+                moves.append((f'{self.path}.{self.max_files - 1}', None))
+            for src, dst in moves:
                 if os.path.exists(src):
-                    os.replace(src, f'{self.path}.{index}')
+                    tmp = f'{src}.rot{os.getpid()}'
+                    os.replace(src, tmp)
+                    staged.append((tmp, src, dst))
+            for tmp, _src, dst in staged:
+                if dst is None:
+                    os.remove(tmp)
+                else:
+                    os.replace(tmp, dst)
         except OSError:
-            # 轮转失败（如历史文件被占用）就 append 续写当前文件，
-            # 绝不截断丢历史；written 清零相当于再攒一个周期才重试轮转。
+            # 回滚尚未提交的暂存文件（已提交的不动，它们已在
+            # 正确位置）；回滚失败也只能放弃那一份，不能抛。
+            for tmp, src, _dst in staged:
+                if os.path.exists(tmp) and not os.path.exists(src):
+                    try:
+                        os.replace(tmp, src)
+                    except OSError:
+                        pass
             self._open('a')
             self.written = 0
             return
@@ -88,7 +115,34 @@ class RotatingLogFile:
             self._open('a')
         self.written = 0
 
+    def _reopen_if_replaced(self):
+        """外部 logrotate 把文件挪走/删掉后，写不能进旧 inode。
+
+        每写前 stat 路径与当前 fd 比对 (dev, ino)：不一致或路径
+        不存在就重开 append（logrotate 的 create 语义），written
+        按新文件实际大小重算。stat 失败按需要重开处理。
+        """
+        if self.file is None or getattr(self.file, 'closed', False):
+            return True
+        try:
+            path_stat = os.stat(self.path)
+        except (OSError, ValueError):
+            return True
+        try:
+            file_stat = os.fstat(self.file.fileno())
+        except (OSError, ValueError, AttributeError, TypeError):
+            return False  # 拿不到 fd 信息就不打扰现有句柄
+        if (path_stat.st_dev, path_stat.st_ino) != \
+                (file_stat.st_dev, file_stat.st_ino):
+            return True
+        return False
+
     def write(self, text):
+        # 永不抛异常：bytes 按 utf-8 解码，其余类型转 str。
+        if isinstance(text, (bytes, bytearray, memoryview)):
+            text = bytes(text).decode('utf-8', errors='replace')
+        elif not isinstance(text, str):
+            text = str(text)
         with self.lock:
             if self.closed:
                 return  # close() 后不再复活重开
@@ -97,16 +151,21 @@ class RotatingLogFile:
                     self._rotate()
             except (OSError, ValueError):
                 self._close_file()
-            # 文件被外部关闭时在写之前就重开；write 本身一旦抛错，
-            # 可能已经部分落盘，整条重写会造成重复——宁可丢这一条
-            # （或只剩已落盘的部分），关掉文件让下一条重新 append。
-            if self.file is None or getattr(self.file, 'closed', False):
+            # 文件被外部关闭/logrotate 挪走时在写之前就重开；
+            # write 本身一旦抛错，可能已经部分落盘，整条重写会
+            # 造成重复——宁可丢这一条（或只剩已落盘的部分），
+            # 关掉文件让下一条重新 append。
+            if self._reopen_if_replaced():
                 self._close_file()
                 if not self._open('a'):
                     return
+                try:
+                    self.written = os.path.getsize(self.path)
+                except (OSError, ValueError):
+                    self.written = 0
             try:
                 self.file.write(text)
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError):
                 self._close_file()
                 return
             # write 已接受这条文本：之后 flush 失败也不能整条重写，
@@ -182,13 +241,14 @@ _SENSITIVE_STRONG_STEMS = (
     'credential', 'apikey', 'bearer', 'jwt', 'hmac', 'signature',
     'cookie', 'csrf', 'xsrf', 'privatekey', 'session', 'signid',
     'keyid', 'authorization', 'authorisation', 'authentication',
-    'dpop', 'sessid')
+    'dpop', 'sessid', 'authenticator')
 _SENSITIVE_SEGMENTS = frozenset((
     'auth', 'authorization', 'authorisation', 'authentication', 'key',
     'sign', 'sig', 'pass', 'pwd', 'pin', 'dpop', 'private', 'session',
-    'credential', 'credentials', 'sid', 'sess', 'sessid', 'otp'))
+    'credential', 'credentials', 'sid', 'sess', 'sessid', 'otp',
+    'mfa', 'seed', 'mnemonic'))
 _WEAK_STEMS = ('pass', 'pwd', 'pin', 'sig', 'sign', 'key', 'private',
-               'sid', 'sessid', 'otp', 'auth')
+               'sid', 'sessid', 'sess', 'otp', 'auth')
 # 弱词干拼在词段头部时，后跟这些后缀才算凭据名（pwdhash、authid）；
 # signal/passage/keyboard 的后缀不在表里，不误伤。
 _VALUE_SUFFIXES = frozenset((
@@ -196,18 +256,20 @@ _VALUE_SUFFIXES = frozenset((
     'header', 'cred', 'creds', 'info', 'detail', 'details', 'content',
     'payload', 'body', 'key', 'file', 'store', 'pair', 'ring',
     'material', 'id', 'token', 'secret', 'pass', 'pwd', 'sign', 'sig',
-    'session', 'cookie'))
+    'session', 'cookie', 'str', 'chain', 'port'))
 _SAFE_LEXEMES = (
     'secretaries', 'secretary', 'tokenization', 'tokenisation',
     'tokenizer', 'monkey', 'donkey', 'turkey', 'hockey', 'keyboard',
     'keynote', 'authority', 'authenticate', 'author', 'compass',
     'bypass', 'design', 'assign', 'resign', 'publickey', 'hairpin',
-    'spin')
+    'spin', 'obsess', 'possess', 'assess', 'process')
 _METADATA_SEGMENTS = frozenset((
     'count', 'algorithm', 'alg', 'type', 'length', 'size', 'format',
     'version', 'expiry', 'expires', 'ttl'))
 _CAMEL_BOUNDARY_RE = re.compile(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])')
 _PERCENT_RE = re.compile(r'%([0-9A-Fa-f]{2})')
+_DELETE_NON_ALNUM = {i: None for i in range(128)
+                     if not chr(i).isalnum()}
 
 
 def _strip_safe_lexemes(text):
@@ -227,16 +289,44 @@ def _name_segments(name):
 
 
 def _segment_core(segment):
-    return re.sub(r'\d+$', '', segment)
+    # 手动 rstrip：正则 \d+$ / (?:\d|s)+$ 在长 s/数字串后跟字母时
+    # 二次方回溯（'s'*50k+'a' 曾 18.5s），rstrip 是线性的。
+    return segment.rstrip('0123456789')
+
+
+_UNICODE_ESCAPE_RE = re.compile(r'\\u([0-9A-Fa-f]{4})')
+# 值不是凭据的 key 类头（缓存键/幂等键/WS 握手键/公钥标识）：
+# 弱词干 key 会误伤，强词干仍优先（secret-cache-key 仍敏感）。
+_SAFE_KEY_SUFFIXES = ('cachekey', 'idempotencykey', 'websocketkey',
+                      'publickeyid', 'publickey')
+# 裸名即凭据、但作词段出现时是正常词（access-control 等）。
+_BARE_SENSITIVE_NAMES = frozenset(('refresh', 'access', 'code'))
+_CODE_PREFIX_SEGMENTS = frozenset((
+    'access', 'verification', 'recovery', 'mfa', 'otp', 'auth',
+    'login', 'security', 'reset', 'confirm', 'confirmation', 'sms',
+    'email', 'one', 'two', 'factor', 'backup', 'invite'))
+
+
+def _decode_name_escapes(name):
+    """名字里的百分号/\\uXXXX 编码与原名是同一个名。"""
+    if '%' in name:  # api%5Fkey 与 api_key 是同一个名
+        name = _PERCENT_RE.sub(
+            lambda m: chr(int(m.group(1), 16)), name)
+    if '\\u' in name:  # JSON 转义键 tok\u0065n
+        name = _UNICODE_ESCAPE_RE.sub(
+            lambda m: chr(int(m.group(1), 16)), name)
+    return name
 
 
 def is_sensitive_header_name(name):
     """头/参数名是否携带凭据（归一化判断，见上方注释）。"""
-    name = _unicodedata.normalize('NFKC', str(name))
-    if '%' in name:  # api%5Fkey 与 api_key 是同一个名
-        name = _PERCENT_RE.sub(
-            lambda m: chr(int(m.group(1), 16)), name)
-    normalized = re.sub(r'[^a-z0-9]', '', name.lower())
+    name = str(name)
+    if name.isascii() and '%' not in name and '\\' not in name:
+        normalized = name.lower().translate(_DELETE_NON_ALNUM)
+    else:
+        name = _decode_name_escapes(
+            _unicodedata.normalize('NFKC', name))
+        normalized = re.sub(r'[^a-z0-9]', '', name.lower())
     if not normalized:
         return False
     if normalized in _SENSITIVE_HEADERS:
@@ -253,6 +343,17 @@ def is_sensitive_header_name(name):
         return True
     if 'pwd' in reduced or 'private' in reduced:
         return True
+    if normalized.endswith(_SAFE_KEY_SUFFIXES):
+        return False
+    if len(cores) == 1 and cores[0] in _BARE_SENSITIVE_NAMES:
+        return True
+    # access_code / verification_code / mfa_code / client_id：
+    # 单独 code/id 不是凭据，与这些前缀段组合才是。
+    if len(cores) >= 2 and cores[-1] == 'code' \
+            and any(c in _CODE_PREFIX_SEGMENTS for c in cores[:-1]):
+        return True
+    if normalized.endswith('clientid'):
+        return True
     for core in cores:
         if not core:
             continue
@@ -260,17 +361,19 @@ def is_sensitive_header_name(name):
         if not core:
             continue
         if core in _SENSITIVE_SEGMENTS or core.rstrip('s') in (
-                'key', 'pwd', 'pin', 'sig', 'sign', 'pass', 'sid'):
+                'key', 'pwd', 'pin', 'sig', 'sign', 'pass', 'sid',
+                'sess'):
             return True
         if core.endswith(_WEAK_STEMS):
             return True
         for stem in _WEAK_STEMS:
-            if core.startswith(stem) \
-                    and core[len(stem):] in _VALUE_SUFFIXES:
+            if core.startswith(stem) and (
+                    core[len(stem):] in _VALUE_SUFFIXES
+                    or core[len(stem):] in ('x', 'z')):
                 return True
     # 拼接名整体以弱词干结尾（userpwd、connectsid、xauth），
     # 词段拆不开时靠归一化名兜底（安全词素已剔除）。
-    trimmed = re.sub(r'(?:\d|s)+$', '', reduced) or reduced
+    trimmed = reduced.rstrip('0123456789s') or reduced
     return trimmed.endswith(_WEAK_STEMS)
 
 
@@ -333,8 +436,12 @@ def _host_after(value, at):
     while i < len(value) and (value[i].isalnum() or value[i] in '._-%'):
         i += 1
     host = value[start:i]
-    if not host or host[0] in '.-' or host[-1] == '-':
+    # .example.com / host-/x：首尾点/连字符是文本粘连，不是
+    # host 本体，剥掉后校验（end 仍指扫描末尾，终止符照常查）。
+    trimmed = host.strip('.-')
+    if not trimmed:
         return None
+    host = trimmed
     end, port = i, False
     if i < len(value) and value[i] == ':':
         j = i + 1
@@ -348,7 +455,7 @@ def _host_after(value, at):
 
 
 _HOST_TERMINATORS = frozenset(
-    ' \t\r\n/?#\'"<>() ,;}]\\|&!~`:，。；：、')
+    ' \t\r\n/?#\'"<>() ,;}]\\|&!~`:，。；：、*+=$^')
 _USER_CHARS = frozenset('._-%~')
 _CREDENTIAL_LABELS = frozenset((
     'user', 'username', 'login', 'proxy', 'account', 'userid',
@@ -414,59 +521,110 @@ def _userinfo_spans(value):
     return sorted(spans)
 
 
+def _is_credential_label(user):
+    lowered = user.lower()
+    if lowered in _CREDENTIAL_LABELS or is_sensitive_header_name(user):
+        return True
+    # user_name / proxy_user / login-id 等组合标签。
+    segments = [seg for seg in re.split(r'[^a-z0-9]+', lowered) if seg]
+    return any(seg in ('user', 'username', 'login', 'account', 'proxy',
+                       'admin', 'root') for seg in segments)
+
+
 def _bare_userinfo_span(value, floor, at, strength):
-    """在 value[floor:at] 里找 user:pass 的 (user_start, at)。"""
+    """在 value[floor:at] 里找 user:pass 的 (user_start, at)。
+
+    线性：区间内冒号逐个试，但密码校验用预计算的位置表二分
+    （旧实现每个冒号都扫到 @，多冒号+一个 @ 是二次方）。
+    """
+    import bisect
+    spaces, puncts, slashes = [], [], []
+    for i in range(floor, at):
+        char = value[i]
+        if char in ' \t':
+            spaces.append(i)
+        elif char in ':&?#<>()[]{}\'"':
+            puncts.append(i)
+        elif char in '/\n':
+            slashes.append(i)
+    host_len = 0
+    i = at + 1
+    while i < len(value) and (value[i].isalnum()
+                              or value[i] in '._-%'):
+        host_len += 1
+        i += 1
     colon = value.find(':', floor, at)
     while colon != -1:
-        user_start = colon
+        # user 与冒号间可有空格（user : pass@host）。
+        user_end = colon
+        while user_end > floor and value[user_end - 1] in ' \t':
+            user_end -= 1
+        user_start = user_end
         while user_start > floor and (
                 value[user_start - 1].isalnum()
                 or value[user_start - 1] in _USER_CHARS):
             user_start -= 1
-        user = value[user_start:colon]
+        user = value[user_start:user_end]
         boundary = value[user_start - 1] if user_start > floor else ''
-        if 1 <= len(user) <= 128 and boundary != '@' \
-                and _password_ok(value, colon, at, user, strength):
+        if 1 <= len(user) <= 1024 and boundary != '@' and _password_ok(
+                value, colon, at, user, strength, host_len,
+                (bisect, spaces, puncts, slashes)):
             return user_start, at
         colon = value.find(':', colon + 1, at)
     return None
 
 
-def _password_ok(value, colon, at, user, strength):
+def _password_ok(value, colon, at, user, strength, host_len=99,
+                 tables=None):
     """value[colon+1:at] 是否像密码（而非普通文本的冒号后半段）。"""
     start = colon + 1
     if start >= at:
         return strength == 2  # user:@host 空密码也遮用户名
+    if tables is None:
+        import bisect
+        spaces = [i for i in range(start, at) if value[i] in ' \t']
+        puncts = [i for i in range(start, at)
+                  if value[i] in ':&?#<>()[]{}\'"']
+        slashes = [i for i in range(start, at) if value[i] in '/\n']
+        tables = (bisect, spaces, puncts, slashes)
+    bisect, spaces, puncts, slashes = tables
+
+    def _any_in(positions, lo, hi):
+        idx = bisect.bisect_left(positions, lo)
+        return idx < len(positions) and positions[idx] < hi
+
     if value[start] in ' \t':
         # user: SECRET@host 是凭据形态，但 note: alice@example.com
-        # 是普通文本——冒号后空格只认凭据类标签名，单 token 值。
+        # 是普通文本——冒号后空格要求凭据类标签，或值本身像凭据
+        # （带数字/大写混合的单 token），单 token 值。
         rest = value[start:at].strip()
         if not rest or any(c in rest for c in ' \t:@/'):
             return False
-        return user.lower() in _CREDENTIAL_LABELS \
-            or is_sensitive_header_name(user)
-    # 扫密码段：含空白时不许再含冒号/分隔符（短语密码可以，
-    # "error: something user:pass@host" 的第一个冒号不行——
-    # 扫到第二个冒号即判定，总量随区间长度线性）。
-    seen_space = False
-    for i in range(start, at):
-        char = value[i]
-        if char in '/\n':
+        if _is_credential_label(user):
+            return True
+        return strength == 2 and len(rest) >= 6 and (
+            any(c.isdigit() for c in rest)
+            or (any(c.isupper() for c in rest)
+                and any(c.islower() for c in rest))
+            or rest.isupper())
+    # 密码段：含空白时不许再含冒号/结构分隔符（短语密码可以，
+    # 含 ; , 也可以；"error: something user:pass@host" 的第一
+    # 个冒号后有空格+冒号，不行）。斜杠只在强 host 且无空格时
+    # 允许（密码可含 /，路径形态 a/b:c@host 仍靠 user 校验挡）。
+    if _any_in(slashes, start, at):
+        password = value[start:at]
+        if strength != 2 or ' ' in password or '\t' in password \
+                or '\n' in password or len(user) < 2 \
+                or user.isdigit():
             return False
-        if char in ' \t':
-            seen_space = True
-        elif seen_space and char in ':;,&?#<>()[]{}\'"':
-            return False
+    first_space = bisect.bisect_left(spaces, start)
+    if first_space < len(spaces) and spaces[first_space] < at \
+            and _any_in(puncts, spaces[first_space] + 1, at):
+        return False
     password = value[start:at].strip()
     if strength == 1:
         # 裸 host 无点无端口：a:b@c、12:30@cafe 这类正常文本
         # 不误遮，要求 user/pass/host 都有最小长度且非时间形态。
-        host_len = 0
-        i = at + 1
-        while i < len(value) and (value[i].isalnum()
-                                  or value[i] in '._-%'):
-            host_len += 1
-            i += 1
         if len(user) < 2 or len(password) < 2 or host_len < 3:
             return False
         if user.isdigit() and password.isdigit():
@@ -493,28 +651,49 @@ def _mask_userinfo(value):
 
 
 _BOT_PATH_MASK_RE = re.compile(
-    r'(?i)(/bot)(?:\d{5,}(?:(?::|%3a)[A-Za-z0-9_-]+)?'
+    r'(?i)(/bot)(?:\d{4,}(?:(?::|%3a|\uff1a)[A-Za-z0-9_.-]+)?'
     r'|[A-Za-z0-9_-]{16,})(?=[/\s\'"<>?#&]|$)')
+# 裸 bot token：id 可 4 位、冒号可全角、hash 可全小写（足够长时）
+# 或含点。短全小写 hash 与普通比例文本太像，要求 >=16。
 _BOT_VALUE_RE = re.compile(
-    r'\b\d{5,}(?::|%3[aA])'
-    r'(?=[A-Za-z0-9_-]*[A-Z0-9_-])[A-Za-z0-9_-]{10,}\b')
-# 无分隔符的 Bearer/Basic 裸值（Authorization Bearer v），含折行；
-# 短 token 要求带数字/混合形态，避免把 "Bearer of ..." 的普通词
-# 当凭据。token 字符集含 $ 等，余段不能留在遮蔽外。
+    r'\b\d{4,}(?::|%3[aA]|\uff1a)(?:'
+    r'(?=[A-Za-z0-9_.-]{0,128}[A-Z0-9_-])[A-Za-z0-9_.-]{10,256}'
+    r'|[a-z0-9_.-]{16,256})\b')
+# 无分隔符的 Bearer/Basic 裸值，含折行；短 token 要求带数字/
+# 混合形态，避免把普通词当凭据。token 字符集含 $ 等。
 _BEARER_VALUE_RE = re.compile(
     r'(?i)\b(Bearer|Basic)([ \t]+|[ \t]*\r?\n[ \t]*)'
     r'([A-Za-z0-9._~+/=$%:-]{3,})')
+# JWT：header 段 ey 开头（JSON 带空格时 eyA 而非 eyJ）；通用三段
+# base64url（每段够长且整体含数字/大写/符号，文件名不误遮）。
 _JWT_RE = re.compile(
-    r'\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b')
+    r'\bey[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,512}'
+    r'\.[A-Za-z0-9_-]{8,512}\b'
+    r'|\b[A-Za-z0-9_-]{12,512}\.[A-Za-z0-9_-]{12,512}'
+    r'\.[A-Za-z0-9_-]{12,512}\b')
+_PATH_TOKEN_NAMES = (
+    r'access[-_]?tokens?|api[-_]?keys?|private[-_]?keys?|tokens?|'
+    r'secret[-_]?keys?|secrets?|passwords?|passwd|pwd|sessions?|'
+    r'auth|sid|private|credentials?|cookies?|jwt|bearer|'
+    r'signatures?|csrf|xsrf|otp|hmac')
 _PATH_TOKEN_RE = re.compile(
-    r'(?i)(/(?:access[-_]?token|api[-_]?key|private[-_]?key|token|'
-    r'secret|password|passwd|session|auth|sid)/)'
-    r'(?!(?:login|logout|callback|refresh|revoke|info|status|check)'
-    r'(?:/|\s|\?|#|$))[A-Za-z0-9._~+/=-]{8,}')
+    r'(?i)(/(?:' + _PATH_TOKEN_NAMES + r')/)'
+    r'(?!(?:login|logout|callback|refresh|revoke|info|status|check|'
+    r'list|index|new|edit|verify|reset)(?:/|\s|\?|#|$))'
+    r'[A-Za-z0-9._~+/=%:-]{8,1024}')
+# 无前导斜杠的 token/<value>（日志里剥掉 scheme/host 后的形态）：
+# 值须够长且像凭据，避免普通路径词误遮。
+_PATH_TOKEN_BARE_RE = re.compile(
+    r'(?i)(?<![\w/])((?:' + _PATH_TOKEN_NAMES + r')/)'
+    r'(?=[A-Za-z0-9._~+/=%:-]{0,128}[0-9A-Z_-])'
+    r'[A-Za-z0-9._~+/=%:-]{12,1024}')
 
 
 def _mask_bearer(match):
     token = match.group(3)
+    if token.lower().rstrip('=') in ('realm', 'charset', 'error',
+                                     'error_description', 'scope'):
+        return match.group(0)  # WWW-Authenticate 挑战参数，不是凭据
     if len(token) < 8 and not any(c.isdigit() for c in token) \
             and token.isalpha() and token.islower():
         return match.group(0)  # Bearer + 普通小写词，不是凭据
@@ -528,24 +707,30 @@ def _mask_bearer(match):
 # 字母数字（不在长词中间起匹配），长串扫描是线性的。
 _NAME_SEP_MASK_RE = re.compile(
     r"""(?<![A-Za-z0-9])
-        (?P<q1>['"]?)
+        (?P<q1>['"`\[(]?)
         (?P<name>[A-Za-z0-9\uff21-\uff3a\uff41-\uff5a\uff10-\uff19]
-            (?:[\w.\-\uff3f\uff0d\uff0e]|%[0-9A-Fa-f]{2}){0,63})
-        ['"]?
-        (?P<brackets>(?:\[[^\]\n]{0,32}\]){0,2})
-        (?:[ \t]{0,64}(?P<sep>=>|->|[:=\uff1a\uff1d]|%3[dDaA])
-           [ \t]{0,64}(?:\r?\n[ \t]{0,64})?
-         |(?P<space_sep>[ \t]+))""", re.X)
+            (?:[\w.\-\uff3f\uff0d\uff0e]
+               |%(?!(?:20|3[dDaA]))[0-9A-Fa-f]{2}
+               |\\u(?!(?:0020|003[dDaA]))[0-9A-Fa-f]{4}){0,95})
+        ['"`\])}]?
+        (?P<brackets>(?:[ \t]{0,8}\[[^\]\n]{0,64}\]){0,4})
+        (?:[ \t]{0,128}(?P<sep>=>[ \t]*|->[ \t]*|>[ \t]*=|-[ \t]*>|[ \t]*>[ \t]*=|[:=\uff1a\uff1d]|%3[dDaA]|\()
+           [ \t]{0,128}(?:\r?\n[ \t]{0,128})?
+         |(?P<weak_sep>[ \t]*[;|,~#][ \t]*)
+         |(?P<space_sep>[ \t]*\r?\n[ \t]*|[ \t]+|%20|\u00a0+|\u3000+))""", re.X)
 _SENSITIVE_HINT_RE = re.compile(
     r'(?i)token|secret|pass|pwd|pin|sig|sign|key|auth|cookie|session|'
     r'private|credential|bearer|basic|jwt|hmac|otp|sid|sess|csrf|xsrf|'
-    r'dpop')
+    r'dpop|refresh|access|code|client|mfa|seed|mnemonic')
 # 等号形态遮到 & / 行尾的名字类：值可含空格与多段（密码短语、
-# Cookie 多键、authorization=Bearer v）。代价：同行后续空格分隔
-# 的正常参数一并被遮（query 的 & 分隔不受影响）——安全优先。
-_EOL_VALUE_NAME_RE = re.compile(
-    r'(?i)authorization|authorisation|authentication|cookie|bearer|'
-    r'basic|password|passwd|passphrase|passcode|secret|private')
+# Cookie 多键、authorization=Bearer v、auth=Digest response=v）。
+# 代价：同行后续空格分隔的正常参数一并被遮（query 的 & 分隔
+# 不受影响）——安全优先。判断在归一化名上做（pass%77ord 同样）。
+_EOL_VALUE_STEMS = (
+    'authorization', 'authorisation', 'authentication', 'cookie',
+    'bearer', 'basic', 'password', 'passwd', 'passphrase', 'passcode',
+    'pwd', 'pass', 'secret', 'private', 'apikey', 'session',
+    'signature', 'jwt', 'auth', 'credential')
 _PLACEHOLDER_RE = re.compile(r'^_(?:hide|mix)(?:_[a-z]+)*_$')
 _COMMON_VALUE_WORDS = frozenset((
     'required', 'missing', 'expired', 'invalid', 'failed', 'error',
@@ -553,66 +738,52 @@ _COMMON_VALUE_WORDS = frozenset((
     'update', 'change', 'reset', 'success', 'ok', 'yes', 'no'))
 _NULL_VALUES = frozenset(('null', 'none', 'nil', 'undefined', 'true',
                           'false'))
+# 无分隔符形态（X-Api-Key value / --pwd value / otp 123456）允许的
+# 裸名字（归一化后）；带 -/_ 的敏感名也允许。
+_SPACE_SEP_NAMES = frozenset((
+    'token', 'password', 'passwd', 'pwd', 'pass', 'secret', 'cookie',
+    'authorization', 'authorisation', 'authentication', 'bearer',
+    'basic', 'apikey', 'session', 'auth', 'credential', 'credentials',
+    'private', 'jwt', 'otp', 'sig', 'sign', 'sid', 'sessid', 'csrf',
+    'xsrf', 'hmac', 'pin'))
+
+
+def _hint_probe(text):
+    """提示词探针：NFKC + 解码 + 去分隔符。
+
+    全角/点分/百分号/\\u 转义名字（ａｐｉ＿ｋｅｙ、t.o.k.e.n、
+    t%6Fken、tok\\u0065n）归一后与原名同形，预检不能把它们
+    挡在敏感判断之前（旧预检只查原始 ASCII，是整族漏口）。
+    ASCII 快速路径走 translate，不付 NFKC/正则成本。
+    """
+    if text.isascii() and '%' not in text and '\\' not in text:
+        return text.lower().translate(_DELETE_NON_ALNUM)
+    text = _decode_name_escapes(_unicodedata.normalize('NFKC', text))
+    return re.sub(r'[^a-z0-9]', '', text.lower())
 
 
 def _has_sensitive_hint(text):
-    # 全角名字（ａｐｉ＿ｋｅｙ）先 NFKC 归一再查提示词，
-    # 否则预检会把真凭据名挡在敏感判断之前。
-    return bool(_SENSITIVE_HINT_RE.search(
-        _unicodedata.normalize('NFKC', text)))
+    return bool(_SENSITIVE_HINT_RE.search(_hint_probe(text)))
 
 
-def _value_end(value, start, sep, eol_class):
-    """手动定界敏感值，返回 (end, replacement, inner)。"""
-    if start >= len(value):
-        return start, '_hide_', ''
-    # bytes repr 前缀：b'...' / rb"..." 按引号值处理，前缀保留。
-    prefix_end = start
-    if value[start] in 'bBrR' and start + 1 < len(value) \
-            and value[start + 1] in '\'"':
-        prefix_end = start + 1
-    elif value[start:start + 2].lower() in ('rb', 'br') \
-            and start + 2 < len(value) and value[start + 2] in '\'"':
-        prefix_end = start + 2
-    if prefix_end > start or value[start] in '\'"':
-        quote = value[prefix_end]
-        end = prefix_end + 1
-        while end < len(value) and value[end] not in (quote, '\n'):
-            end += 2 if value[end] == '\\' else 1
-        inner = value[prefix_end + 1:end]
-        if end < len(value) and value[end] == quote:
-            end += 1
-            replacement = f'{value[start:prefix_end]}{quote}_hide_{quote}'
-            # 引号后紧贴的续段（token="abc"SECRET）或空格后还有
-            # 一段（password: "abc" SECRET）：结构化分隔符
-            # （, } ] & ;）之后才是真结束，否则遮到行尾/&。
-            rest = value[end:end + 1]
-            if rest and rest not in ',}])&;\n':
-                if rest in ' \t':
-                    tail = value[end:].lstrip(' \t')
-                    if tail and tail[0] not in ',}])&;\n':
-                        end = _scan_to(value, end, sep, eol_class)
-                        replacement = '_hide_'
-                else:
-                    end = _scan_to(value, end, sep, eol_class)
-                    replacement = '_hide_'
-            return end, replacement, inner
-        return end, f'{value[start:prefix_end]}{quote}_hide_', inner
-    if value[start] in '<[({':
-        close = {'<': '>', '[': ']', '(': ')', '{': '}'}[value[start]]
-        end = value.find(close, start + 1)
-        line_end = value.find('\n', start)
-        if end != -1 and (line_end == -1 or end < line_end):
-            inner = value[start + 1:end]
-            return end + 1, f'{value[start]}_hide_{close}', inner
-        end = _scan_to(value, start, sep, eol_class)
-        return end, '_hide_', value[start:end]
-    end = _scan_to(value, start, sep, eol_class)
-    return end, '_hide_', value[start:end]
+def _is_eol_class(candidates):
+    probe = _hint_probe(''.join(candidates))
+    return any(stem in probe for stem in _EOL_VALUE_STEMS)
+
+
+def _quote_prefix_len(value, start):
+    """b'..' / rb".." / f'..' 等 repr 前缀长度（无前缀为 0）。"""
+    if start < len(value) and value[start] in 'bBrRfFuU':
+        if start + 1 < len(value) and value[start + 1] in '\'"`':
+            return 1
+        if start + 2 < len(value) and value[start + 1] in 'bBrRfFuU' \
+                and value[start + 2] in '\'"`':
+            return 2
+    return 0
 
 
 def _scan_to(value, start, sep, eol_class):
-    """无引号值的结束位置（见 _EOL_VALUE_NAME_RE 的取舍）。"""
+    """无引号值的结束位置（见 _EOL_VALUE_STEMS 的取舍）。"""
     if sep in (':', '\uff1a'):
         end = value.find('\n', start)
         return len(value) if end == -1 else end
@@ -621,58 +792,250 @@ def _scan_to(value, start, sep, eol_class):
         while end < len(value) and value[end] not in ' \t\r\n&\'"<>,;]}':
             end += 1
         return end
-    stops = '&\n\'"' if eol_class else ' \t\r\n&\'"<>'
+    stops = '&\n\'"`' if eol_class else ' \t\r\n&\'"<>`'
     end = start
     while end < len(value) and value[end] not in stops:
         end += 1
     return end
 
 
+def _continuation_end(value, end, sep, eol_class):
+    """值后紧贴/空格后续段的结束位置（token="abc"SECRET 等）。
+
+    结构化分隔符（, } ] & ;）之后才是真结束；紧贴续段整段遮，
+    空格后续段只在 EOL 类/冒号形态或续段像凭据时遮，避免把
+    token="abc" status 的正常词吞掉。手动扫描，不复制尾巴
+    （旧 lstrip 复制让重复形态二次方）。
+    """
+    if end >= len(value):
+        return end
+    rest = value[end]
+    if rest in ',}])&;\n':
+        return end
+    if rest in ' \t':
+        j = end
+        while j < len(value) and value[j] in ' \t':
+            j += 1
+        if j >= len(value) or value[j] in ',}])&;\n':
+            return end
+        if eol_class or sep in (':', '\uff1a'):
+            while j < len(value) and value[j] not in '&\n':
+                j += 1
+            return j
+        token_end = _scan_to(value, j, ' ', False)
+        if _credential_like(value[j:token_end], False):
+            return token_end
+        return end
+    if eol_class or sep in (':', '\uff1a'):
+        j = end
+        while j < len(value) and value[j] not in '&\n':
+            j += 1
+        return j
+    j = end
+    while j < len(value) and value[j] not in ' \t\r\n&,;]}':
+        j += 1
+    return j
+
+
+def _credential_like(token, strong_name):
+    """无分隔符/弱分隔符形态的值是否像凭据而非普通词。"""
+    if len(token) < 6 or token.lower() in _COMMON_VALUE_WORDS \
+            or token.lower().rstrip(':') in _METADATA_SEGMENTS \
+            or token.endswith(':'):
+        return False
+    return bool(
+        any(c.isdigit() for c in token)
+        or any(c in token for c in '-_./+=')
+        or token.isupper() or len(token) >= 16
+        or (token.isalpha() and token.islower() and len(token) >= 12)
+        # 带 -/_ 的头名是强信号：X-Api-Key abcdefghij（10 位
+        # 小写）也是凭据形态，普通词靠上面的常见词表挡。
+        or (strong_name and token.isalpha() and len(token) >= 8))
+
+
+def _value_end(value, start, sep, eol_class):
+    """手动定界敏感值，返回 (end, replacement, inner)。"""
+    if start >= len(value):
+        return start, '_hide_', ''
+    prefix_len = _quote_prefix_len(value, start)
+    prefix_end = start + prefix_len
+    if prefix_len or value[start] in '\'"`':
+        quote = value[prefix_end]
+        end = prefix_end + 1
+        limit = min(len(value), end + 8192)
+        while end < limit and value[end] != quote:
+            end += 2 if value[end] == '\\' else 1
+        inner = value[prefix_end + 1:end]
+        if end < len(value) and value[end] == quote:
+            end += 1
+            replacement = f'{value[start:prefix_end]}{quote}_hide_{quote}'
+            continued = _continuation_end(value, end, sep, eol_class)
+            if continued > end:
+                return continued, '_hide_', inner
+            return end, replacement, inner
+        # 未闭合引号：值可能在下一行，遮到下一行行尾为止。
+        line_end = value.find('\n', prefix_end)
+        if line_end != -1:
+            next_end = value.find('\n', line_end + 1)
+            end = len(value) if next_end == -1 else next_end
+            inner = value[prefix_end + 1:end]
+        return end, f'{value[start:prefix_end]}{quote}_hide_', inner
+    if value[start] in '<[({':
+        close = {'<': '>', '[': ']', '(': ')', '{': '}'}[value[start]]
+        # 有界手动扫描找闭合：无界 find 在重复 token=<x 形态下
+        # 每处都扫到文末（二次方）。空格后 64 字符内无闭合就
+        # 不是括号值；嵌套同开符也放弃。扫描量与输入成正比。
+        end = -1
+        first_space = -1
+        i = start + 1
+        limit = min(len(value), start + 8192)
+        while i < limit:
+            char = value[i]
+            if char == close:
+                end = i
+                break
+            if char == '\n' or char == value[start]:
+                break
+            if char in ' \t' and first_space == -1:
+                first_space = i
+            elif first_space != -1 and i - first_space > 64:
+                break
+            i += 1
+        if end != -1:
+            inner = value[start + 1:end]
+            continued = _continuation_end(value, end + 1, sep, eol_class)
+            if continued > end + 1:
+                return continued, '_hide_', inner
+            return end + 1, f'{value[start]}_hide_{close}', inner
+        end = _scan_to(value, start, sep, eol_class)
+        return end, '_hide_', value[start:end]
+    end = _scan_to(value, start, sep, eol_class)
+    if end < len(value) and value[end] in '\'"`<[({':
+        # token=abc"SECRET" / abc<SECRET>：紧贴续段一并遮。
+        continued = _continuation_end(value, end, sep, eol_class)
+        if continued > end:
+            return continued, '_hide_', value[start:end]
+    return end, '_hide_', value[start:end]
+
+
+
+def _name_sep_matches(value):
+    """name+分隔符匹配流。
+
+    普通 ASCII 文本走候选驱动：敏感名必含提示词，只在提示词
+    附近尝试锚定匹配，不逐词扫描整行（正常日志每行省一个
+    数量级）。全角/百分号/转义/点分词干形态提示词在原文里
+    不可见，退回全扫描。
+    """
+    if not value.isascii() or '%' in value or '\\' in value \
+            or re.search(r'[A-Za-z][._-][A-Za-z][._-]', value):
+        yield from _NAME_SEP_MASK_RE.finditer(value)
+        return
+    pos = 0
+    run_end_cache = -1
+    for hint in _SENSITIVE_HINT_RE.finditer(value):
+        if hint.start() < pos:
+            continue
+        # 提示词在超长名字字符run里且分隔符在名字上限之外：
+        # 不可能形成匹配，整run只算一次（x-token-x-token-...）。
+        if hint.start() >= run_end_cache:
+            run = re.match(r'[\w.\-]*', value[hint.start():])
+            run_end_cache = hint.start() + run.end()
+        if run_end_cache - hint.start() > 120:
+            continue
+        # 名字起点在提示词之前至多 96 字符内（名字长度上限）。
+        floor = max(pos, hint.start() - 96)
+        start = hint.start()
+        while start > floor and (value[start - 1].isalnum()
+                                 or value[start - 1] in '._-\'"`[]{}'):
+            start -= 1
+        match = None
+        for candidate in range(start, hint.start() + 1):
+            if candidate > 0 and value[candidate - 1].isalnum() \
+                    and value[candidate] not in '\'"`[({':
+                continue
+            found = _NAME_SEP_MASK_RE.match(value, candidate)
+            if found and found.end() > hint.start():
+                match = found
+                break
+        if match is None:
+            continue
+        pos = match.end()
+        yield match
+
+
 def _mask_name_values(value):
     parts = []
     cursor = 0  # value[:cursor] 已处理并写入 parts
     pos = 0     # 扫描位置
-    while True:
-        match = _NAME_SEP_MASK_RE.search(value, pos)
-        if match is None:
-            break
+    for match in _name_sep_matches(value):
+        if match.start() < pos:
+            continue
         pos = match.end()
         name = match.group('name')
         brackets = match.group('brackets') or ''
-        bracket_names = re.findall(r'\[([^\]]*)\]', brackets)
+        bracket_names = re.findall(r'\[([^\]]*)\]', brackets) \
+            if brackets else []
         candidates = [name] + bracket_names
         if not any(_has_sensitive_hint(c) for c in candidates):
             continue
         if not any(is_sensitive_header_name(c) for c in candidates):
             continue
-        if name.lower() == 'host' and not bracket_names:
+        normalized = _hint_probe(name)
+        if normalized == 'host' and not bracket_names:
             continue  # host 在剥离名单里，但不是凭据，不打码
-        sep = match.group('sep') or ' '
+        if normalized in ('wwwauthenticate', 'proxyauthenticate'):
+            continue  # 挑战头：realm 等参数不是凭据（Bearer 值另遮）
+        sep = match.group('sep') or (
+            ' ' if match.group('space_sep') else ';')
         start = match.end()
-        if sep == ' ':
-            # 无分隔符头（X-Api-Key value）：名字须像头/参数名
-            # （带 -/_ 或本身是强敏感词），值须像凭据而非普通词，
-            # 否则 "password required" 这类日志会被误遮。
+        if sep == '(':
+            # Token(value='...') / ApiKey('...') 构造形态。
+            close = value.find(')', start)
+            line_end = value.find('\n', start)
+            if close == -1 or (line_end != -1 and line_end < close) \
+                    or close - start > 512:
+                continue
+            inner = value[start:close]
+            key = inner.split('=', 1)[0].strip().lower() \
+                if '=' in inner else ''
+            if key in _METADATA_SEGMENTS or len(inner.strip()) < 6 \
+                    or not any(c in inner for c in '\'"0123456789'):
+                continue
+            parts.append(value[cursor:start])
+            parts.append('_hide_')
+            cursor = pos = close
+            continue
+        if sep in ('=', ':', '\uff1a', '\uff1d') \
+                and start < len(value) and value[start] in ':=':
+            # token =: SECRET / token:=SECRET 的粘连分隔符。
+            while start < len(value) and value[start] in ':= \t':
+                start += 1
+        if sep == ' ' or sep in (';', '|', ','):
+            # 无/弱分隔符头（X-Api-Key value、--pwd value、
+            # token;value）：名字须像头/参数名，值须像凭据而非
+            # 普通词，否则 "password required" 会被误遮。
             if not any(c in name for c in '-_') \
-                    and name.lower() not in (
-                        'token', 'password', 'secret', 'cookie',
-                        'authorization', 'bearer', 'apikey', 'session'):
+                    and normalized not in _SPACE_SEP_NAMES \
+                    and not bracket_names:
                 continue
-            token_end = _scan_to(value, start, sep, False)
-            token = value[start:token_end]
-            # 值须像凭据：带数字/符号/全大写/足够长。普通词
-            # （Secret Garden、token count:）不误遮。
-            if len(token) < 6 or token.lower() in _COMMON_VALUE_WORDS \
-                    or token.lower().rstrip(':') in _METADATA_SEGMENTS \
-                    or token.endswith(':') \
-                    or not (any(c.isdigit() for c in token)
-                            or any(c in token for c in '-_./+=')
-                            or token.isupper() or len(token) >= 16
-                            or (token.isalpha() and token.islower()
-                                and len(token) >= 12)):
-                continue
-        eol_class = bool(_EOL_VALUE_NAME_RE.search(
-            name + ''.join(bracket_names)))
+            strong_name = any(c in name for c in '-_')
+            if start < len(value) and (
+                    value[start] in '\'"`<[({'
+                    or _quote_prefix_len(value, start)):
+                _end, _repl, inner = _value_end(value, start, sep, False)
+                if len(inner.strip()) < 4 \
+                        or inner.strip().lower() in _COMMON_VALUE_WORDS:
+                    continue
+            else:
+                token_end = _scan_to(value, start, ' ', False)
+                token = value[start:token_end]
+                if token.lower().rstrip('=') in (
+                        'realm', 'charset', 'error', 'scope'):
+                    continue  # Bearer realm="..." 挑战参数
+                if not _credential_like(token, strong_name):
+                    continue
+        eol_class = _is_eol_class(candidates)
         end, replacement, inner = _value_end(value, start, sep, eol_class)
         if not inner or _PLACEHOLDER_RE.match(inner.strip()) \
                 or inner.strip().lower() in _NULL_VALUES:
@@ -684,45 +1047,151 @@ def _mask_name_values(value):
     return ''.join(parts)
 
 
+_XML_ATTR_RE = re.compile(
+    r'([A-Za-z_][\w:.-]*)\s*=\s*("[^"]*"|\'[^\']*\'|[^\s>]+)')
+
+
+def _mask_xml_tag_attrs(tag, tag_sensitive):
+    """遮开标签内的凭据属性：<token value="v"/>、
+    <input name="token" value="v">、<x token="v">。"""
+    attrs = list(_XML_ATTR_RE.finditer(tag))
+    if not attrs:
+        return tag
+    name_attr = ''
+    for attr in attrs:
+        if attr.group(1).lower() == 'name':
+            name_attr = attr.group(2).strip('\'"')
+    input_sensitive = bool(name_attr) and _has_sensitive_hint(name_attr) \
+        and is_sensitive_header_name(name_attr)
+    if not tag_sensitive and not input_sensitive \
+            and not any(_has_sensitive_hint(a.group(1))
+                        and is_sensitive_header_name(a.group(1))
+                        for a in attrs):
+        return tag
+    parts, cursor = [], 0
+    for attr in attrs:
+        attr_name = attr.group(1).lower()
+        raw = attr.group(2)
+        quoted = len(raw) >= 2 and raw[0] in '\'"' and raw[-1] == raw[0]
+        inner = raw[1:-1] if quoted else raw
+        if not inner or _PLACEHOLDER_RE.match(inner.strip()):
+            continue
+        if (attr_name in ('value', 'content')
+                and (tag_sensitive or input_sensitive)) \
+                or (_has_sensitive_hint(attr_name)
+                    and is_sensitive_header_name(attr_name)):
+            parts.append(tag[cursor:attr.start(2)])
+            parts.append(f'{raw[0]}_hide_{raw[0]}' if quoted else '_hide_')
+            cursor = attr.end(2)
+    parts.append(tag[cursor:])
+    return ''.join(parts)
+
+
 def _mask_xml_values(value):
-    """<api_key>value</api_key> 元素形态（手动线性扫描）。"""
+    """<api_key>value</api_key> 元素形态（手动线性扫描）。
+
+    命名空间 <ns:token>、属性形态、长属性标签都覆盖；未闭合
+    元素靠 close/newline 位置缓存保持线性（旧实现每处无界
+    find close，未闭合重复形态二次方）。
+    """
     if '<' not in value:
         return value
     parts, cursor, pos = [], 0, 0
+    close_cache = {}   # name -> (searched_from, close_pos or -1)
+    newline_cache = [-2, -1]  # (searched_from, newline_pos or -1)
+
+    def next_newline(from_pos):
+        searched, found = newline_cache
+        if found >= from_pos:
+            return found
+        if found == -1 and searched <= from_pos:
+            return -1
+        found = value.find('\n', from_pos)
+        newline_cache[0], newline_cache[1] = from_pos, found
+        return found
+
     while True:
         lt = value.find('<', pos)
         if lt == -1:
             break
-        name_match = re.match(r'<([A-Za-z][\w.-]{0,63})', value[lt:lt + 80])
+        name_match = re.match(r'<([A-Za-z][\w:.-]{0,63})',
+                              value[lt:lt + 80])
         if name_match is None:
             pos = lt + 1
             continue
         name = name_match.group(1)
-        gt = value.find('>', lt, lt + 512)
+        local = name.rsplit(':', 1)[-1]
+        tag_sensitive = (_has_sensitive_hint(local)
+                         and is_sensitive_header_name(local)) or (
+                             _has_sensitive_hint(name)
+                             and is_sensitive_header_name(name))
+        gt = value.find('>', lt)
         if gt == -1:
+            if tag_sensitive:
+                end = next_newline(lt)
+                if end != -1:
+                    next_end = next_newline(end + 1)
+                    end = len(value) if next_end == -1 else next_end
+                else:
+                    end = len(value)
+                inner_start = lt + 1 + len(name)
+                if value[inner_start:end].strip():
+                    parts.append(value[cursor:inner_start])
+                    parts.append('_hide_')
+                    cursor = end
             break
-        if not _has_sensitive_hint(name) \
-                or not is_sensitive_header_name(name) \
-                or value[gt - 1] == '/':
+        tag = value[lt:gt + 1]
+        masked_tag = tag
+        if tag_sensitive or 'name' in tag[:8192]:
+            masked_tag = _mask_xml_tag_attrs(tag, tag_sensitive)
+        self_closing = value[gt - 1] == '/'
+        if not tag_sensitive:
+            if masked_tag != tag:
+                parts.append(value[cursor:lt])
+                parts.append(masked_tag)
+                cursor = gt + 1
+            # 只跳过标签名，标签内嵌的敏感元素还要继续扫。
+            pos = lt + 1 + len(name)
+            continue
+        if self_closing:
+            if masked_tag != tag:
+                parts.append(value[cursor:lt])
+                parts.append(masked_tag)
+                cursor = gt + 1
             pos = gt + 1
             continue
         close_tag = f'</{name}>'
-        close = value.find(close_tag, gt + 1)
-        line_end = value.find('\n', gt + 1)
-        if close == -1 or (line_end != -1 and line_end < close):
-            # 未闭合：遮到行尾（同行后续内容宁可误遮不漏）。
-            end = len(value) if line_end == -1 else line_end
+        searched, close = close_cache.get(name, (None, None))
+        if close is None or (close != -1 and close <= gt) \
+                or (close == -1 and searched > gt + 1):
+            close = value.find(close_tag, gt + 1)
+            close_cache[name] = (gt + 1, close)
+        line_end = next_newline(gt + 1)
+        if close == -1:
+            # 未闭合：遮到下一行行尾（值可能在下一行）。
+            if line_end == -1:
+                end = len(value)
+            else:
+                next_end = next_newline(line_end + 1)
+                end = len(value) if next_end == -1 else next_end
             inner = value[gt + 1:end]
-            if inner.strip():
-                parts.append(value[cursor:gt + 1])
-                parts.append('_hide_')
+            if inner.strip() or masked_tag != tag:
+                parts.append(value[cursor:lt])
+                parts.append(masked_tag)
+                if inner.strip():
+                    parts.append('_hide_')
                 cursor = end
             pos = end
             continue
         inner = value[gt + 1:close]
-        if inner.strip() and not _PLACEHOLDER_RE.match(inner.strip()):
-            parts.append(value[cursor:gt + 1])
-            parts.append('_hide_')
+        if (inner.strip()
+                and not _PLACEHOLDER_RE.match(inner.strip())) \
+                or masked_tag != tag:
+            parts.append(value[cursor:lt])
+            parts.append(masked_tag)
+            if inner.strip() \
+                    and not _PLACEHOLDER_RE.match(inner.strip()):
+                parts.append('_hide_')
             cursor = close
         pos = close + len(close_tag)
     parts.append(value[cursor:])
@@ -732,18 +1201,42 @@ def _mask_xml_values(value):
 def mask_sensitive_text(text):
     """遮掉文本中所有通用形态的凭据（URL/参数/头），返回新字符串。"""
     value = str(text)
-    # 快速预检：没有任何分隔符/标记/敏感词提示时不必跑整套扫描。
+    # 快速预检：无标记/敏感词提示时不必跑整套扫描。提示查原始
+    # 文本不够——全角/点分/百分号名字要归一后才看得见（见
+    # _hint_probe），但归一只在可能出现这些形态时做（非 ASCII
+    # 或 % . \\），普通 ASCII 日志不付这个成本。裸 bot/JWT/
+    # 路径 token 没有提示词，靠各自形态探针。
+    if '@' not in value and '<' not in value \
+            and '/bot' not in value.lower() \
+            and not _SENSITIVE_HINT_RE.search(value) \
+            and not ((':' in value or '\uff1a' in value)
+                     and _BOT_VALUE_RE.search(value)) \
+            and not ('.' in value and _JWT_RE.search(value)) \
+            and not ('/' in value
+                     and _PATH_TOKEN_BARE_RE.search(value)):
+        if not any(ord(c) > 127 or c in '%.\\_-' for c in value) \
+                or not _has_sensitive_hint(value):
+            return value
+    # 各形态扫描按标记门控，普通行不付全部正则的成本。
     lowered = value.lower()
-    if '@' not in value and '/bot' not in lowered and 'eyj' not in lowered \
-            and not _SENSITIVE_HINT_RE.search(value):
-        return value
-    value = _mask_userinfo(value)
-    value = _mask_xml_values(value)
-    value = _BOT_PATH_MASK_RE.sub(r'\1_hide_bot_token_', value)
-    value = _BOT_VALUE_RE.sub('_hide_bot_token_', value)
-    value = _JWT_RE.sub('_hide_jwt_', value)
-    value = _PATH_TOKEN_RE.sub(r'\1_hide_', value)
-    value = _BEARER_VALUE_RE.sub(_mask_bearer, value)
+    if '@' in value:
+        value = _mask_userinfo(value)
+    if '<' in value:
+        value = _mask_xml_values(value)
+    if '/bot' in lowered:
+        value = _BOT_PATH_MASK_RE.sub(r'\1_hide_bot_token_', value)
+    if ':' in value or '\uff1a' in value:
+        value = _BOT_VALUE_RE.sub('_hide_bot_token_', value)
+    if '.' in value:
+        value = _JWT_RE.sub(
+            lambda m: '_hide_jwt_' if m.group(0).startswith('ey')
+            or any(c.isdigit() or c.isupper() or c in '_-'
+                   for c in m.group(0)) else m.group(0), value)
+    if '/' in value:
+        value = _PATH_TOKEN_RE.sub(r'\1_hide_', value)
+        value = _PATH_TOKEN_BARE_RE.sub(r'\1_hide_', value)
+    if 'bearer' in lowered or 'basic' in lowered:
+        value = _BEARER_VALUE_RE.sub(_mask_bearer, value)
     return _mask_name_values(value)
 
 
@@ -762,79 +1255,220 @@ _SAFE_CUT_KEYWORDS = (
     'passphrase', 'passcode', 'secret', 'cookie', 'session',
     'private', 'credential', 'credentials', 'signature', 'auth',
     'key', 'pwd', 'pass', 'pin', 'sig', 'sign', 'sid', 'sessid',
-    'csrf', 'xsrf', 'jwt', 'hmac', 'otp', 'dpop')
+    'csrf', 'xsrf', 'jwt', 'hmac', 'otp', 'dpop', 'refresh',
+    'access', 'code', 'client', 'eyj')
+# 拼接名里弱词干单字母前缀的已知前置词（userp = user + p...）。
+_SAFE_CUT_NAME_PREFIXES = (
+    'user', 'access', 'refresh', 'client', 'api', 'connect', 'x',
+    'auth', 'session', 'master', 'db', 'admin', 'login', 'proxy')
 
 
-def _safe_cut(text):
-    """text 中可安全分片刷出的前缀长度（见上方注释）。"""
+def _tail_token_start(text):
+    """尾部 token 的起点：手动回扫，线性。
+
+    token 字符含全角字母数字、%XX、点/连字符/下划线与引号
+    括号粘连（"api_key"、foo[token]、api%5Fk 都是一个尾巴）。
+    """
+    i = len(text)
+    floor = max(0, i - 512)
+    while i > floor:
+        char = text[i - 1]
+        if char.isalnum() or char in '._-%\'"`[]{}()|\uff3f\uff0d\uff0e':
+            i -= 1
+        else:
+            break
+    return i
+
+
+def _tail_may_be_credential_name(text, start):
+    """尾部 token 是否可能是敏感名的前缀/完整名（分片泄漏防线）。
+
+    覆盖：1 字符前缀（t/B/e）、2 字符末段（X-Plex-To、
+    access_to、connect.s）、完整引号/括号名（"api_key"、
+    foo[token]、api_key[]）、部分分隔符（token%、token >）、
+    全角名、已知前置词+单字母（userp）。
+    """
+    token = text[start:]
+    if not token:
+        return False
+    # 部分分隔符粘连：token% / token > / token - / token =
+    stripped = token.rstrip('%>-= \t')
+    if stripped != token and _hint_probe(stripped) in _SAFE_CUT_KEYWORDS:
+        return True
+    probe = _hint_probe(token)
+    if not probe:
+        return False
+    if probe in _SAFE_CUT_KEYWORDS or is_sensitive_header_name(token) \
+            or probe in ('user', 'username', 'login', 'account'):
+        return True
+    # 任一 >=2 字符后缀是关键词的真前缀（accessto -> to）。
+    for keyword in _SAFE_CUT_KEYWORDS:
+        for length in range(2, min(len(keyword), len(probe) + 1)):
+            if probe.endswith(keyword[:length]):
+                return True
+    # 末段（分隔符后）是关键词真前缀，含 1 字符段
+    # （connect.s、x|p、api%5Fk、foo[to）。
+    segments = [seg for seg in re.split(
+        r'[^A-Za-z0-9\uff21-\uff3a\uff41-\uff5a\uff10-\uff19]+',
+        _decode_name_escapes(
+            _unicodedata.normalize('NFKC', token))) if seg]
+    if segments:
+        last = segments[-1].lower()
+        if any(keyword.startswith(last) and keyword != last
+               for keyword in _SAFE_CUT_KEYWORDS):
+            # 单段完整词以关键词首字母结尾（cat）不算：须有
+            # 分隔符分段，或 token 本身就是该段（独立单字母）。
+            if len(segments) >= 2 or len(probe) == len(last):
+                return True
+    # 已知前置词 + 单字母弱词干前缀（userp、accessk）。
+    if len(probe) >= 2 and any(
+            len(probe) == len(prefix) + 1
+            and probe[:-1].endswith(prefix)
+            and any(keyword.startswith(probe[-1])
+                    for keyword in _SAFE_CUT_KEYWORDS)
+            for prefix in _SAFE_CUT_NAME_PREFIXES):
+        return True
+    return False
+
+
+def _safe_cut_inner(text):
+    """text 中可安全分片刷出的前缀长度（见上方注释）。
+
+    全部手动/有界扫描，线性：旧实现尾部正则在 dash/dot/colon
+    长串上二次方且在缓冲锁内执行（50k 字符卡 7 秒）。
+    """
     cut = len(text)
-    for match in _NAME_SEP_MASK_RE.finditer(text):
+    if not text:
+        return 0
+    # 敏感名+分隔符+未终止值：值延伸到文末（或文末只有空格，
+    # 续段可能跟来）就从名字处留住。冒号/EOL 类值到行尾，
+    # 无换行即未终止。引号/括号值未闭合或闭合后可能续段同理。
+    for match in _name_sep_matches(text):
         name = match.group('name')
-        brackets = re.findall(r'\[([^\]]*)\]', match.group('brackets')
-                              or '')
-        candidates = [name] + brackets
+        brackets = match.group('brackets') or ''
+        bracket_names = re.findall(r'\[([^\]]*)\]', brackets) \
+            if brackets else []
+        candidates = [name] + bracket_names
         if not any(_has_sensitive_hint(c) for c in candidates):
             continue
         if not any(is_sensitive_header_name(c) for c in candidates):
+            continue
+        if _hint_probe(name) in ('host', 'wwwauthenticate',
+                                 'proxyauthenticate'):
             continue
         sep = match.group('sep') or ' '
         start = match.end()
         if start >= len(text):
             cut = min(cut, match.start())
             continue
-        # 引号值已闭合且后跟结构化分隔符：值已完整，安全。
-        quote_at = start
-        if text[quote_at] in 'bBrR' and quote_at + 1 < len(text) \
-                and text[quote_at + 1] in '\'"':
-            quote_at += 1
-        if text[quote_at] in '\'"':
-            quote = text[quote_at]
-            end = quote_at + 1
-            while end < len(text) and text[end] not in (quote, '\n'):
-                end += 2 if text[end] == '\\' else 1
-            if end < len(text) and text[end] == quote:
-                after = text[end + 1:end + 2]
-                if after and after in ',}])&;':
-                    continue
+        if sep == '(':
+            if ')' not in text[start:]:
                 cut = min(cut, match.start())
-                continue
-            cut = min(cut, match.start())
             continue
-        if sep in (':', '\uff1a'):
-            cut = min(cut, match.start())  # 冒号值到行尾，可能续写
-            continue
-        end = _scan_to(text, start, sep, False)
-        if end >= len(text):
-            cut = min(cut, match.start())
-    token = re.search(r'([A-Za-z][\w.-]*)$', text)
-    if token:
-        normalized = re.sub(r'[^a-z0-9]', '', token.group(1).lower())
-        if len(normalized) >= 2 and any(
-                keyword.startswith(normalized)
-                or normalized.endswith(keyword)
-                or any(normalized.endswith(keyword[:i])
-                       for i in range(3, len(keyword)))
-                for keyword in _SAFE_CUT_KEYWORDS):
-            cut = min(cut, token.start())
-    for pattern in (
-            r'(?i)\b(?:bearer|basic)(?:[ \t]+\S*)?$',
-            r'//[^\s/]*$',
-            r'(?<![\w@])[A-Za-z][\w.-]*:[^\s/@]*$',
-            r'(?<![\w@])[A-Za-z][\w.-]*:[^\s]*@\S*$',
-            r'(?i)/bot[^\s/]*$',
-            r'(?i)/(?:access[-_]?token|api[-_]?key|private[-_]?key|'
-            r'token|secret|password|passwd|session|auth|sid)/[^\s/]*$',
-            r'eyJ[A-Za-z0-9_.-]*$',
-            r'(?i)<(?:token|api[-_]?key|secret|password|passwd|auth|'
-            r'session|sid|cookie|private)[^>]*>[^<]*$'):
-        match = re.search(pattern, text)
-        if match:
-            cut = min(cut, match.start())
-    xml = re.search(r'<([A-Za-z][\w.-]*)(?:\s[^>]*)?$', text)
-    if xml and (_has_sensitive_hint(xml.group(1))
-                and is_sensitive_header_name(xml.group(1))):
-        cut = min(cut, xml.start())
+        eol_class = _is_eol_class(candidates)
+        end, _repl, _inner = _value_end(text, start, sep, eol_class)
+        # 值后只剩空格：续段（短语后半/第二段）可能跟来。
+        tail = end
+        while tail < len(text) and text[tail] in ' \t':
+            tail += 1
+        if tail >= len(text) or '\n' not in text[start:]:
+            # 无换行时冒号/EOL 值未终止；普通值若已终止且后面
+            # 还有非空格内容，整段一起打码是安全的。
+            if sep in (':', '\uff1a') or eol_class or tail >= len(text) \
+                    or end == start:
+                # end == start：值是 > 等部分分隔符字符，续段未定。
+                cut = min(cut, match.start())
+    # 尾部 token 可能是敏感名前缀/完整名（分隔符还没来）。
+    token_start = max(_tail_token_start(text), len(text) - 512)
+    if token_start < len(text) \
+            and _tail_may_be_credential_name(text, token_start):
+        cut = min(cut, token_start)
+    lowered = text.lower()
+    # Bearer/Basic 裸值未终止。
+    for word in ('bearer', 'basic'):
+        idx = lowered.rfind(word)
+        if idx != -1 and re.fullmatch(r'[ \t]+\S*|[ \t]*',
+                                      text[idx + len(word):]):
+            cut = min(cut, idx)
+    # // authority 未完成（userinfo 可能跟来）。
+    idx = text.rfind('//')
+    if idx != -1 and not any(c in text[idx + 2:] for c in ' \t\n/'):
+        cut = min(cut, idx)
+    # bare userinfo 未完成：user:pass（@ 还没来）或 user:pass@host
+    # 尾巴。手动找最后一个冒号/ @，不回溯。
+    at = text.rfind('@')
+    colon = text.rfind(':', 0, at if at != -1 else len(text))
+    if colon != -1:
+        user_start = colon
+        while user_start > max(0, colon - 1024) and (
+                text[user_start - 1].isalnum()
+                or text[user_start - 1] in '._-%'):
+            user_start -= 1
+        user = text[user_start:colon]
+        rest = text[colon + 1:]
+        if user and '\n' not in rest and ' ' not in rest.split('@')[0] \
+                and (_is_credential_label(user) or len(user) >= 2):
+            # 普通时间/比例尾巴（12:30）不留：纯数字短段放行。
+            password = rest.split('@')[0]
+            if not (user.isdigit() and password.isdigit()
+                    and len(user) <= 2 and len(password) <= 2):
+                cut = min(cut, user_start)
+    # /bot、路径 token 未完成：尾段是 bot/敏感名的前缀或完整名+值。
+    slash = text.rfind('/')
+    if slash != -1:
+        tail = text[slash + 1:]
+        if tail and ' ' not in tail and '\n' not in tail:
+            probe = _hint_probe(tail)
+            names = ('bot',) + tuple(
+                _hint_probe(n) for n in _PATH_TOKEN_NAMES.split('|'))
+            if any(name.startswith(probe) or probe.startswith(name)
+                   for name in names if name):
+                cut = min(cut, slash)
+        elif not tail:
+            # 以 / 结尾：前一段可能是 token/bot 名，或 / 本身是
+            # /bot、/token/ 的开头，先留住斜杠。
+            prev = text.rfind('/', 0, slash)
+            segment = text[prev + 1:slash]
+            if segment and _tail_may_be_credential_name(
+                    segment, 0):
+                cut = min(cut, prev + 1 if prev != -1 else 0)
+            else:
+                cut = min(cut, slash)
+    # JWT 未完成（ey 前缀起）。
+    idx = text.rfind('ey')
+    if idx != -1 and re.fullmatch(r'ey[A-Za-z0-9_.-]*', text[idx:]):
+        cut = min(cut, idx)
+    # XML 未完成：<、<to、<token、<token>value（未闭合）。
+    lt = text.rfind('<')
+    if lt != -1:
+        tail = text[lt:]
+        if '>' not in tail:
+            name = tail[1:].lstrip('/')
+            if not name or _tail_may_be_credential_name(name, 0) \
+                    or _has_sensitive_hint(name):
+                cut = min(cut, lt)
+        else:
+            name_match = re.match(r'<([A-Za-z][\w:.-]{0,63})', tail)
+            if name_match:
+                local = name_match.group(1).rsplit(':', 1)[-1]
+                if _has_sensitive_hint(local) \
+                        and is_sensitive_header_name(local) \
+                        and f'</{name_match.group(1)}>' not in tail:
+                    cut = min(cut, lt)
     return cut
+
+
+def _safe_cut(text):
+    # 超长残余只分析尾部窗口：切点只取决于尾巴形态；窗口内
+    # 无留住点时仍留最后 512 字符，续段靠缓冲上限的抑制机制
+    # 处理，不把超长值尾巴整段放行。
+    if len(text) <= 8192:
+        return _safe_cut_inner(text)
+    offset = len(text) - 8192
+    cut = _safe_cut_inner(text[offset:])
+    if cut >= 8192:
+        return len(text) - 512
+    return offset + cut
 
 
 def _pending_cut(line):
@@ -843,36 +1477,66 @@ def _pending_cut(line):
     "api_key":\\n"SECRET"、Bearer\\nSECRET、未闭合引号值、未闭合
     XML 敏感元素：这一行单独打码认不出凭据，必须与下一行拼
     完整再刷。其余完整行（含 token=abc）换行即终止，照常刷。
+    CRLF 的 \\r 先剥掉（Windows/HTTP dump 天然 CRLF）。
     """
     seg_start = line.rfind('\n') + 1
-    seg = line[seg_start:]
+    seg = line[seg_start:].rstrip('\r')
     cut = len(seg)
-    for match in _NAME_SEP_MASK_RE.finditer(seg):
+    for match in _name_sep_matches(seg):
         name = match.group('name')
-        if not _has_sensitive_hint(name) \
-                or not is_sensitive_header_name(name):
+        brackets = match.group('brackets') or ''
+        bracket_names = re.findall(r'\[([^\]]*)\]', brackets) \
+            if brackets else []
+        candidates = [name] + bracket_names
+        if not any(_has_sensitive_hint(c) for c in candidates):
+            continue
+        if not any(is_sensitive_header_name(c) for c in candidates):
             continue
         start = match.end()
         if start >= len(seg):
             cut = min(cut, match.start())
             continue
-        quote_at = start + (1 if seg[start] in 'bBrR'
-                            and start + 1 < len(seg)
-                            and seg[start + 1] in '\'"' else 0)
-        if seg[quote_at] in '\'"':
+        prefix_len = _quote_prefix_len(seg, start)
+        quote_at = start + prefix_len
+        if quote_at < len(seg) and seg[quote_at] in '\'"`':
             quote = seg[quote_at]
             end = quote_at + 1
             while end < len(seg) and seg[end] not in (quote, '\n'):
                 end += 2 if seg[end] == '\\' else 1
             if end >= len(seg):
                 cut = min(cut, match.start())
-    for pattern in (r'(?i)\b(?:bearer|basic)[ \t]*$',
-                    r'(?i)<(?:token|api[-_]?key|secret|password|'
-                    r'passwd|auth|session|sid|cookie|private)'
-                    r'[^>]*>[^<]*$'):
-        match = re.search(pattern, seg)
-        if match:
-            cut = min(cut, match.start())
+    # 行尾就是敏感名（X-Api-Key\\nSECRET）：分隔符还没来。
+    token_start = _tail_token_start(seg)
+    if token_start < len(seg) and _tail_may_be_credential_name(
+            seg, token_start):
+        # 只留完整敏感名/强前缀，普通词尾不拖住整行。
+        probe = _hint_probe(seg[token_start:])
+        token = seg[token_start:]
+        if probe in _SAFE_CUT_KEYWORDS or probe in _SPACE_SEP_NAMES \
+                or (any(c in token for c in '-_')
+                    and is_sensitive_header_name(token)):
+            cut = min(cut, token_start)
+    lowered = seg.lower()
+    for word in ('bearer', 'basic'):
+        idx = lowered.rfind(word)
+        if idx != -1 and not seg[idx + len(word):].strip(' \t\r'):
+            cut = min(cut, idx)
+    lt = seg.rfind('<')
+    if lt != -1:
+        tail = seg[lt:]
+        if '>' not in tail:
+            name = tail[1:].lstrip('/')
+            if not name or _has_sensitive_hint(name) \
+                    or _tail_may_be_credential_name(name, 0):
+                cut = min(cut, lt)
+        else:
+            name_match = re.match(r'<([A-Za-z][\w:.-]{0,63})', tail)
+            if name_match:
+                local = name_match.group(1).rsplit(':', 1)[-1]
+                if _has_sensitive_hint(local) \
+                        and is_sensitive_header_name(local) \
+                        and f'</{name_match.group(1)}>' not in tail:
+                    cut = min(cut, lt)
     return seg_start + cut
 
 
@@ -887,18 +1551,22 @@ class Stdout:
     复用时拼到别人行首。所以残余还有四条出路：
     - \\r 出现即刷到最后一个 \\r（进度刷新语义）；
     - 缓冲达到上限即整段刷出（无界积压封顶）；
-    - 残余静置超过 _PARTIAL_FLUSH_SEC 由定时器刷出（进度点
-      延迟可见、死线程残余自动清理；每次写入重置静置计时）；
-    - flush() 刷全部线程残余，atexit 兜底进程退出。
-    另在每次 write 时清扫已死亡线程的残余（ident 复用前先刷，
+    - 残余静置超过 _PARTIAL_FLUSH_SEC 由单个调度线程刷出
+      （进度点延迟可见、死线程残余自动清理；每次写入重置
+      静置计时；留住的凭据尾巴不反复重扫）；
+    - flush() 刷安全前缀，atexit 兜底进程退出。
+    另在 write 时节流清扫已死亡线程的残余（ident 复用前先刷，
     残余后补换行，不与下一行拼成一行）。
     分片刷出（\\r/上限/定时器/flush）只刷安全切点之前的前缀，
     可能与后续写入拼成凭据的尾巴留在缓冲里（见 _safe_cut）；
-    close()/atexit 强制刷出全部。
+    close()/atexit 强制刷出全部，close 后 write 直接丢弃
+    （不复活、不漏明文），日志文件一并关闭。
     """
 
     _BUFFER_MAX = 8192
     _PARTIAL_FLUSH_SEC = 0.5
+    # MyLogger 打印线程已打码的标记，避免 _emit 再打一遍。
+    _pre_masked = threading.local()
 
     def __init__(self):
         self.log_file = mini_conf().get('dev', 'log_file', fallback='')
@@ -908,10 +1576,15 @@ class Stdout:
                 self.log_file = os.path.join(cwd, self.log_file.split('./', 1)[1])
             self.log_file = RotatingLogFile(self.log_file)
         self._lock = threading.Lock()          # emit 原子性
-        self._buffer_lock = threading.Lock()   # _buffers/_timers
-        self._buffers = {}
-        self._timers = {}
-        self._suppressed = set()  # 缓冲上限切在敏感值中间的线程
+        self._buffer_lock = threading.Lock()   # _buffers/_deadlines
+        self._buffers = {}       # ident -> [chunk, ...]（避免拼接二次方）
+        self._buffer_lens = {}   # ident -> 总长度
+        self._deadlines = {}     # ident -> 静置刷出时刻（monotonic）
+        self._timer_cond = threading.Condition()
+        self._timer_thread = None
+        self._suppressed = {}    # ident -> 续段抑制终止类型
+        self._closed = False
+        self._last_sweep = 0.0
         atexit.register(self._flush_forced)
 
     # 文件对象接口：第三方库会查 isatty/encoding/fileno，缺了
@@ -928,6 +1601,10 @@ class Stdout:
     def name(self):
         return getattr(raw_stdout, 'name', '<stdout>')
 
+    @property
+    def closed(self):
+        return self._closed
+
     def isatty(self):
         isatty = getattr(raw_stdout, 'isatty', None)
         return bool(isatty()) if isatty else False
@@ -942,7 +1619,7 @@ class Stdout:
         return False
 
     def writable(self):
-        return True
+        return not self._closed
 
     def seekable(self):
         return False
@@ -952,7 +1629,8 @@ class Stdout:
             self.write(line)
 
     def _emit(self, log):
-        if MyLogger.need_mix:
+        if MyLogger.need_mix and not getattr(
+                self._pre_masked, 'active', False):
             log = MyLogger.mix_args_str(log)[0]
         with self._lock:
             try:
@@ -962,35 +1640,80 @@ class Stdout:
             if self.log_file:
                 self.log_file.write(log)
 
+    # -- 单调度线程静置刷出（旧实现每次 print 起一个 Timer 线程）--
     def _cancel_timer_locked(self, ident):
-        timer = self._timers.pop(ident, None)
-        if timer is not None:
-            timer.cancel()
+        if self._deadlines.pop(ident, None) is not None:
+            with self._timer_cond:
+                self._timer_cond.notify_all()
 
     def _schedule_timer_locked(self, ident):
         # 静置计时：每次写入都重置，慢滴写入不会被中途切开。
-        self._cancel_timer_locked(ident)
-        if self._PARTIAL_FLUSH_SEC is None:
+        if self._PARTIAL_FLUSH_SEC is None or self._closed:
+            self._deadlines.pop(ident, None)
             return
-        timer = threading.Timer(self._PARTIAL_FLUSH_SEC,
-                                self._flush_thread, args=(ident,))
-        timer.daemon = True
-        self._timers[ident] = timer
-        timer.start()
+        import time
+        self._deadlines[ident] = time.monotonic() \
+            + self._PARTIAL_FLUSH_SEC
+        with self._timer_cond:
+            if self._timer_thread is None \
+                    or not self._timer_thread.is_alive():
+                self._timer_thread = threading.Thread(
+                    target=self._timer_loop, daemon=True)
+                self._timer_thread.start()
+            self._timer_cond.notify_all()
+
+    def _timer_loop(self):
+        import time
+        while True:
+            with self._timer_cond:
+                if self._closed:
+                    return
+                if not self._deadlines:
+                    self._timer_cond.wait()
+                    continue
+                wait = min(self._deadlines.values()) \
+                    - time.monotonic()
+                if wait > 0:
+                    self._timer_cond.wait(wait)
+                    continue
+                now = time.monotonic()
+                due = [ident for ident, deadline
+                       in self._deadlines.items() if deadline <= now]
+                for ident in due:
+                    self._deadlines.pop(ident, None)
+            for ident in due:
+                self._flush_thread(ident)
+
+    def _buffer_text(self, ident):
+        chunks = self._buffers.get(ident)
+        if not chunks:
+            return ''
+        if len(chunks) == 1:
+            return chunks[0]
+        text = ''.join(chunks)
+        self._buffers[ident] = [text]
+        return text
+
+    def _set_buffer(self, ident, text):
+        if text:
+            self._buffers[ident] = [text]
+            self._buffer_lens[ident] = len(text)
+        else:
+            self._buffers.pop(ident, None)
+            self._buffer_lens.pop(ident, None)
 
     def _flush_thread(self, ident):
         chunks = []
         with self._buffer_lock:
-            self._timers.pop(ident, None)
-            rest = self._buffers.get(ident, '')
+            rest = self._buffer_text(ident)
             if not rest:
-                self._buffers.pop(ident, None)
+                self._set_buffer(ident, '')
                 return
             alive = {t.ident for t in threading.enumerate()}
             if ident not in alive:
                 # 死线程残余：强制刷出并补换行，不拼下一行。
-                self._buffers.pop(ident, None)
-                self._suppressed.discard(ident)
+                self._set_buffer(ident, '')
+                self._suppressed.pop(ident, None)
                 chunks.append(rest if rest.endswith(('\n', '\r'))
                               else rest + '\n')
             else:
@@ -998,41 +1721,106 @@ class Stdout:
                 if cut:
                     chunks.append(rest[:cut])
                 held = rest[cut:]
-                if held:
-                    self._buffers[ident] = held
-                    self._schedule_timer_locked(ident)
-                else:
-                    self._buffers.pop(ident, None)
+                self._set_buffer(ident, held)
+                # 留住的凭据尾巴不再定时重扫（旧实现每 0.5s
+                # 重扫+重排，held tail 吃半个核不止）：等下一次
+                # write/flush/close 或线程死亡清扫。
         for chunk in chunks:
             if chunk:
                 self._emit(chunk)
 
+    @staticmethod
+    def _suppression_kind(buffered):
+        """上限强制刷出时尾巴的续段终止类型。
+
+        冒号/EOL 类值到行尾（空格/分号不是终止符，旧实现按
+        空格结束抑制会漏短语后半）；引号值到闭合引号；括号值
+        到闭合括号；其余到空白/结构分隔符。
+        """
+        for match in _name_sep_matches(buffered):
+            name = match.group('name')
+            brackets = match.group('brackets') or ''
+            bracket_names = re.findall(r'\[([^\]]*)\]', brackets) \
+                if brackets else []
+            candidates = [name] + bracket_names
+            if not any(_has_sensitive_hint(c) for c in candidates):
+                continue
+            if not any(is_sensitive_header_name(c) for c in candidates):
+                continue
+            sep = match.group('sep') or ' '
+            start = match.end()
+            if sep in (':', '\uff1a') or _is_eol_class(candidates):
+                return ('line', None)
+            if start < len(buffered):
+                prefix_len = _quote_prefix_len(buffered, start)
+                quote_at = start + prefix_len
+                if quote_at < len(buffered) \
+                        and buffered[quote_at] in '\'"`':
+                    return ('quote', buffered[quote_at])
+                if buffered[start] in '<[({':
+                    return ('bracket', {'<': '>', '[': ']',
+                                        '(': ')', '{': '}'}[
+                                            buffered[start]])
+        return ('token', None)
+
+    def _apply_suppression(self, ident, text):
+        """丢弃被上限切断的值续段，返回剩余文本或 None（全丢）。"""
+        kind, char = self._suppressed[ident]
+        if kind == 'line':
+            index = text.find('\n')
+            if index == -1:
+                return None
+            del self._suppressed[ident]
+            return text[index:]
+        if kind in ('quote', 'bracket'):
+            index = text.find(char)
+            if index == -1:
+                return None
+            del self._suppressed[ident]
+            return text[index + 1:]
+        index = next((i for i, c in enumerate(text)
+                      if c in ' \t\r\n&\'"<>,;]}'), None)
+        if index is None:
+            return None
+        del self._suppressed[ident]
+        return text[index:]
+
     def write(self, *args, end=''):
         text = str(*args) + end
         original_len = len(text)
+        if self._closed:
+            return original_len  # close 后不复活、不漏明文
         ident = threading.get_ident()
         chunks = []
         with self._buffer_lock:
             if ident in self._suppressed:
-                # 上限刷出切在敏感值中间：丢弃值续段到分隔符为止。
-                index = next((i for i, c in enumerate(text)
-                              if c in ' \t\r\n&\'"<>,;]}'), None)
-                if index is None:
+                text = self._apply_suppression(ident, text)
+                if text is None:
                     return original_len
-                text = text[index:]
-                self._suppressed.discard(ident)
-            # 清扫死线程残余：ident 可能已被新线程复用，先刷旧的，
-            # 残余后补换行，不与下一行拼成一行。
-            alive = {t.ident for t in threading.enumerate()}
-            for dead in [i for i in self._buffers
-                         if i != ident and i not in alive]:
-                self._cancel_timer_locked(dead)
-                self._suppressed.discard(dead)
-                rest = self._buffers.pop(dead)
-                if rest:
-                    chunks.append(rest if rest.endswith(('\n', '\r'))
-                                  else rest + '\n')
-            buffered = self._buffers.get(ident, '') + text
+            # 清扫死线程残余（节流：枚举线程每 write 太贵）：
+            # ident 可能已被新线程复用，先刷旧的，残余后补换行。
+            import time
+            now = time.monotonic()
+            if any(i != ident for i in self._buffers) and (
+                    now - self._last_sweep >= 0.05
+                    or '\n' in text or '\r' in text):
+                self._last_sweep = now
+                alive = {t.ident for t in threading.enumerate()}
+                for dead in [i for i in self._buffers
+                             if i != ident and i not in alive]:
+                    self._cancel_timer_locked(dead)
+                    self._suppressed.pop(dead, None)
+                    rest = self._buffer_text(dead)
+                    self._set_buffer(dead, '')
+                    if rest:
+                        chunks.append(
+                            rest if rest.endswith(('\n', '\r'))
+                            else rest + '\n')
+            existing = self._buffer_lens.get(ident, 0)
+            if existing:
+                buffered = self._buffer_text(ident) + text
+            else:
+                buffered = text
             cut = max(buffered.rfind('\n'), buffered.rfind('\r'))
             if cut != -1:
                 chunk, buffered = buffered[:cut + 1], buffered[cut + 1:]
@@ -1056,15 +1844,15 @@ class Stdout:
                     buffered = buffered[safe:]
                 if len(buffered) >= self._BUFFER_MAX:
                     # 尾巴本身超上限（超长敏感值）：强制刷出打码
-                    # 后的内容，续段靠 _suppressed 丢弃。
+                    # 后的内容，续段靠 _suppressed 按值类型丢弃。
+                    self._suppressed[ident] = \
+                        self._suppression_kind(buffered)
                     chunks.append(buffered)
                     buffered = ''
-                    self._suppressed.add(ident)
+            self._set_buffer(ident, buffered)
             if buffered:
-                self._buffers[ident] = buffered
                 self._schedule_timer_locked(ident)
             else:
-                self._buffers.pop(ident, None)
                 self._cancel_timer_locked(ident)
         for chunk in chunks:
             if chunk:
@@ -1072,19 +1860,23 @@ class Stdout:
         return original_len
 
     def flush(self):
-        """刷安全前缀；可能拼成凭据的尾巴留缓冲（见 _safe_cut）。"""
+        """刷安全前缀；可能拼成凭据的尾巴留缓冲（见 _safe_cut）。
+
+        flush 是显式边界：续段抑制到此为止（值恰在上限结束时
+        下一行不该被吃掉首词）。
+        """
+        if self._closed:
+            return
         chunks = []
         with self._buffer_lock:
-            for ident, rest in list(self._buffers.items()):
+            self._suppressed.clear()
+            for ident in list(self._buffers):
+                rest = self._buffer_text(ident)
                 cut = _safe_cut(rest)
                 if cut:
                     chunks.append(rest[:cut])
-                held = rest[cut:]
-                if held:
-                    self._buffers[ident] = held
-                    self._schedule_timer_locked(ident)
-                else:
-                    self._buffers.pop(ident, None)
+                self._set_buffer(ident, rest[cut:])
+                if not rest[cut:]:
                     self._cancel_timer_locked(ident)
         for chunk in chunks:
             if chunk:
@@ -1099,11 +1891,14 @@ class Stdout:
     def _flush_forced(self):
         """终点刷出全部残余（close/atexit），打码后落盘。"""
         with self._buffer_lock:
-            rests = list(self._buffers.values())
+            rests = [self._buffer_text(ident)
+                     for ident in list(self._buffers)]
             self._buffers.clear()
+            self._buffer_lens.clear()
             self._suppressed.clear()
-            for ident in list(self._timers):
-                self._cancel_timer_locked(ident)
+            self._deadlines.clear()
+            with self._timer_cond:
+                self._timer_cond.notify_all()
         for rest in rests:
             if rest:
                 self._emit(rest)
@@ -1115,20 +1910,30 @@ class Stdout:
             self.log_file.flush()
 
     def close(self):
-        """刷残余并注销 atexit（测试/替换 stdout 时用）。"""
+        """刷残余、关日志文件并注销 atexit；之后 write 丢弃。"""
+        if self._closed:
+            return
+        self._closed = True
         atexit.unregister(self._flush_forced)
         self._flush_forced()
+        if self.log_file:
+            self.log_file.close()
 
     def _reset_after_fork(self):
-        # 子进程里锁可能被已消失的线程持有、定时器线程不存在：
+        # 子进程里锁可能被已消失的线程持有、调度线程不存在：
         # 全部换新，残余缓冲丢弃（那是父进程的半行），日志文件
         # 按 RotatingLogFile 的 fork 语义重置。atexit 注册随
-        # fork 继承，子进程退出时仍会刷自己的残余。
+        # fork 继承，子进程退出时仍会刷自己的残余。closed 不
+        # 复位：父进程已 close 的流子进程不能复活。
         self._lock = threading.Lock()
         self._buffer_lock = threading.Lock()
         self._buffers = {}
-        self._timers = {}
-        self._suppressed = set()
+        self._buffer_lens = {}
+        self._deadlines = {}
+        self._timer_cond = threading.Condition()
+        self._timer_thread = None
+        self._suppressed = {}
+        self._last_sweep = 0.0
         if self.log_file:
             self.log_file._reset_after_fork()
 
@@ -1179,7 +1984,13 @@ class MyLogger:
                 while True:
                     try:
                         _str, end = MyLogger._log_queue.get()
-                        print(_str, end=end)
+                        # log() 已打码：标记后 Stdout._emit 不再
+                        # 重复打一遍（每行日志省一半打码成本）。
+                        Stdout._pre_masked.active = True
+                        try:
+                            print(_str, end=end)
+                        finally:
+                            Stdout._pre_masked.active = False
                     except Exception:
                         pass  # 打印失败丢一条，不能让线程死掉积压队列
 
@@ -1198,10 +2009,14 @@ class MyLogger:
         MyLogger._log_queue = queue.SimpleQueue()
         MyLogger._printer_lock = threading.Lock()
         MyLogger._printer_started = False
+        # 先重置 stdout/stderr（可能是两个不同 Stdout 实例），
+        # 再起打印线程，避免打印线程先往未重置的流里写。
+        seen = set()
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, Stdout) and id(stream) not in seen:
+                seen.add(id(stream))
+                stream._reset_after_fork()
         MyLogger.log_printer_thread_start()
-        stdout = sys.stdout
-        if isinstance(stdout, Stdout):
-            stdout._reset_after_fork()
 
     @staticmethod
     def mix_host_gen(netloc):
