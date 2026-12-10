@@ -58,6 +58,17 @@ class LocateCurrentTest(unittest.TestCase):
         current = {'basename': 'b.mkv', 'main_ep_info': {'IndexNumber': 5}}
         self.assertEqual(locate_current_index(episodes, current), 1)
 
+    def test_media_source_wins_when_versions_share_episode_item_id(self):
+        # Flattened multi-version data keeps the episode id on every sibling, so
+        # only the media source id tells the versions apart.
+        episodes = [episode('100', 'S01E01.1080p.mkv', 1, '/m/S01E01.1080p.mkv', parent=1),
+                    episode('100', 'S01E01.720p.mkv', 1, '/m/S01E01.720p.mkv', parent=1),
+                    episode('101', 'S01E02.mkv', 2, '/m/S01E02.mkv', parent=1)]
+        episodes[1]['media_source_id'] = 'src-720'
+        current = {'item_id': '100', 'media_source_id': 'src-720',
+                   'file_path': '/m/S01E01.720p.mkv'}
+        self.assertEqual(locate_current_index(episodes, current), 1)
+
 
 class _FakeMpv:
     is_iina = False
@@ -129,6 +140,40 @@ class PlaylistAddTest(unittest.TestCase):
         loadfiles = [cmd[1] for cmd in mpv.commands if cmd[0] == 'loadfile']
         self.assertEqual(loadfiles, ['/media/first', '/media/second'])
         self.assertFalse(any(ep.get('is_start_file') for ep in (first, second)))
+
+    def test_sibling_version_of_current_episode_is_not_appended(self):
+        # Jellyfin 10.x (non-admin) keeps one playlist entry per version; the
+        # version that is playing must be skipped, not its sibling.
+        default = {
+            'item_id': '100', 'media_source_id': 'src-1080', 'index': 1,
+            'basename': 'S01E01.1080p.mkv', 'media_title': 'S01E01 1080p',
+            'media_path': '/media/1080', 'file_path': '/media/1080',
+            'sub_file': None, 'fake_name': '1080', 'intro_end': None,
+        }
+        playing = {
+            'item_id': '100', 'media_source_id': 'src-720', 'index': 1,
+            'basename': 'S01E01.720p.mkv', 'media_title': 'S01E01 720p',
+            'media_path': '/media/720', 'file_path': '/media/720',
+            'sub_file': None, 'fake_name': '720', 'intro_end': None,
+        }
+        other = {
+            'item_id': '101', 'media_source_id': 'src-101', 'index': 2,
+            'basename': 'S01E02.mkv', 'media_title': 'S01E02',
+            'media_path': '/media/next', 'file_path': '/media/next',
+            'sub_file': None, 'fake_name': 'next', 'intro_end': None,
+        }
+        data = {
+            'item_id': '100', 'media_source_id': 'src-720',
+            'basename': 'S01E01.720p.mkv', 'file_path': '/media/720',
+            'mount_disk_mode': False, 'sub_file': '', 'gui_without_confirm': None,
+        }
+        mpv = _FakeMpv()
+        playlist_add_mpv(mpv, data, eps_data=[default, playing, other])
+        self.assertTrue(mpv.done.wait(2))
+        loadfiles = [cmd[1] for cmd in mpv.commands if cmd[0] == 'loadfile']
+        self.assertTrue(playing.get('is_start_file'))
+        self.assertNotIn('/media/720', loadfiles)
+        self.assertCountEqual(loadfiles, ['/media/1080', '/media/next'])
 
 
 class InitPlayerTest(unittest.TestCase):

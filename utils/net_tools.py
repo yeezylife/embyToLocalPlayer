@@ -213,12 +213,13 @@ def _return_http_connection(key, conn):
 
 
 def close_http_pool():
-    """Close every idle keep-alive connection (clean shutdown / tests).
+    """Best-effort close of every idle keep-alive connection (shutdown/tests).
 
     Bounded lock wait so interpreter shutdown cannot hang when a worker thread
-    still holds the pool lock.
+    still holds the pool lock; the sockets are then left to interpreter teardown.
     """
     if not _http_pool_lock.acquire(timeout=1):
+        logger.debug('http pool lock busy, skip close')
         return
     try:
         idle = [conn for bucket in _http_pool.values() for conn, _ in bucket]

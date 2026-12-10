@@ -312,6 +312,13 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
         while prefetch_data['on']:
             if self.data.get('gui_without_confirm'):
                 return
+            # mix_sO 可能造成 index 重复
+            # next_ep = [e for e in self.playlist_data.values() if e['index'] == ep['index'] + 1]
+            # 字典目前保持插入顺序
+            # playlist_data 条目数量可能大于实际数量。(目前 mpv 不会)
+            list_playlist_data = list(self.playlist_data.values())
+            start_file_index = next(
+                (i for i, e in enumerate(list_playlist_data) if e.get('is_start_file')), 0)
             for key, stop_sec in stop_sec_dict.copy().items():
                 ep = self.playlist_data.get(key)
                 if not ep:
@@ -322,15 +329,8 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                     continue
                 if stop_sec / ep['total_sec'] < 0.5 and ep['total_sec'] != 86400:
                     continue
-                # mix_sO 可能造成 index 重复
-                # next_ep = [e for e in self.playlist_data.values() if e['index'] == ep['index'] + 1]
-                # 字典目前保持插入顺序
-                # playlist_data 条目数量可能大于实际数量。(目前 mpv 不会)
-                list_playlist_data = list(self.playlist_data.values())
                 if ep == list_playlist_data[-1]:
                     break
-                start_file_index = next(
-                    (i for i, e in enumerate(list_playlist_data) if e.get('is_start_file')), 0)
                 next_ep_index = list_playlist_data.index(ep) + 1
                 if next_ep_index <= start_file_index:
                     logger.info(f'redirect_next_ep: not support pre ep, skip {next_ep_index}')

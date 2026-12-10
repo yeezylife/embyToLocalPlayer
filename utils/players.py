@@ -213,11 +213,15 @@ title=Main
 def locate_current_index(episodes, data):
     """Index of the playing episode, or ``None`` when it is not in the list.
 
-    Identity fields are tested in priority order over the whole list, so a
-    same-numbered episode from another season can never shadow the real
-    ``item_id`` match. ``index`` is only used when it is unambiguous.
+    Identity fields are tested most specific first over the whole list:
+    ``media_source_id`` identifies one version, the path names one file, and
+    ``item_id`` identifies the episode (flattened multi-version lists may keep
+    the same episode id on every sibling). That keeps both a same-numbered
+    episode from another season and another version of this episode from
+    shadowing the entry that is actually playing. ``index`` is only used when
+    it is unambiguous.
     """
-    for field in ('item_id', 'media_source_id', 'file_path'):
+    for field in ('media_source_id', 'file_path', 'item_id'):
         wanted = data.get(field)
         if not wanted:
             continue
@@ -340,7 +344,7 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
     cur_index = locate_current_index(episodes, data)
     start_index = cur_index
     if cur_index is None:
-        logger.warn('playlist: current episode not found, keep the full list')
+        logger.warn('playlist: current episode not found, keep the list from the first episode')
         cur_index = 0
 
     for _index, _ep in enumerate(episodes):

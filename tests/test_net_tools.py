@@ -106,6 +106,50 @@ class NetToolsTest(unittest.TestCase):
             result = net_tools.requests_urllib(f'{self.base}/missing', _json={'a': 2}, get_json=True)
         self.assertEqual(result, {'echo': {'a': 1}})
 
+    def test_redirect_to_unpoolable_carries_pending_request(self):
+        # The redirect target, not the original URL, must be handed to urllib;
+        # 301/302/303 downgrade the method before the pending request is built.
+        payload = json.dumps({'a': 1}).encode()
+
+        class _Reply:
+            reason = 'redirect'
+            msg = {'Location': 'file:///tmp/target.json'}
+            will_close = True
+
+            def __init__(self, status):
+                self.status = status
+
+            def read(self):
+                return b''
+
+        class _Conn:
+            def __init__(self, status):
+                self.status = status
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return _Reply(self.status)
+
+            def close(self):
+                pass
+
+        for status, method, body, keeps_content_type in (
+                (307, 'POST', payload, True), (302, 'GET', None, False)):
+            with self.subTest(status=status):
+                with mock.patch.object(net_tools, '_take_http_connection',
+                                       return_value=_Conn(status)):
+                    with self.assertRaises(net_tools._NotPoolable) as raised:
+                        net_tools._pooled_request(
+                            f'{self.base}/echo', 'POST', payload,
+                            {'Content-type': 'application/json'}, timeout=1, retry=1)
+                pending = raised.exception
+                self.assertEqual(pending.url, 'file:///tmp/target.json')
+                self.assertEqual(pending.method, method)
+                self.assertEqual(pending.body, body)
+                self.assertEqual('Content-type' in pending.headers, keeps_content_type)
+
 
 class PoolCleanupTest(unittest.TestCase):
     def test_idle_sweep_closes_expired_sockets(self):

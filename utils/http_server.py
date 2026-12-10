@@ -14,13 +14,12 @@ from utils.data_parser import parse_received_data_emby, parse_received_data_plex
 from utils.downloader import DownloadManager
 from utils.net_tools import update_server_playback_progress, sync_third_party_for_eps
 from utils.player_manager import PlayerManager
-from utils.players import start_player_func_dict, stop_sec_func_dict
+from utils.players import start_player_func_dict, stop_sec_func_dict, locate_current_index
 from utils.simkl_sync import simkl_api_client
 from utils.tools import (configs, MyLogger, open_local_folder, play_media_file,
                          activate_window_by_pid, get_player_cmd, ThreadWithReturnValue,
                          create_sparse_file)
 from utils.trakt_sync import trakt_api_client
-from utils.version_filter import paths_equal
 
 player_is_running = False
 logger = MyLogger()
@@ -347,9 +346,9 @@ def start_play(data):
         if total_sec == 86400:
             logger.info('skip update progress, cuz miss runtime data, may need to enable playlist')
         eps_data = eps_data_thread.join()
-        current_ep = next((i for i in eps_data
-                           if paths_equal(i.get('file_path'), data['file_path'])), None)
-        if current_ep:
+        current_index = locate_current_index(eps_data, data)
+        if current_index is not None:
+            current_ep = eps_data[current_index]
             current_ep['_stop_sec'] = stop_sec
             for provider in 'trakt', 'bangumi', 'simkl':
                 if configs.raw.get(provider, 'enable_host', fallback=''):
