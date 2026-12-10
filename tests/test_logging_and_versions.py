@@ -45,6 +45,44 @@ def _make_stdout(folder):
     return stdout, raw, log_path, cleanup
 
 
+class LogFileConfigTest(unittest.TestCase):
+    def test_default_config_disables_disk_log(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        config = ConfigParser()
+        config.read(os.path.join(root, 'embyToLocalPlayer_config.ini'),
+                    encoding='utf-8-sig')
+        self.assertEqual(config.get('dev', 'log_file', fallback=None), '')
+
+    def test_empty_log_file_creates_no_file(self):
+        import io
+        from utils import configs as configs_module
+        for value in ('', '   ', '""', "''"):
+            with self.subTest(value=value), \
+                    tempfile.TemporaryDirectory() as folder:
+                class _FakeConf:
+                    def get(self, *args, **kwargs):
+                        return value
+
+                old_mini = configs_module.mini_conf
+                old_raw = configs_module.raw_stdout
+                configs_module.mini_conf = lambda: _FakeConf()
+                configs_module.raw_stdout = io.StringIO()
+                try:
+                    self.assertEqual(
+                        configs_module._configured_log_file(), '')
+                    stdout = configs_module.Stdout()
+                    try:
+                        self.assertFalse(stdout.log_file)
+                        stdout.write('hello\n')
+                        stdout.flush()
+                    finally:
+                        stdout.close()
+                finally:
+                    configs_module.mini_conf = old_mini
+                    configs_module.raw_stdout = old_raw
+                self.assertEqual(os.listdir(folder), [])
+
+
 class LogRotationTest(unittest.TestCase):
     def test_rotates_and_caps_files(self):
         with tempfile.TemporaryDirectory() as folder:

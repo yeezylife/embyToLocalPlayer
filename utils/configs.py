@@ -24,6 +24,15 @@ def mini_conf():
     return config
 
 
+def _configured_log_file():
+    """配置的日志路径；留空（或只写空白/空引号）表示禁用磁盘日志。"""
+    value = mini_conf().get('dev', 'log_file', fallback='') or ''
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+        value = value[1:-1].strip()
+    return value
+
+
 raw_stdout = sys.stdout
 raw_stdout.reconfigure(encoding='utf-8-sig', errors='replace')
 
@@ -2092,7 +2101,7 @@ class Stdout:
     _CONTEXT_MAX = 4096
 
     def __init__(self):
-        self.log_file = mini_conf().get('dev', 'log_file', fallback='')
+        self.log_file = _configured_log_file()
         if self.log_file:
             if self.log_file.startswith('./'):
                 cwd = os.path.dirname(os.path.dirname(__file__))
@@ -2738,7 +2747,7 @@ class Stdout:
             self.log_file._reset_after_fork()
 
 
-if mini_conf().get('dev', 'log_file', fallback=''):
+if _configured_log_file():
     sys.stdout = Stdout()
     sys.stderr = sys.stdout
 
