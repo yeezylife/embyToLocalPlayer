@@ -5,7 +5,7 @@ import zipfile
 from configparser import ConfigParser
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from utils.configs import configs
+from utils.configs import configs, mask_sensitive_text
 from utils.net_tools import requests_urllib
 
 
@@ -45,7 +45,8 @@ def main():
     diff_path = os.path.join(cwd, 'embyToLocalPlayer_diff.ini')
     print('#' * 50)
 
-    print(f'{configs.script_proxy=}')
+    # script_proxy 是剥 scheme 的 user:pass@host 形态，打印前打码。
+    print('configs.script_proxy=', mask_sensitive_text(configs.script_proxy))
     print('downloading...')
     zip_path = os.path.join(cwd, 'embyToLocalPlayer.zip')
     requests_urllib(url, save_path=zip_path)

@@ -55,77 +55,115 @@ _RE_CLEAN_PATH = re.compile(r'E\d\d?', re.I)
 _RE_INT_TEXT = re.compile(r'[+-]?\d+')
 
 
+def _int_to_decimal(value):
+    """Exact decimal string for an int of any magnitude.
+
+    ``str()`` raises past Python's int<->str digit limit (4300 digits by
+    default); chunked division keeps absurd server values (``10**5000``)
+    formattable, and the result is the canonical decimal form a numeric
+    string of the same value normalizes to, so the int and string
+    spellings of one number always share an identity.
+    """
+    if abs(value) <= 10 ** 18:
+        return str(value)
+    sign = '-' if value < 0 else ''
+    value = abs(value)
+    chunks = []
+    while value:
+        value, chunk = divmod(value, 10 ** 18)
+        chunks.append(chunk)
+    head, *tail = reversed(chunks)
+    return sign + str(head) + ''.join(f'{chunk:018d}' for chunk in tail)
+
+
+def _canonical_int_text(text):
+    """Canonical decimal form of a ``[+-]?digits`` string, or ``None``."""
+    text = text.strip()
+    if not _RE_INT_TEXT.fullmatch(text):
+        return None
+    sign = '-' if text.startswith('-') else ''
+    digits = text.lstrip('+-').lstrip('0') or '0'
+    return digits if digits == '0' else sign + digits
+
+
 def _key_part(value):
     """Normalize one season/episode number for grouping.
 
     Ints and plain numeric strings (``"01"``, ``" 2 "``) group together, as
-    does an integral float.  Everything else keeps its own identity: a
-    fractional special (``1.5``) must not merge into E01, ``"1_0"`` is not
-    episode 10 (``int()`` would accept the underscore), and bools are
-    rejected by :func:`episode_key` before reaching here.
+    does an integral float -- at any magnitude, so ``10**30``, ``"1"``
+    followed by 30 zeros and ``float(10**30)``'s exact integer value all
+    share one identity.  Everything else keeps its own identity: a
+    fractional special (``1.5``) must not merge into E01 and ``"1_0"`` is
+    not episode 10 (``int()`` would accept the underscore).  Non-scalars
+    (lists, dicts, bools, ``None``) return ``None``: they are malformed
+    data, not a number, and formatting them could raise (a list holding
+    ``10**5000`` trips the digit limit through ``repr``).
     """
-    if isinstance(value, bool):
-        return value
+    if isinstance(value, bool) or value is None:
+        return None
     if isinstance(value, int):
-        # Absurd magnitudes are malformed data; keep an identity that
-        # cannot trip Python's int<->str digit limit when formatted.
-        return value if abs(value) <= 10 ** 18 else f'big:{value:x}'
+        return value if abs(value) <= 10 ** 18 else _int_to_decimal(value)
     if isinstance(value, float):
-        return int(value) if value.is_integer() and abs(value) <= 10 ** 18 \
-            else value
+        if not math.isfinite(value):
+            return None
+        if not value.is_integer():
+            return value
+        return int(value) if abs(value) <= 10 ** 18 \
+            else _int_to_decimal(int(value))
     if isinstance(value, str):
-        text = value.strip()
-        if not _RE_INT_TEXT.fullmatch(text):
-            return text
-        sign = '-' if text.startswith('-') else ''
-        digits = text.lstrip('+-').lstrip('0') or '0'
-        if digits == '0':
-            sign = ''
-        # Normalize without int() so a 5000-digit string cannot raise;
-        # short values still group with their int form via the f-string
-        # in episode_key.
-        return int(sign + digits) if len(digits) <= 18 else sign + digits
-    return value
+        canonical = _canonical_int_text(value)
+        if canonical is None:
+            return value.strip()
+        # Short values group with their int form via the f-string in
+        # episode_key; longer ones stay canonical decimal strings, which
+        # is exactly what the int form produces above.
+        return int(canonical) if len(canonical.lstrip('-')) <= 18 \
+            else canonical
+    return None
 
 
 def episode_key(ep):
     """``ParentIndexNumber-IndexNumber`` or ``None`` when unnumbered.
 
-    ``None``, empty/blank strings, bools and non-finite floats count as
-    unnumbered (specials), so they are preserved individually instead of
-    being folded into a numbered episode or into each other.
+    ``None``, empty/blank strings, bools, non-finite floats and
+    non-scalar values count as unnumbered (specials), so they are
+    preserved individually instead of being folded into a numbered
+    episode or into each other.  A non-dict episode is unnumbered too:
+    malformed server data never raises.
     """
-    parent = ep.get('ParentIndexNumber')
-    index = ep.get('IndexNumber')
-    for value in (parent, index):
-        if value is None or isinstance(value, bool):
-            return None
-        if isinstance(value, float) and not math.isfinite(value):
-            return None
-        if isinstance(value, str) and not value.strip():
-            return None
-    return f'{_key_part(parent)}-{_key_part(index)}'
+    if not isinstance(ep, dict):
+        return None
+    parent = _key_part(ep.get('ParentIndexNumber'))
+    index = _key_part(ep.get('IndexNumber'))
+    if parent is None or index is None:
+        return None
+    if isinstance(parent, str) and not parent:
+        return None
+    if isinstance(index, str) and not index:
+        return None
+    return f'{parent}-{index}'
 
 
 # User regexes (version_filter / version_prefer) run on the playback-start
 # path, so a catastrophic-backtracking pattern would hang startup with no
 # log line.  The guard below is a heuristic, not a proof: it rejects the
 # classic shapes -- a quantified group that itself contains a quantifier
-# (``(a+)+``) or overlapping alternation branches (``(a|aa)+``, including
-# nested/optional/escaped spellings of it) -- and the match inputs are
-# length-capped.  Polynomial patterns (``a*a*a*b``), ambiguous alternation
-# beyond a shared literal prefix and quantified backreferences can still
-# be slow; the rules come from the user's own ini,
-# so the residual risk is a self-inflicted slowdown, bounded by the caps.
-# Branch prefixes are compared case-folded (not just lowercased) so Unicode
-# foldings such as ſ/s and ς/σ cannot hide an ambiguous alternation.
+# or an optional atom (``(a+)+``, ``(aa?)+``) or overlapping alternation
+# branches (``(a|aa)+``, including nested/optional/escaped/verbose
+# spellings of it) -- and the match inputs are length-capped.  Polynomial
+# patterns (``a*a*a*b``), ambiguous alternation beyond a shared literal
+# prefix and quantified backreferences can still be slow; the rules come
+# from the user's own ini, so the residual risk is a self-inflicted
+# slowdown, bounded by the caps.  Branch prefixes are compared after
+# folding each character (case, Unicode digits, Unicode whitespace) so
+# spellings such as ſ/s, ς/σ, ı/i or a fullwidth digit cannot hide an
+# ambiguous alternation; the guard's own work is budget-capped so a
+# crafted pattern cannot stall it either.
 _MAX_TOKEN_TEXT = 2048
 _MAX_PREFER_NAME = 512
 _MAX_PATTERN_LEN = 2048
 _RE_BRACE_QUANT = re.compile(r'\{(\d*)(?:,(\d*))?\}')
 _RE_OCTAL = re.compile(r'[0-7]{1,3}')
-_RE_GROUP_PREFIX = re.compile(
-    r'\(\?(?:[:=!>]|<[=!]|P<[^>]*>|P=[^)]*\)|#[^)]*\)|[a-zA-Z-]*[:)])')
 _WILD = object()  # alternation branch that can start with (almost) anything
 
 
@@ -133,8 +171,10 @@ def _quantifier_at(pattern, pos):
     """``(end, repeats, minimum, maximum)`` for a quantifier at ``pos``.
 
     ``repeats`` is True when the quantifier can match more than once
-    (``+``, ``*``, ``{2,}`` ...); ``?`` and ``{1}`` cannot nest dangerously.
-    ``maximum`` is ``None`` when unbounded.  Returns ``None`` when no
+    (``+``, ``*``, ``{2,}`` ...); ``?``/``{0,1}`` cannot repeat by
+    themselves but still vary the matched length (see
+    :func:`_is_variable_length`).  ``maximum`` is ``None`` when
+    unbounded.  Returns ``None`` when no
     quantifier starts at ``pos``.
     """
     if pos >= len(pattern):
@@ -178,14 +218,70 @@ def _is_variable_repeat(quant):
     return repeats and minimum != maximum
 
 
+def _is_variable_length(quant):
+    """True when a quantifier lets its atom match two different lengths.
+
+    Unlike :func:`_is_variable_repeat` this includes the optional forms
+    ``?`` / ``{0,1}`` / ``{,1}``: an optional atom inside a quantified
+    group (``(aa?)+``, ``((a)?a)+``) repartitions the input just as
+    exponentially as a nested ``+`` does, because each iteration may or
+    may not consume the atom.
+    """
+    _end, _repeats, minimum, maximum = quant
+    return minimum != maximum
+
+
+# Branch prefixes are compared after folding each character to a
+# canonical representative of everything ``re.I`` / ``\d`` / ``\s`` would
+# also match, so an ambiguous alternation cannot hide behind a Unicode
+# spelling: ``ı``/``İ`` fold to ``i`` (``casefold`` alone leaves ``ı``
+# untouched and expands ``İ`` to two code points, yet ``re.I`` matches
+# all of ``i I ı İ`` against each other), every Unicode decimal digit
+# folds to ``0`` (``\d`` matches the fullwidth ``５`` too) and every
+# Unicode whitespace folds to a space (``\s`` matches ``\xa0``/``\x1c``).
+# The price is conservative false positives between distinct digits or
+# distinct whitespace (``(5|6)+`` is rejected); version rules such as
+# ``(720p|1080p)+`` are unaffected because their folded prefixes still
+# differ past the first character.
+_FOLD_SPECIAL = {'ı': 'i', 'İ': 'i'}
+
+
+def _fold_char(char):
+    if char in _FOLD_SPECIAL:
+        return _FOLD_SPECIAL[char]
+    if char.isdecimal():
+        return '0'
+    if char.isspace():
+        return ' '
+    return char.casefold()
+
+
+
+# Prefix-set budgets.  Enumerating every expansion of a class such as
+# ``[a-z]{4}`` (456976 prefixes) or every prefix substring of a long
+# branch once made the guard itself quadratic on crafted patterns --
+# seconds of startup stall from a 261-character rule.  Past the budget
+# a branch degrades to ``_WILD`` (conservative: an alternation against
+# it is rejected, a lone quantified group is not), and prefixes are
+# truncated, so two branches sharing their first 64 folded characters
+# count as overlapping even if they diverge later.
+_MAX_PREFIX_VARIANTS = 1024
+_MAX_PREFIX_LEN = 64
+_MAX_OVERLAP_CHARS = 32768
+
+
 def _branches_overlap(branches):
     """True when two alternation branches can match a common prefix.
 
     A branch is a set of possible literal prefixes (an optional atom
     forks the set, so ``a?b`` yields ``{'b', 'ab'}``) or ``_WILD``.
-    Prefix indexing keeps this linear in total prefix length even for
-    expanded classes such as ``\\d{4}`` (10000 prefixes).
     """
+    if len(branches) < 2:
+        return False
+    total = sum(len(text) for branch in branches if branch is not _WILD
+                for text in branch)
+    if total > _MAX_OVERLAP_CHARS:
+        return True  # over budget: conservative, never quadratic
     for i, left in enumerate(branches):
         for right in branches[i + 1:]:
             if left is _WILD or right is _WILD or '' in left or '' in right:
@@ -206,9 +302,11 @@ _ESCAPE_CHARS = {'n': '\n', 'r': '\r', 't': '\t', 'f': '\f',
 def _escape_atom(pattern, pos):
     """``(atom, end)`` for the escape at ``pos`` (a backslash).
 
-    ``atom`` is a literal character (lowercased; user rules compile
-    case-insensitively), ``_WILD`` for classes/backreferences, or ``None``
-    for zero-width escapes.  Hex/octal/unicode escapes are decoded so
+    ``atom`` is a folded literal character (user rules compile
+    case-insensitively), a set of folded characters for the digit/space classes
+    (which fold to a single representative each, see ``_fold_char``),
+    ``_WILD`` for other classes/backreferences, or ``None`` for
+    zero-width escapes.  Hex/octal/unicode escapes are decoded so
     ``\x61`` and ``\141`` are seen as the ``a`` they match, and the full
     escape is consumed so its digits are not mistaken for literals.
     """
@@ -218,9 +316,9 @@ def _escape_atom(pattern, pos):
     if nxt in 'bBAZz':  # zero-width escapes start nothing
         return None, pos + 2
     if nxt == 'd':
-        return frozenset('0123456789'), pos + 2
+        return frozenset('0'), pos + 2
     if nxt == 's':
-        return frozenset(' \t\n\r\f\v'), pos + 2
+        return frozenset(' '), pos + 2
     if nxt in 'DwWS':
         return _WILD, pos + 2
     if nxt in 'xuU':
@@ -229,7 +327,7 @@ def _escape_atom(pattern, pos):
         if len(digits) == width and all(c in '0123456789abcdefABCDEF'
                                         for c in digits):
             try:
-                return chr(int(digits, 16)).casefold(), pos + 2 + width
+                return _fold_char(chr(int(digits, 16))), pos + 2 + width
             except ValueError:
                 pass
         return _WILD, pos + 2  # malformed; re.compile will reject it
@@ -243,10 +341,19 @@ def _escape_atom(pattern, pos):
         # anything else is a backreference, which can match almost
         # anything the group captured.
         if nxt == '0' or (octal and len(octal.group(0)) == 3):
-            return chr(int(octal.group(0), 8)).casefold(), \
+            return _fold_char(chr(int(octal.group(0), 8))), \
                 pos + 1 + len(octal.group(0))
         return _WILD, pos + 2
-    return _ESCAPE_CHARS.get(nxt, nxt).casefold(), pos + 2
+    return _fold_char(_ESCAPE_CHARS.get(nxt, nxt)), pos + 2
+
+
+# Frame layout for is_dangerous_regex:
+# [inner_repeat, branches, current_prefixes, ambiguous, prefix_frozen,
+#  kind, variable_length, flags]
+# kind is '', 'atomic' or 'lookaround'; flags is the set of inline flag
+# letters in effect inside the group (only 'x' changes parsing here).
+_F_REPEAT, _F_BRANCHES, _F_CURRENT, _F_AMBIG, _F_FROZEN, _F_KIND, \
+    _F_VARIABLE, _F_FLAGS = range(8)
 
 
 def _note_atom(stack, atom, quant=None):
@@ -259,45 +366,46 @@ def _note_atom(stack, atom, quant=None):
     if not stack:
         return
     frame = stack[-1]
-    if frame[4]:  # prefix already frozen by an earlier wild atom
+    if frame[_F_FROZEN]:  # prefix already frozen by an earlier wild atom
         return
-    current = frame[2]
+    current = frame[_F_CURRENT]
     if atom is _WILD:
         if current == {''}:
-            frame[2] = _WILD
+            frame[_F_CURRENT] = _WILD
         else:
             # The literal prefix so far still names how the branch
             # starts; freeze it instead of discarding it.
-            frame[4] = True
+            frame[_F_FROZEN] = True
         return
     if current is _WILD:
         return
     minimum, maximum = quant or (1, 1)
     if maximum == 0:
         return  # atom matches empty only; prefixes unchanged
-    # ``atom`` is one literal string or a set of them (a character class
-    # or a merged group); each repetition cross-multiplies the prefixes.
+    # ``atom`` is one folded literal string or a set of them (a character
+    # class or a merged group); each repetition cross-multiplies the
+    # prefixes, bounded by the variant budget.
     atoms = atom if isinstance(atom, (set, frozenset)) else {atom}
     base = minimum if minimum > 0 else 1
     reps = {''}
     for _ in range(min(base, 4)):
-        if len(reps) * len(atoms) > 10000:
-            # Too many prefix combinations to enumerate; degrade to the
-            # same conservative _WILD a negated class would produce.
+        if len(reps) * len(atoms) > _MAX_PREFIX_VARIANTS:
             _note_atom(stack, _WILD)
             return
         reps = {rep + one for rep in reps for one in atoms}
-    if len(current) * len(reps) > 20000:
+    if len(current) * len(reps) > _MAX_PREFIX_VARIANTS:
         _note_atom(stack, _WILD)
         return
     variants = {prefix + rep for prefix in current for rep in reps}
     if minimum == 0:
         variants |= current
-    if (maximum is None or maximum > base) and len(variants) * len(atoms) <= 20000:
+    if (maximum is None or maximum > base) \
+            and len(variants) * len(atoms) <= _MAX_PREFIX_VARIANTS:
         variants |= {prefix + rep + one for prefix in current
                      for rep in reps for one in atoms}
-    variants = {prefix[:128] for prefix in variants}
-    frame[2] = variants if len(variants) <= 10000 else _WILD
+    variants = {prefix[:_MAX_PREFIX_LEN] for prefix in variants}
+    frame[_F_CURRENT] = variants \
+        if len(variants) <= _MAX_PREFIX_VARIANTS else _WILD
 
 
 def _note_atom_at(stack, pattern, atom, end):
@@ -309,65 +417,157 @@ def _note_atom_at(stack, pattern, atom, end):
 def _class_atom(pattern, pos):
     """``(atom, end)`` for the character class at ``pos`` (a ``[``).
 
-    Small positive classes expand to their case-folded character set, so
-    ``[0-9]p`` and ``720p`` are seen as the disjoint prefixes they are;
-    negated, huge or escape-bearing classes stay ``_WILD``.
+    Small positive classes expand to their folded character set, so
+    ``[0-9]p`` and ``720p`` are seen as the disjoint prefixes they are
+    and ``[]a]`` really contains ``]`` (a ``]`` right after ``[`` or
+    ``[^`` is a literal, not the closer).  Digit/space classes inside a class
+    fold like they do outside; negated, huge or otherwise escape-
+    bearing classes stay ``_WILD`` (conservative: ``([!-~]|é)+`` and
+    ``([\\w]|a)+`` are rejected although they are safe).
     """
     end = pos + 1
     negated = pattern[end:end + 1] == '^'
     if negated:
         end += 1
-    if pattern[end:end + 1] == ']':
-        end += 1
     start = end
+    if pattern[end:end + 1] == ']':
+        end += 1  # literal ']' as first class character
     while end < len(pattern) and pattern[end] != ']':
         end += 2 if pattern[end] == '\\' else 1
     body = pattern[start:end]
     end = min(end + 1, len(pattern))
-    if negated or '\\' in body or '[:' in body:
+    if negated or '[:' in body:
         return _WILD, end
-    chars = set()
+    # Tokenize the body into single folded characters and digit/space sets;
+    # ranges only form between two single characters.
+    # Item kinds: 'set' (digit/space class), 'char' (bare character --
+    # only a bare '-' can be a range operator) and 'esc' (escaped
+    # character, so ``[a\\-z]`` is three literals, not a range).
+    items = []
     i = 0
     while i < len(body):
-        if i + 2 < len(body) and body[i + 1] == '-':
-            lo, hi = ord(body[i]), ord(body[i + 2])
-            if hi - lo > 64:
+        char = body[i]
+        if char == '\\':
+            nxt = body[i + 1:i + 2]
+            if nxt == 'd':
+                items.append(('set', frozenset('0')))
+            elif nxt == 's':
+                items.append(('set', frozenset(' ')))
+            elif nxt in _ESCAPE_CHARS:
+                items.append(('esc', _fold_char(_ESCAPE_CHARS[nxt])))
+            elif nxt and nxt.isalnum():
+                return _WILD, end  # word/negated/hex escapes: stay wild
+            elif nxt:
+                items.append(('esc', _fold_char(nxt)))
+            else:
                 return _WILD, end
-            chars.update(chr(code).casefold()
+            i += 2
+        else:
+            items.append(('char', _fold_char(char)))
+            i += 1
+    chars = set()
+    i = 0
+    while i < len(items):
+        if i + 2 < len(items) and items[i + 1] == ('char', '-') \
+                and items[i][0] != 'set' and items[i + 2][0] != 'set' \
+                and len(items[i][1]) == 1 and len(items[i + 2][1]) == 1:
+            lo, hi = ord(items[i][1]), ord(items[i + 2][1])
+            if hi < lo or hi - lo > 64:
+                return _WILD, end
+            chars.update(_fold_char(chr(code))
                          for code in range(lo, hi + 1))
             i += 3
+        elif items[i][0] == 'set':
+            chars.update(items[i][1])
+            i += 1
         else:
-            chars.add(body[i].casefold())
+            chars.add(items[i][1])
             i += 1
         if len(chars) > 64:
             return _WILD, end
     return (frozenset(chars) if chars else _WILD), end
 
 
+def _group_prefix(pattern, pos, flags):
+    """Parse a group opener at ``pos``.
+
+    Returns ``(end, kind, flags)`` for a group that opens a frame,
+    ``(end, None, flags)`` for a self-contained construct (comment,
+    backreference, global flag group -- whose flags the caller adopts),
+    or ``None`` when ``(?`` does not start a recognized construct
+    (``re.compile`` will reject the pattern anyway).
+    """
+    if pattern[pos + 1:pos + 2] != '?':
+        return pos + 1, '', flags
+    rest = pattern[pos + 2:]
+    if rest.startswith(':'):
+        return pos + 3, '', flags
+    if rest.startswith('>'):
+        return pos + 3, 'atomic', flags
+    if rest.startswith(('=', '!')):
+        return pos + 3, 'lookaround', flags
+    if rest.startswith(('<=', '<!')):
+        return pos + 4, 'lookaround', flags
+    if rest.startswith('#'):
+        close = pattern.find(')', pos + 2)
+        return (close + 1 if close != -1 else len(pattern)), None, flags
+    if rest.startswith('P<'):
+        close = pattern.find('>', pos + 2)
+        return (close + 1, '', flags) if close != -1 else None
+    if rest.startswith('P='):
+        close = pattern.find(')', pos + 2)
+        return (close + 1, None, flags) if close != -1 else None
+    if rest.startswith('('):
+        # Conditional (?(id)yes|no): the branches live in one frame.
+        close = pattern.find(')', pos + 2)
+        return (close + 1, '', flags) if close != -1 else None
+    match = re.match(r'([a-zA-Z]*)(?:-([a-zA-Z]*))?([:)])', rest)
+    if not match or (not match.group(1) and not match.group(2)):
+        return None
+    new_flags = (flags | set(match.group(1))) - set(match.group(2) or '')
+    if match.group(3) == ')':
+        return pos + 2 + match.end(), None, new_flags  # global flags
+    return pos + 2 + match.end(), '', new_flags
+
+
 def is_dangerous_regex(pattern):
     """Heuristic catastrophic-backtracking check for user regexes.
 
-    Returns True for quantified groups containing a variable quantifier
-    or overlapping alternation branches, and for patterns over the length
-    cap (which also keeps ``re.compile`` away from deep-nesting recursion
-    in most cases).  Ambiguity propagates outward through nesting, so
-    ``((a|aa))+$`` is caught just like ``(a|aa)+$``.  Atomic groups and
-    possessive quantifiers commit their match, so they are not flagged.
-    Conservative: a few safe patterns (e.g. ``(ab|a)+``) are rejected too,
-    which the caller logs.
+    Returns True for quantified groups containing a variable quantifier,
+    an optional atom (``(aa?)+`` repartitions like ``(a+)+``), or
+    overlapping alternation branches, and for patterns over the length
+    cap (which also keeps ``re.compile`` away from deep-nesting
+    recursion in most cases).  Ambiguity and variable length propagate
+    outward through nesting, so ``((a|aa))+$`` and ``((aa?))+$`` are
+    caught just like their flat spellings.  Atomic groups and possessive
+    quantifiers commit their match, so they are not flagged, wherever
+    they sit: ``(a++)+`` is as safe as ``(a|aa)++``.  Verbose mode is
+    tracked (global and scoped), so ``(?x)(a |aa)+`` cannot hide its
+    branches behind ignored whitespace or comments.  Conservative: a
+    few safe patterns (e.g. ``(ab?c)+``, ``(1080p?|720p)+``,
+    ``([a-z]{4}|720p)+``) are rejected too, which the caller logs.
     """
     if not pattern:
         return False
     if not isinstance(pattern, str) or len(pattern) > _MAX_PATTERN_LEN:
         return True
-    # Each frame: [has_inner_repeat, branch_prefixes, current_prefixes,
-    #              has_ambiguous_alternation, prefix_frozen, kind]
-    # kind is '', 'atomic' or 'lookaround'.  A branch's prefixes are a
-    # set of literal strings or _WILD.
     stack = []
+    flags = set()  # flags in effect outside any group
     pos, end = 0, len(pattern)
     while pos < end:
         char = pattern[pos]
+        current_flags = stack[-1][_F_FLAGS] if stack else flags
+        if 'x' in current_flags:
+            # Verbose: unescaped whitespace and #-comments are ignored
+            # (inside a character class they are literal, but classes
+            # are consumed whole below).
+            if char in ' \t\n\r\f\v':
+                pos += 1
+                continue
+            if char == '#':
+                newline = pattern.find('\n', pos)
+                pos = end if newline == -1 else newline + 1
+                continue
         if char == '\\':
             atom, pos = _escape_atom(pattern, pos)
             if atom is not None:
@@ -378,30 +578,31 @@ def is_dangerous_regex(pattern):
             _note_atom_at(stack, pattern, atom, pos)
             continue
         if char == '(':
-            prefix = _RE_GROUP_PREFIX.match(pattern, pos)
-            if prefix and prefix.group(0).endswith(')'):
-                pos = prefix.end()  # flag group / comment / backreference
+            parsed = _group_prefix(pattern, pos, current_flags)
+            if parsed is None:
+                # Unrecognized (? construct; treat as a plain group so
+                # scanning stays roughly aligned (compile rejects it).
+                stack.append([False, [], {''}, False, False, '',
+                              False, current_flags])
+                pos += 1
                 continue
-            head = prefix.group(0) if prefix else '('
-            kind = 'atomic' if head == '(?>' else \
-                'lookaround' if head in ('(?=', '(?!', '(?<=', '(?<!') else ''
-            stack.append([False, [], {''}, False, False, kind])
-            pos = prefix.end() if prefix else pos + 1
+            pos, kind, new_flags = parsed
+            if kind is None:
+                # Global flag group / comment / backreference: a global
+                # flag change applies to the rest of the enclosing group.
+                if stack:
+                    stack[-1][_F_FLAGS] = new_flags
+                else:
+                    flags = new_flags
+                continue
+            stack.append([False, [], {''}, False, False, kind,
+                          False, new_flags])
             continue
         if char == ')':
             if not stack:
                 return False  # unbalanced; re.compile will reject it anyway
-            inner_repeat, branches, current, ambiguous, _frozen, kind = \
-                stack.pop()
-            branches.append(current)
-            # Ambiguity inside this group makes every enclosing group
-            # ambiguous too, quantified or not: ((a|aa))+$ must not slip
-            # past by hiding the alternation one level down.  An atomic
-            # group commits to its first match, so neither its ambiguity
-            # nor its inner repeats can be repartitioned from outside.
-            ambiguous = ambiguous or _branches_overlap(branches)
-            if kind == 'atomic':
-                inner_repeat = ambiguous = False
+            frame = stack.pop()
+            branches = frame[_F_BRANCHES] + [frame[_F_CURRENT]]
             pos += 1
             quant = _quantifier_at(pattern, pos)
             possessive = False
@@ -413,18 +614,44 @@ def is_dangerous_regex(pattern):
                 elif suffix == '+':  # possessive: commits, cannot repartition
                     possessive = True
                     pos += 1
-                if quant[1] and not possessive \
-                        and (inner_repeat or ambiguous):
-                    return True
+            # Ambiguity inside this group makes every enclosing group
+            # ambiguous too, quantified or not: ((a|aa))+$ must not slip
+            # past by hiding the alternation one level down.  Only
+            # compute it when it can matter (this group is repeat-
+            # quantified or an enclosing group might be).
+            ambiguous = frame[_F_AMBIG]
+            if not ambiguous and (stack or (quant and quant[1])):
+                ambiguous = _branches_overlap(branches)
+            inner_repeat = frame[_F_REPEAT]
+            variable = frame[_F_VARIABLE]
+            if frame[_F_KIND] == 'atomic':
+                # An atomic group commits to its first match, so neither
+                # its ambiguity nor its inner repeats/variable length
+                # can be repartitioned from outside.
+                inner_repeat = ambiguous = variable = False
+            if quant and quant[1] and not possessive \
+                    and (inner_repeat or ambiguous or variable):
+                return True
             if stack:
-                if not possessive and (inner_repeat
-                                       or (quant and _is_variable_repeat(quant))):
-                    stack[-1][0] = True
-                if ambiguous and not possessive:
-                    stack[-1][3] = True
+                parent = stack[-1]
+                if not possessive:
+                    if inner_repeat or (quant
+                                        and _is_variable_repeat(quant)):
+                        parent[_F_REPEAT] = True
+                    # Variable length propagates: the group's own
+                    # optional atoms, or an optional/variable quantifier
+                    # on the group itself (an optional atomic group can
+                    # still be skipped, so that part applies even when
+                    # the group's insides commit).  A lookaround matches
+                    # empty either way, so it never varies the length.
+                    if variable or (quant and _is_variable_length(quant)
+                                    and frame[_F_KIND] != 'lookaround'):
+                        parent[_F_VARIABLE] = True
+                    if ambiguous:
+                        parent[_F_AMBIG] = True
                 # Merge the group's possible prefixes into the enclosing
                 # branch, so a group-led branch is not just _WILD.
-                if kind == 'lookaround':
+                if frame[_F_KIND] == 'lookaround':
                     _note_atom(stack, _WILD)
                 elif any(branch is _WILD for branch in branches):
                     _note_atom(stack, _WILD, quant[2:] if quant else None)
@@ -436,24 +663,29 @@ def is_dangerous_regex(pattern):
         if char == '|':
             if stack:
                 frame = stack[-1]
-                frame[1].append(frame[2])
-                frame[2] = {''}
-                frame[4] = False
+                frame[_F_BRANCHES].append(frame[_F_CURRENT])
+                frame[_F_CURRENT] = {''}
+                frame[_F_FROZEN] = False
             pos += 1
             continue
         quant = _quantifier_at(pattern, pos)
         if quant:
-            if _is_variable_repeat(quant) and stack:
-                stack[-1][0] = True
             pos = quant[0]
-            if pattern[pos:pos + 1] in ('?', '+'):  # lazy / possessive
+            suffix = pattern[pos:pos + 1]
+            possessive = suffix == '+'
+            if suffix in ('?', '+'):  # lazy / possessive suffix
                 pos += 1
+            if stack and not possessive:
+                if _is_variable_repeat(quant):
+                    stack[-1][_F_REPEAT] = True
+                if _is_variable_length(quant):
+                    stack[-1][_F_VARIABLE] = True
             continue
         if char in '^$':
             pos += 1
             continue
         _note_atom_at(stack, pattern,
-                      _WILD if char == '.' else char.casefold(), pos + 1)
+                      _WILD if char == '.' else _fold_char(char), pos + 1)
         pos += 1
     return False
 
@@ -499,39 +731,88 @@ def _media_sources(ep):
 
 
 def normalize_id(value):
-    """Canonical string form of a scalar id, or ``None`` when absent.
+    """Wire form of a scalar id, or ``None`` when absent.
 
-    Server JSON may carry ids as numbers while the playback query carries
-    them as strings (``123`` vs ``'123'``); identity comparisons must not
-    depend on that accident.  Bools and non-scalars are not ids.
+    This is the spelling sent back to the server (stream URL, API
+    query), so it is never rewritten into a comparison-only form: a
+    string id keeps its exact characters (``'0123'`` stays ``'0123'``,
+    GUID case is preserved) and a numeric id becomes its exact decimal
+    string at any magnitude.  Bools and non-scalars are not ids.
+    Identity comparisons belong in :func:`id_key`, not here.
     """
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return str(value) if abs(value) <= 10 ** 18 else f'big:{value:x}'
+        return _int_to_decimal(value)
     if isinstance(value, float):
-        return str(int(value)) if value.is_integer() \
-            and abs(value) <= 10 ** 18 else None
+        return _int_to_decimal(int(value)) \
+            if math.isfinite(value) and value.is_integer() else None
     if isinstance(value, str):
         return value.strip() or None
     return None
 
 
+_RE_GUID = re.compile(
+    r'[0-9a-fA-F]{32}'
+    r'|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}'
+    r'-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+
+
+def id_key(value):
+    """Comparison key for an id, or ``None`` when absent.
+
+    Server JSON may carry ids as numbers while the playback query
+    carries them as strings, and numeric strings may be zero-padded or
+    signed (``123`` vs ``'0123'`` vs ``'+123'``): all spellings of one
+    number share a key, at any magnitude.  GUID-shaped ids compare
+    case-insensitively and ignore dashes (Emby/Jellyfin hand the same
+    GUID out in both spellings); every other string keeps its exact
+    case, since opaque ids may be case-sensitive.  The key is only for
+    comparison -- never send it to the server (see
+    :func:`normalize_id`).
+    """
+    wire = normalize_id(value)
+    if wire is None:
+        return None
+    canonical = _canonical_int_text(wire)
+    if canonical is not None:
+        return canonical
+    if _RE_GUID.fullmatch(wire):
+        return wire.replace('-', '').lower()
+    return wire
+
+
+def source_identity(ep, source):
+    """``(wire_id, origin)`` identifying one media source of an episode.
+
+    A source's own ``Id`` wins; without one, the source's ``ItemId``
+    and then the episode's ``Id`` identify it (default and alternate
+    alike -- the same fallback chain everywhere, so the filter, the
+    flattening dedup and parse_item agree on who is playing).
+    ``origin`` is ``'source'`` for a real source id and ``'item'`` for
+    an item-id fallback: the two namespaces must not dedup against
+    each other, or an alternate whose ItemId happens to equal the
+    default source's id would be silently dropped.
+    """
+    wire = normalize_id(source.get('Id')) if isinstance(source, dict) \
+        else None
+    if wire is not None:
+        return wire, 'source'
+    for candidate in (source.get('ItemId') if isinstance(source, dict)
+                      else None,
+                      ep.get('Id') if isinstance(ep, dict) else None):
+        wire = normalize_id(candidate)
+        if wire is not None:
+            return wire, 'item'
+    return None, None
+
+
 def _has_source_id(ep, media_source_id):
-    target = normalize_id(media_source_id)
+    target = id_key(media_source_id)
     if target is None:
         return False
-    for so in _media_sources(ep):
-        source_id = normalize_id(so.get('Id'))
-        if source_id is not None:
-            if source_id == target:
-                return True
-        elif normalize_id(ep.get('Id')) == target:
-            # A source without its own Id is identified by its item id
-            # (the same fallback parse_item uses for the stream URL), so
-            # the filter and the parser agree on who is playing.
-            return True
-    return False
+    return any(id_key(source_identity(ep, so)[0]) == target
+               for so in _media_sources(ep))
 
 
 def _path_matches(ep, file_path):
@@ -702,6 +983,8 @@ def sequence_from_current(ep_data, ep_current, cut_keys):
 
     Grouped by key, so versions need not be adjacent in the source list.
     """
+    if not cut_keys:
+        return []
     if len(cut_keys) == 1:
         return [ep_current]
     groups = {}
@@ -803,6 +1086,65 @@ def _assemble(seq_keys, episodes, ep_current, *selections):
     return [chosen[key] for key in seq_keys]
 
 
+def _salvage_empty_alternatives(pattern):
+    """Drop empty alternatives (``720||1080``, ``(720|)``, ``|720``).
+
+    An empty alternative matches everywhere and carries no signal; the
+    token side filters its empty matches out, so the prefer side drops
+    the alternative itself instead of discarding the whole rule.
+    ``|`` inside a character class or escaped is literal and kept.
+    """
+    if '(?(' in pattern:  # conditional: '|' placement is load-bearing
+        return pattern
+    kept = []
+    i = 0
+    while i < len(pattern):
+        char = pattern[i]
+        if char == '\\' and i + 1 < len(pattern):
+            kept.append(pattern[i:i + 2])
+            i += 2
+            continue
+        if char == '[':
+            # Copy the whole class verbatim (a leading ']' is literal,
+            # '|' inside is literal too).
+            j = i + 1
+            if pattern[j:j + 1] == '^':
+                j += 1
+            if pattern[j:j + 1] == ']':
+                j += 1
+            while j < len(pattern) and pattern[j] != ']':
+                j += 2 if pattern[j] == '\\' else 1
+            j = min(j + 1, len(pattern))
+            kept.append(pattern[i:j])
+            i = j
+            continue
+        if char == '|':
+            # Collapse a run of separators to one, then keep it only
+            # when it separates two non-empty alternatives.
+            j = i
+            while j < len(pattern) and pattern[j] == '|':
+                j += 1
+            prev = kept[-1][-1:] if kept else ''
+            nxt = pattern[j:j + 1]
+            if prev and prev != '(' and nxt and nxt != ')':
+                kept.append('|')
+            i = j
+            continue
+        kept.append(char)
+        i += 1
+    return ''.join(kept)
+
+
+# Probes for prefer rules that match (almost) every name: a rule
+# hitting all of these carries no version signal, exactly like an
+# empty-matching rule.  This catches zero-width-only rules (a bare
+# word-boundary assertion matches every filename but not the empty
+# string, so the empty check alone misses it) and universal classes,
+# while real rules (``720``, ``remux``, ``a|0``, ``[a-z]``) miss at
+# least one probe.
+_PREFER_PROBES = ('a0', '0a', 'z9', '9z', 'ab', '01')
+
+
 def version_prefer_for_playlist(cur_list, eps_data, ep_success_map=None, current_key='',
                                 file_path='', rules=(), enabled=True, media_source_id=''):
     """Choose one version per episode key for the playlist.
@@ -811,7 +1153,10 @@ def version_prefer_for_playlist(cur_list, eps_data, ep_success_map=None, current
     key; a version already selected by the filter pass (``ep_success_map``);
     then the first ``version_prefer`` regex that matches a version's own
     basename (matched per name, never on a joined string).  Rules rejected
-    by :func:`is_dangerous_regex` are skipped.
+    by :func:`is_dangerous_regex` are skipped.  Leading/trailing
+    whitespace of a rule is trimmed (ini lists are comma-separated, so
+    ``720, remux`` must not require a leading space); write ``\\s`` or
+    ``[ ]`` in the rule to match a literal edge space.
     """
     if not enabled or not rules:
         return None
@@ -828,18 +1173,19 @@ def version_prefer_for_playlist(cur_list, eps_data, ep_success_map=None, current
     for rule in rules:
         if not isinstance(rule, str):
             continue
-        rule = rule.strip().strip('|').strip()
+        rule = _salvage_empty_alternatives(rule.strip()).strip()
         if not rule or is_dangerous_regex(rule):
             continue
         try:
             compiled = re.compile(rule, re.I)
         except (re.error, RecursionError, OverflowError):
             continue
-        if compiled.search(''):
-            # A rule that matches the empty string (``a|`` after the
-            # strip above is salvaged, but ``a*`` / ``(?:)`` are not)
-            # hits every name and would arbitrarily collapse each
-            # episode to its first version.
+        if compiled.search('') or all(
+                compiled.search(probe) for probe in _PREFER_PROBES):
+            # A rule matching the empty string (``a*``, ``(?:)``) or
+            # every probe name (a bare word-boundary assertion, ``.``)
+            # hits every version and would arbitrarily collapse each
+            # episode to its first source.
             continue
         patterns.append(compiled)
     if not patterns:
@@ -1053,8 +1399,16 @@ def _filter_with_specials(episodes, keys, file_path, media_source_id,
         token_hits = _unambiguous(ep_data)
 
         def is_regular(ep):
-            parent = _key_part(ep.get('ParentIndexNumber'))
-            return isinstance(parent, int) and parent > 0
+            # A regular season number at any magnitude: _key_part keeps
+            # huge seasons as canonical decimal strings, which are
+            # still > 0 (only '0' itself is the S0 season).
+            parent = _key_part(ep.get('ParentIndexNumber')) \
+                if isinstance(ep, dict) else None
+            if isinstance(parent, int):
+                return parent > 0
+            return isinstance(parent, str) \
+                and _canonical_int_text(parent) not in (None, '0') \
+                and not parent.startswith('-')
 
         anchor = next((ep for ep in keyed if _path(ep) and is_regular(ep)),
                       next((ep for ep in keyed if _path(ep)), keyed[0]))
@@ -1065,9 +1419,21 @@ def _filter_with_specials(episodes, keys, file_path, media_source_id,
         if ver_re:
             # Mirror numbered playback: the builtin pass only runs with
             # a configured filter, and the stronger heuristic (more keys
-            # covered) ranks first.
+            # covered) ranks first.  The sequence cut starts at the
+            # anchor's key and skips S0 keys wherever they sit:
+            # sequence_from_current anchors at cut_keys[0], so leaving
+            # an S0 key in front (the common S0-interleaved shape)
+            # would make the sequence permanently empty and silently
+            # demote builtin below version_prefer.  S0 itself is still
+            # assembled from the other layers.
+            regular_keys = {episode_key(ep) for ep in keyed
+                            if is_regular(ep)}
+            anchor_key = episode_key(anchor)
+            cut_keys = [key for key in seq_keys[seq_keys.index(anchor_key):]
+                        if key in regular_keys] \
+                if anchor_key in seq_keys else seq_keys
             _, builtin_res = _builtin_pass(
-                keyed, keyed, anchor, seq_keys, seq_keys,
+                keyed, keyed, anchor, seq_keys, cut_keys,
                 _name_rules(anchor_path))
         if len(heuristic) >= len(builtin_res):
             primary, secondary = heuristic, builtin_res

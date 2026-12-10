@@ -1,3 +1,4 @@
+import atexit
 import datetime
 import getpass
 import os
@@ -42,6 +43,7 @@ class RotatingLogFile:
         self.lock = threading.Lock()
         self.file = None
         self.closed = False
+        self._fork_orphans = []
         folder = os.path.dirname(path)
         try:
             if folder:
@@ -130,41 +132,206 @@ class RotatingLogFile:
             except (OSError, ValueError):
                 self._close_file()
 
+    def _reset_after_fork(self):
+        """fork 子进程：父进程的文件对象/计数不能再用。
+
+        旧文件对象与父进程共享 fd 与缓冲：直接 close 会把父进程
+        未落盘的缓冲在子进程再 flush 一份（重复行），丢弃引用又会
+        被 GC close 同样 flush。所以把旧对象挂进 _fork_orphans
+        永久持有（子进程生命周期内泄漏一个对象），新写打开自己的
+        append 句柄；written 按文件实际大小重算，closed 复位让
+        子进程能继续写日志，轮转状态不再与父进程共享。
+        """
+        self.lock = threading.Lock()
+        if self.file is not None:
+            self._fork_orphans.append(self.file)
+            self.file = None
+        self.closed = False
+        try:
+            self.written = os.path.getsize(self.path) \
+                if os.path.exists(self.path) else 0
+        except (OSError, ValueError):
+            self.written = 0
+
+
+# 凭据头/参数名判断：net_tools 跨主机剥离与下面日志打码共用同一套
+# 归一化逻辑（放 configs 是因为 net_tools 依赖 configs，反之会循环
+# import）。头名大小写/分隔符都不敏感：X-AccessToken、X-accesstoken、
+# X-ACCESSTOKEN、X.Access.Token 是同一个头。所以先归一化（去分隔符、
+# 小写）再判断：
+# - 强词干（token/secret/password/apikey/bearer/...）只要出现在
+#   归一化名里就敏感，拼接/复数/带数字后缀（X-Tokens、X-Token2）
+#   一并覆盖；authorization/authorisation 也走子串（Authorization2、
+#   X-Authorisation 不是正常头的一部分）；
+# - 弱词干（auth/key/sign/pass/sig/session/...）按词段判断：先拆
+#   [-_.] 与 camelCase 边界，词段命中才敏感，Author/Monkey/Keyboard
+#   这类正常头不误伤（X-Session-Count 含 session 词段会被剥离，
+#   属可接受的安全取舍）；
+# - 归一化名以 key 结尾也敏感（X-PrivateKey、clientkey），
+#   monkey/donkey/turkey/hockey 等以 key 结尾的正常词除外。
+_SENSITIVE_HEADERS = frozenset((
+    'authorization', 'proxyauthorization', 'cookie', 'setcookie', 'host'))
+_SENSITIVE_STRONG_STEMS = (
+    'token', 'secret', 'password', 'passwd', 'passphrase', 'passcode',
+    'credential', 'apikey', 'bearer', 'jwt', 'hmac', 'signature',
+    'cookie', 'otp', 'csrf', 'xsrf', 'privatekey', 'session', 'signid',
+    'keyid', 'authorization', 'authorisation', 'dpop')
+# auth 拼接名（X-AUTHID）也要剥，但 author/authority 不是凭据。
+_SENSITIVE_AUTH_RE = re.compile(r'auth(?!or)')
+_SENSITIVE_SEGMENTS = frozenset((
+    'auth', 'authorization', 'authorisation', 'key', 'sign', 'sig',
+    'pass', 'pwd', 'pin', 'dpop', 'private', 'session', 'credential',
+    'credentials'))
+_SAFE_HEADER_NAMES = frozenset((
+    'author', 'xauthor', 'monkey', 'xmonkey', 'donkey', 'xdonkey',
+    'turkey', 'xturkey', 'hockey', 'xhockey', 'keyboard', 'xkeyboard',
+    'authority', 'xauthority'))
+_KEY_SUFFIX_SAFE = ('monkey', 'donkey', 'turkey', 'hockey')
+_CAMEL_BOUNDARY_RE = re.compile(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])')
+
+
+def is_sensitive_header_name(name):
+    """头/参数名是否携带凭据（归一化判断，见上方注释）。"""
+    name = str(name)
+    normalized = re.sub(r'[^a-z0-9]', '', name.lower())
+    if normalized in _SAFE_HEADER_NAMES:
+        return False
+    if normalized in _SENSITIVE_HEADERS:
+        return True
+    if any(stem in normalized for stem in _SENSITIVE_STRONG_STEMS):
+        return True
+    if _SENSITIVE_AUTH_RE.search(normalized):
+        return True
+    if normalized.endswith('key') \
+            and not normalized.endswith(_KEY_SUFFIX_SAFE):
+        return True
+    segments = re.split(r'[-_.]+', _CAMEL_BOUNDARY_RE.sub('-', name).lower())
+    return any(segment in _SENSITIVE_SEGMENTS for segment in segments)
+
 
 # 通用凭据打码：与具体配置名单无关的形态一律遮掉，日志常被贴出来
-# 排查问题，任何一条漏了都是可直接冒用的凭据。
-# - URL userinfo：scheme:// 或协议相对 //，密码可含 @ 与空格，
-#   贪婪匹配到路径（/ ? #）前最后一个 @；
-# - 无 scheme 的 user:pass@host（代理配置剥掉 scheme 后的形态）；
-# - Telegram bot token 在 URL 路径里（/bot<token>/）；
-# - query / key=value 形式的参数值（X-Plex-Token=、api_key= 等）；
-# - Authorization: Bearer/Basic 头值。
+# 排查问题，任何一条漏了都是可直接冒用的凭据。覆盖形态：
+# - URL userinfo：scheme:// 或协议相对 //，密码可含 @、空格、?、#
+#   （未编码），匹配到第一个 / 之前最后一个 @（host 形态校验）；
+# - 无 scheme 的 user:pass@host（代理配置剥掉 scheme 后的形态），
+#   密码同样可含 @ 与空格，贪婪到最后一个 @；
+# - Telegram bot token：URL 路径 /bot<token>（有无尾斜杠/后续路径
+#   都遮）与裸 token 值；
+# - 参数/头形态 name=value、name: value、name = value、JSON/dict 的
+#   "name": "value" / 'name': 'value'，name 是否敏感走上面的归一化
+#   判断（key=/pwd=/pass=/jwt=/sig=/bearer=/accessKey=/private= 等
+#   一并覆盖），值可带引号；
+# - Authorization/Cookie/Set-Cookie/密码类冒号形态遮到行尾：值里
+#   可含空格与多段（Digest ... response="v"、MediaBrowser
+#   Token="v"、Cookie 的 ; 分隔多键），只遮第一个词会漏后半段；
+#   等号形态遮值本身，Authorization 再多遮一个 scheme 后的词
+#   （authorization=Bearer v 不能把 Bearer 当值、真 token 留下）。
+# 所有正则的名字/主机段都设长度上限、值段不跨行回溯：打码在每条
+# 日志的调用线程同步执行，长字符串（错误体、长 URL）不能把它拖成
+# 二次方（旧参数正则对无 = 的长串是二次方的）。
+_HOST_LOOKAHEAD = (
+    r'(?=(?:\[[0-9A-Fa-f:]{1,45}\]|[A-Za-z0-9._-]{1,255})'
+    # 端口段放宽到字母数字：畸形端口（:abc、超长数字）的 URL
+    # 进异常/日志时 userinfo 同样不能漏。
+    r'(?::[A-Za-z0-9-]{0,16})?(?:[/?#\s\'"<>),;}\]]|$))')
 _USERINFO_MASK_RE = re.compile(
-    r'((?:[A-Za-z][A-Za-z0-9+.-]*:)?//)[^/?#\n]{0,2048}@'
-    r'(?=[^\s/?#]+(?:[/?#\s\'"<>]|$))')
+    r'((?:[A-Za-z][A-Za-z0-9+.-]{0,31}:)?//)[^/\n]*?@' + _HOST_LOOKAHEAD)
 _BARE_USERINFO_MASK_RE = re.compile(
-    r'(?<![\w@:/.-])([^\s/@:]+):([^\s/@]+)@'
-    r'(?=[^\s/@]+(?::\d+)?(?:[/?#\s\'"<>]|$))')
-_BOT_TOKEN_MASK_RE = re.compile(r'(/bot)[^/\s\'"<>]+(?=/)')
-_BOT_TOKEN_VALUE_RE = re.compile(r'\b\d{6,}:[A-Za-z0-9_-]{20,}\b')
-_SECRET_PARAM_MASK_RE = re.compile(
-    r'(?i)\b([\w.-]*(?:token|api[-_]?key|password|passwd|passphrase|'
-    r'secret|credential|auth|session|signature|private[-_]?key|otp)'
-    r'[\w.-]*=)(?!(?:_hide|_mix))[^&#\s\'"<>]*')
-_AUTH_HEADER_MASK_RE = re.compile(
-    r'(?i)\b(authorization\s*[:=]\s*)(?:Bearer|Basic|Token)\s+[^\s\'",;<>]+')
+    r'(?<![\w@:/.-])[^\s/@:]{1,128}:[^\s\n][^\n]*?@' + _HOST_LOOKAHEAD)
+_BOT_TOKEN_MASK_RE = re.compile(
+    r'(/bot)(?:[^\s/\'"<>]*:[^\s/\'"<>]*|[^/\s\'"<>]+(?=/))')
+_BOT_TOKEN_VALUE_RE = re.compile(r'\b\d{5,}:[A-Za-z0-9_-]{6,}\b')
+# 无分隔符的 Bearer/Basic 裸值（Authorization Bearer v）。
+_BEARER_VALUE_RE = re.compile(
+    r'(?i)\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{8,}')
+# 冒号形态遮到行尾的名字：authorization（含 X-Emby-Authorization
+# 等拼接）、cookie、set-cookie、密码类。值里可含空格与多段
+# （Digest ... response="v"、MediaBrowser Token="v"、Cookie 的
+# ; 分隔多键），只遮第一个词会漏后半段。
+_MASK_TO_EOL_NAME_RE = re.compile(
+    r'(?i)authorization|authorisation|cookie|password|passwd|'
+    r'passphrase|passcode')
+# name[:=]value 扫描：只匹配名字与分隔符，值段手动定界。不能用
+# 一条正则吃掉非敏感名字的值（如 url=http://h/?api_key=v 里 url
+# 的值段会吞掉后面的 api_key），扫描器对非敏感名字只跳过名字
+# 本身、继续在值里找。名字长度有界，长串扫描是线性的。
+_NAME_SEP_MASK_RE = re.compile(
+    r"""(?P<q1>['"]?)(?P<name>[A-Za-z][\w.-]{0,63})(?P=q1)
+        [ \t]{0,8}(?P<sep>[:=])[ \t]{0,8}""", re.X)
+_VALUE_STOP = frozenset(' \t\r\n&#,;<>}]\'"')
+
+
+def _mask_name_values(value):
+    parts = []
+    cursor = 0  # value[:cursor] 已处理并写入 parts
+    pos = 0     # 扫描位置
+    while True:
+        match = _NAME_SEP_MASK_RE.search(value, pos)
+        if match is None:
+            break
+        pos = match.end()
+        name, sep = match.group('name'), match.group('sep')
+        # host 在剥离名单里（跨主机不能带旧 Host），但不是凭据，
+        # 打码时遮它只会把 host:port 的端口/主机名打掉。
+        if name.lower() == 'host' or not is_sensitive_header_name(name):
+            continue
+        start = match.end()
+        if start >= len(value):
+            break
+        quote = value[start]
+        if quote in ('\'', '"'):
+            # 引号值可含转义引号（JSON \"、dict repr \'），跳过转义
+            # 找真闭合，否则后半段凭据留在引号外。
+            end = start + 1
+            while end < len(value) and value[end] not in (quote, '\n'):
+                end += 2 if value[end] == '\\' else 1
+            if end < len(value) and value[end] == quote:
+                replacement = f'{quote}_hide_{quote}'
+                inner = value[start + 1:end]
+                end += 1
+            else:
+                replacement = f'{quote}_hide_'
+                inner = value[start + 1:end]
+        elif sep == ':' and _MASK_TO_EOL_NAME_RE.search(name):
+            end = value.find('\n', start)
+            end = len(value) if end == -1 else end
+            replacement, inner = '_hide_', value[start:end]
+        elif sep == '=' and re.search(
+                r'(?i)authorization|authorisation|cookie', name):
+            # authorization=Bearer v：scheme + 真 token 两段，
+            # 遮到 & 或行尾/闭合符；cookie= 同理遮整段。
+            end = start
+            while end < len(value) and value[end] not in '&\n\'"}':
+                end += 1
+            replacement, inner = '_hide_', value[start:end]
+        else:
+            end = start
+            while end < len(value) and value[end] not in _VALUE_STOP:
+                end += 1
+            replacement, inner = '_hide_', value[start:end]
+        if not inner or inner.startswith(('_hide', '_mix')):
+            continue  # 空值或已是占位符，不重复遮
+        parts.append(value[cursor:start])
+        parts.append(replacement)
+        cursor = pos = end
+    parts.append(value[cursor:])
+    return ''.join(parts)
 
 
 def mask_sensitive_text(text):
     """遮掉文本中所有通用形态的凭据（URL/参数/头），返回新字符串。"""
     value = str(text)
+    # 快速预检：没有任何分隔符/标记时不必跑整套扫描。
+    if not any(mark in value for mark in ('@', '=', ':', '/bot')) \
+            and 'bearer' not in value.lower() \
+            and 'basic' not in value.lower():
+        return value
     value = _USERINFO_MASK_RE.sub(r'\1_hide_userinfo_@', value)
     value = _BARE_USERINFO_MASK_RE.sub(r'_hide_userinfo_@', value)
     value = _BOT_TOKEN_MASK_RE.sub(r'\1_hide_bot_token_', value)
     value = _BOT_TOKEN_VALUE_RE.sub('_hide_bot_token_', value)
-    value = _SECRET_PARAM_MASK_RE.sub(r'\1_hide_', value)
-    value = _AUTH_HEADER_MASK_RE.sub(r'\1_hide_', value)
-    return value
+    value = _BEARER_VALUE_RE.sub(r'\1 _hide_', value)
+    return _mask_name_values(value)
 
 
 class Stdout:
@@ -172,8 +339,20 @@ class Stdout:
 
     print() 会把正文与 end 分两次 write，多线程直接 print 时若不
     做行缓冲，两条日志会在文件里交错成半行。按线程缓冲到换行再
-    整段落盘；flush() 把当前线程的残余一并刷出。
+    整段落盘（行原子性 + 打码能看到完整一行）。但进度输出
+    （print('.', end='')、\r 进度）没有换行，纯等换行会永不
+    输出、无界积压，线程写半行后死亡残余还永久泄漏、ident 被
+    复用时拼到别人行首。所以残余还有四条出路：
+    - \r 出现即刷到最后一个 \r（进度刷新语义）；
+    - 缓冲达到上限即整段刷出（无界积压封顶）；
+    - 残余静置超过 _PARTIAL_FLUSH_SEC 由定时器刷出（进度点
+      延迟可见、死线程残余自动清理）；
+    - flush() 刷全部线程残余，atexit 兜底进程退出。
+    另在每次 write 时清扫已死亡线程的残余（ident 复用前先刷）。
     """
+
+    _BUFFER_MAX = 8192
+    _PARTIAL_FLUSH_SEC = 0.5
 
     def __init__(self):
         self.log_file = mini_conf().get('dev', 'log_file', fallback='')
@@ -182,8 +361,11 @@ class Stdout:
                 cwd = os.path.dirname(os.path.dirname(__file__))
                 self.log_file = os.path.join(cwd, self.log_file.split('./', 1)[1])
             self.log_file = RotatingLogFile(self.log_file)
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()          # emit 原子性
+        self._buffer_lock = threading.Lock()   # _buffers/_timers
         self._buffers = {}
+        self._timers = {}
+        atexit.register(self.flush)
 
     def _emit(self, log):
         if MyLogger.need_mix:
@@ -196,34 +378,89 @@ class Stdout:
             if self.log_file:
                 self.log_file.write(log)
 
-    def write(self, *args, end=''):
-        text = str(*args) + end
-        ident = threading.get_ident()
-        with self._lock:
-            buffered = self._buffers.get(ident, '') + text
-            if '\n' not in buffered:
-                self._buffers[ident] = buffered
-                return len(text)
-            complete, _, rest = buffered.rpartition('\n')
-            if rest:
-                self._buffers[ident] = rest
-            else:
-                self._buffers.pop(ident, None)
-        self._emit(complete + '\n')
-        return len(text)
+    def _cancel_timer_locked(self, ident):
+        timer = self._timers.pop(ident, None)
+        if timer is not None:
+            timer.cancel()
 
-    def flush(self):
-        ident = threading.get_ident()
-        with self._lock:
+    def _schedule_timer_locked(self, ident):
+        if ident in self._timers or self._PARTIAL_FLUSH_SEC is None:
+            return
+        timer = threading.Timer(self._PARTIAL_FLUSH_SEC,
+                                self._flush_thread, args=(ident,))
+        timer.daemon = True
+        self._timers[ident] = timer
+        timer.start()
+
+    def _flush_thread(self, ident):
+        with self._buffer_lock:
+            self._timers.pop(ident, None)
             rest = self._buffers.pop(ident, '')
         if rest:
             self._emit(rest)
+
+    def write(self, *args, end=''):
+        text = str(*args) + end
+        ident = threading.get_ident()
+        chunks = []
+        with self._buffer_lock:
+            # 清扫死线程残余：ident 可能已被新线程复用，先刷旧的。
+            alive = {t.ident for t in threading.enumerate()}
+            for dead in [i for i in self._buffers
+                         if i != ident and i not in alive]:
+                self._cancel_timer_locked(dead)
+                chunks.append(self._buffers.pop(dead))
+            buffered = self._buffers.get(ident, '') + text
+            cut = max(buffered.rfind('\n'), buffered.rfind('\r'))
+            if cut != -1:
+                chunks.append(buffered[:cut + 1])
+                buffered = buffered[cut + 1:]
+            if len(buffered) >= self._BUFFER_MAX:
+                chunks.append(buffered)
+                buffered = ''
+            if buffered:
+                self._buffers[ident] = buffered
+                self._schedule_timer_locked(ident)
+            else:
+                self._buffers.pop(ident, None)
+                self._cancel_timer_locked(ident)
+        for chunk in chunks:
+            if chunk:
+                self._emit(chunk)
+        return len(text)
+
+    def flush(self):
+        with self._buffer_lock:
+            rests = list(self._buffers.values())
+            self._buffers.clear()
+            for ident in list(self._timers):
+                self._cancel_timer_locked(ident)
+        for rest in rests:
+            if rest:
+                self._emit(rest)
         try:
             raw_stdout.flush()
         except (ValueError, OSError):
             pass
         if self.log_file:
             self.log_file.flush()
+
+    def close(self):
+        """刷残余并注销 atexit（测试/替换 stdout 时用）。"""
+        atexit.unregister(self.flush)
+        self.flush()
+
+    def _reset_after_fork(self):
+        # 子进程里锁可能被已消失的线程持有、定时器线程不存在：
+        # 全部换新，残余缓冲丢弃（那是父进程的半行），日志文件
+        # 按 RotatingLogFile 的 fork 语义重置。atexit 注册随
+        # fork 继承，子进程退出时仍会刷自己的残余。
+        self._lock = threading.Lock()
+        self._buffer_lock = threading.Lock()
+        self._buffers = {}
+        self._timers = {}
+        if self.log_file:
+            self.log_file._reset_after_fork()
 
 
 if mini_conf().get('dev', 'log_file', fallback=''):
@@ -250,6 +487,8 @@ class MyLogger:
     _user_names_cache = (None, ())
     _log_queue = queue.SimpleQueue()
     _printer_started = False
+    _printer_lock = threading.Lock()
+    _owner_pid = os.getpid()
 
     @property
     def level(self):
@@ -259,33 +498,40 @@ class MyLogger:
 
     @staticmethod
     def log_printer_thread_start():
-        if MyLogger._printer_started:
-            return
-        MyLogger._printer_started = True
+        # 加锁防并发调用起双打印线程（两条线程抢同一队列会让
+        # 日志顺序/行缓冲全乱）。
+        with MyLogger._printer_lock:
+            if MyLogger._printer_started:
+                return
+            MyLogger._printer_started = True
 
-        def printer():
-            while True:
-                _str, end = MyLogger._log_queue.get()
-                try:
-                    print(_str, end=end)
-                except Exception:
-                    pass  # 打印失败丢一条，不能让线程死掉积压队列
+            def printer():
+                while True:
+                    try:
+                        _str, end = MyLogger._log_queue.get()
+                        print(_str, end=end)
+                    except Exception:
+                        pass  # 打印失败丢一条，不能让线程死掉积压队列
 
-        threading.Thread(target=printer, daemon=True).start()
+            threading.Thread(target=printer, daemon=True).start()
 
     @staticmethod
     def _restart_after_fork():
-        # fork 子进程里打印线程不存在、队列锁状态未知：换新队列并
-        # 重启线程，否则日志无界积压。Stdout 的锁/行缓冲同理重置。
+        # 只在 fork 子进程里真正重启：父进程误调（或测试直调）
+        # 不能多起一个打印线程、换掉正在用的队列。
+        if os.getpid() == MyLogger._owner_pid:
+            return
+        MyLogger._owner_pid = os.getpid()
+        # 子进程里打印线程不存在、队列/锁状态未知：换新队列与锁
+        # 并重启线程，否则日志无界积压。Stdout 同理重置（含
+        # 日志文件对象，见 RotatingLogFile._reset_after_fork）。
         MyLogger._log_queue = queue.SimpleQueue()
+        MyLogger._printer_lock = threading.Lock()
         MyLogger._printer_started = False
         MyLogger.log_printer_thread_start()
         stdout = sys.stdout
         if isinstance(stdout, Stdout):
-            stdout._lock = threading.Lock()
-            stdout._buffers = {}
-            if stdout.log_file:
-                stdout.log_file.lock = threading.Lock()
+            stdout._reset_after_fork()
 
     @staticmethod
     def mix_host_gen(netloc):

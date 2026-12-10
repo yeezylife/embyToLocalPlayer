@@ -544,24 +544,39 @@ class FourthReviewRegressionTest(unittest.TestCase):
 
     # -- M1: huge numbers downstream ---------------------------------------
     def test_huge_episode_number_does_not_crash_playlist(self):
-        huge = 10 ** 5000
+        # Int on one side, decimal string on the other: the title/intro
+        # lookup must still agree, not merely avoid crashing.  A
+        # 5000-digit magnitude rides along for the digit-limit paths.
+        huge = 10 ** 30
         items = [
             item('e1', 1, huge, '/m/Show - 1080p.mkv',
                  [source('src-e1a', '/m/Show - 1080p.mkv')]),
-            item('e2', 1, 2, None, []),  # eps_error summary path
+            item('e2', 1, str(huge + 1), None, []),  # eps_error path
+            item('e3', 1, 10 ** 5000, '/m/Show - 720p.mkv',
+                 [source('src-e3', '/m/Show - 720p.mkv')]),
         ]
         items[1]['MediaSources'] = [source('src-e2', '/m/Show S01E02.mkv')]
-        items[1]['IndexNumber'] = huge + 1
-        data = make_data(item_id='e1', media_source_id='src-e1a',
-                         episodes_info=[{
-                             'SeasonId': 'season', 'SeriesName': 'Show',
-                             'ParentIndexNumber': 1, 'IndexNumber': huge,
-                             'Name': 'Huge',
-                             'Chapters': [{'MarkerType': 'IntroStart',
-                                           'StartPositionTicks': 5 * 10 ** 7}],
-                         }])
+        data = make_data(
+            item_id='e2', media_source_id='src-e2',
+            basename='Show S01E02.mkv', media_title='PLAYING',
+            file_path='/m/Show S01E02.mkv',
+            episodes_info=[
+                {'SeasonId': 'season', 'SeriesName': 'Show',
+                 'ParentIndexNumber': 1, 'IndexNumber': str(huge),
+                 'Name': 'Huge',
+                 'Chapters': [{'MarkerType': 'IntroStart',
+                               'StartPositionTicks': 5 * 10 ** 7},
+                              {'MarkerType': 'IntroEnd',
+                               'StartPositionTicks': 9 * 10 ** 7}]},
+                {'SeasonId': 'season', 'SeriesName': 'Show',
+                 'ParentIndexNumber': '01', 'IndexNumber': huge + 1,
+                 'Name': 'Huger', 'Chapters': []},
+            ])
         episodes, _, _ = run_list_episodes(items, data)
-        self.assertEqual(self.item_ids(episodes), ['e1', 'e2'])
+        self.assertEqual(self.item_ids(episodes), ['e1', 'e2', 'e3'])
+        self.assertIn('Huge', episodes[0]['media_title'])
+        self.assertEqual(episodes[0]['intro_start'], 5)
+        self.assertEqual(episodes[0]['intro_end'], 9)
 
     def test_title_map_key_normalization_and_special_skip(self):
         items = [
@@ -570,10 +585,10 @@ class FourthReviewRegressionTest(unittest.TestCase):
             item('e2', 1, 2, '/m/Show S01E02.mkv',
                  [source('src-e2', '/m/Show S01E02.mkv')]),
         ]
-        data = make_data(item_id='e2', media_source_id='src-e2',
-                         basename='Show S01E02.mkv',
-                         media_title='Show S01E02.mkv',
-                         file_path='/m/Show S01E02.mkv',
+        data = make_data(item_id='e1', media_source_id='src-e1a',
+                         basename='Show S01E01.mkv',
+                         media_title='Show S01E01.mkv',
+                         file_path='/m/Show S01E01.mkv',
                          episodes_info=[
             {'SeasonId': 'season', 'SeriesName': 'Show',
              'ParentIndexNumber': '01', 'IndexNumber': '01',
@@ -588,7 +603,14 @@ class FourthReviewRegressionTest(unittest.TestCase):
                            'StartPositionTicks': 'bad'}]},
         ])
         episodes, _, _ = run_list_episodes(items, data)
-        self.assertIn('First', episodes[0]['media_title'])
+        # e1 is playing (title forced); e2 shows the float-index entry.
+        self.assertIn('Second', episodes[1]['media_title'])
+        # The lone special's title must not leak into either numbered
+        # episode, and bad chapter ticks yield no intro anywhere.
+        self.assertNotIn('Special', episodes[0]['media_title'])
+        self.assertNotIn('Special', episodes[1]['media_title'])
+        self.assertIsNone(episodes[0]['intro_start'])
+        self.assertIsNone(episodes[1]['intro_start'])
 
     # -- M2: dedup scope and id types ---------------------------------------
     def test_cross_episode_same_source_id_keeps_both_episodes(self):
@@ -600,10 +622,17 @@ class FourthReviewRegressionTest(unittest.TestCase):
         ]
         data = make_data(item_id='e2', media_source_id='shared',
                          basename='Show S01E02 - 1080p.mkv',
-                         media_title='Show S01E02 - 1080p.mkv',
-                         file_path='/m/Show S01E02 - 1080p.mkv')
+                         media_title='PLAYING TITLE',
+                         file_path='/m/Show S01E02 - 1080p.mkv',
+                         start_sec=99)
         episodes, _, _ = run_list_episodes(items, data)
         self.assertEqual(self.item_ids(episodes), ['e1', 'e2'])
+        # Only the playing episode inherits start_sec and the playing
+        # title; the other episode sharing the source id must not.
+        self.assertIsNone(episodes[0]['start_sec'])
+        self.assertNotEqual(episodes[0]['media_title'], 'PLAYING TITLE')
+        self.assertEqual(episodes[1]['start_sec'], 99)
+        self.assertEqual(episodes[1]['media_title'], 'PLAYING TITLE')
 
     def test_alternate_item_id_does_not_kill_later_idless_default(self):
         items = [
@@ -671,7 +700,14 @@ class FourthReviewRegressionTest(unittest.TestCase):
             [bad_sources, dict_sources, e1, e2], make_data(item_id='e1'))
         self.assertEqual(self.item_ids(episodes), ['e1', 'e2'])
         self.assertEqual(episodes[0]['size'], 0)
-        self.assertGreater(episodes[0]['total_sec'], 0)
+        # None ticks fall back to exactly the 24h placeholder...
+        self.assertEqual(episodes[0]['total_sec'], 3600 * 24)
+        # ...while string ticks really convert (3600s, not the
+        # placeholder), and the pathless/non-string-Name episode
+        # falls back to the item Name as its basename.
+        self.assertEqual(episodes[1]['total_sec'], 3600)
+        self.assertEqual(episodes[1]['file_path'], '')
+        self.assertEqual(episodes[1]['basename'], 'Episode')
 
     # -- M4: identity, not basename ------------------------------------------
     def test_pathless_alternate_keeps_start_sec_and_title(self):
@@ -751,10 +787,11 @@ class FourthReviewRegressionTest(unittest.TestCase):
 
     def test_http_source_path_query_not_in_container(self):
         items = [
+            # No Container field: only query stripping can produce
+            # the .mkv container here.
             item('e1', 1, 1, 'http://cdn/Show S01E01.mkv?token=secret', [
                 source('src-e1a',
-                       'http://cdn/Show S01E01.mkv?token=secret',
-                       container='mkv'),
+                       'http://cdn/Show S01E01.mkv?token=secret'),
             ]),
             item('e2', 1, 2, '/m/Show S01E02.mkv',
                  [source('src-e2', '/m/Show S01E02.mkv')]),
@@ -766,6 +803,301 @@ class FourthReviewRegressionTest(unittest.TestCase):
         episodes, _, _ = run_list_episodes(items, data)
         self.assertIn('/original.mkv?', episodes[0]['stream_url'])
         self.assertNotIn('secret', episodes[0]['stream_url'])
+
+
+class FifthReviewRegressionTest(unittest.TestCase):
+    """Cases from the fifth review of eb68cb1."""
+
+    @staticmethod
+    def item_ids(episodes):
+        return [ep['item_id'] for ep in episodes]
+
+    @staticmethod
+    def source_ids(episodes):
+        return [ep['media_source_id'] for ep in episodes]
+
+    def _playing_720_data(self, **overrides):
+        data = make_data(item_id='e1b', media_source_id='src-e1b',
+                         basename='Show S01E01 - 720p.mkv',
+                         media_title='Show S01E01 - 720p.mkv',
+                         file_path='/m/Show S01E01 - 720p.mkv',
+                         start_sec=123)
+        data.update(overrides)
+        return data
+
+    # -- M4: identity namespaces and scope ----------------------------------
+    def test_alternate_item_id_colliding_with_default_source_id(self):
+        # The alternate has no source Id; its ItemId equals the
+        # default source's real Id.  Different identity namespaces:
+        # the playing alternate must not be deduped away.
+        items = [
+            item('e1', 1, 1, '/m/Show S01E01 - 1080p.mkv', [
+                source('shared-id', '/m/Show S01E01 - 1080p.mkv'),
+                source(None, '/m/Show S01E01 - 720p.mkv',
+                       item_id='shared-id'),
+            ]),
+            item('e2', 1, 2, '/m/Show S01E02 - 1080p.mkv',
+                 [source('src-e2', '/m/Show S01E02 - 1080p.mkv')]),
+        ]
+        data = self._playing_720_data(item_id='shared-id',
+                                      media_source_id='shared-id')
+        episodes, _, _ = run_list_episodes(items, data)
+        self.assertEqual(self.source_ids(episodes), ['shared-id', 'src-e2'])
+        self.assertEqual(episodes[0]['basename'],
+                         'Show S01E01 - 720p.mkv')
+        self.assertEqual(episodes[0]['start_sec'], 123)
+        self.assertIsNone(episodes[1]['start_sec'])
+
+    def test_two_idless_specials_sharing_source_id_both_kept(self):
+        items = [
+            item('e1', 1, 1, '/m/Show S01E01.mkv',
+                 [source('src-e1', '/m/Show S01E01.mkv')]),
+            item('', None, None, '/m/Special A.mkv',
+                 [source('shared', '/m/Special A.mkv')], name='Special A'),
+            item('', None, None, '/m/Special B.mkv',
+                 [source('shared', '/m/Special B.mkv')], name='Special B'),
+        ]
+        data = make_data(item_id='e1', media_source_id='src-e1',
+                         basename='Show S01E01.mkv',
+                         media_title='Show S01E01.mkv',
+                         file_path='/m/Show S01E01.mkv')
+        episodes, _, _ = run_list_episodes(items, data)
+        self.assertEqual([ep['basename'] for ep in episodes],
+                         ['Show S01E01.mkv', 'Special A.mkv',
+                          'Special B.mkv'])
+
+    def test_default_source_item_id_fallback_when_path_translated(self):
+        # Default source without Id but with ItemId: the same fallback
+        # chain alternates get, so it is found by that identity even
+        # when the playing path was translated.
+        items = [
+            item('', 1, 1, '/m/Show S01E01 - 1080p.mkv', [
+                source(None, '/m/Show S01E01 - 1080p.mkv', item_id='e1x'),
+                source('src-e1b', '/m/Show S01E01 - 720p.mkv',
+                       item_id='e1b'),
+            ]),
+            item('e2', 1, 2, '/m/Show S01E02 - 1080p.mkv', [
+                source('src-e2a', '/m/Show S01E02 - 1080p.mkv'),
+                source('src-e2b', '/m/Show S01E02 - 720p.mkv',
+                       item_id='e2b'),
+            ]),
+        ]
+        data = make_data(item_id='e1x', media_source_id='e1x',
+                         file_path='/converted/renamed.mkv',
+                         start_sec=42)
+        episodes, _, _ = run_list_episodes(
+            items, data, _Configs(version_prefer=['720']))
+        self.assertEqual(self.source_ids(episodes), ['e1x', 'src-e2b'])
+        self.assertEqual(episodes[0]['item_id'], 'e1x')
+        self.assertEqual(episodes[0]['start_sec'], 42)
+
+    def test_shared_source_id_ambiguous_inherits_nothing(self):
+        items = [
+            item('e1', 1, 1, '/m/Show S01E01.mkv',
+                 [source('shared', '/m/Show S01E01.mkv')]),
+            item('e2', 1, 2, '/m/Show S01E02.mkv',
+                 [source('shared', '/m/Show S01E02.mkv')]),
+        ]
+        data = make_data(item_id='other', media_source_id='shared',
+                         file_path='/converted/renamed.mkv',
+                         media_title='PLAYING', start_sec=99)
+        episodes, _, _ = run_list_episodes(items, data)
+        self.assertEqual([ep['start_sec'] for ep in episodes],
+                         [None, None])
+        self.assertNotIn('PLAYING',
+                         [ep['media_title'] for ep in episodes])
+
+    # -- M3: wire id preserved, comparison canonical -------------------------
+    def test_zero_padded_source_id_wire_form_preserved(self):
+        items = [
+            item('e1', 1, 1, '/m/Show S01E01 - 1080p.mkv', [
+                source('0111', '/m/Show S01E01 - 1080p.mkv'),
+                source('0222', '/m/Show S01E01 - 720p.mkv', item_id='e1b'),
+            ]),
+            item('e2', 1, 2, '/m/Show S01E02 - 1080p.mkv',
+                 [source('0333', '/m/Show S01E02 - 1080p.mkv')]),
+        ]
+        data = self._playing_720_data(media_source_id='222',
+                                      file_path='/converted/x.mkv')
+        episodes, _, _ = run_list_episodes(items, data)
+        self.assertEqual(self.source_ids(episodes), ['0222', '0333'])
+        self.assertIn('MediaSourceId=0222', episodes[0]['stream_url'])
+        self.assertEqual(episodes[0]['start_sec'], 123)
+
+    def test_huge_int_id_wire_form_is_decimal(self):
+        huge = 10 ** 30
+        items = [
+            item(huge, 1, 1, '/m/Show S01E01.mkv',
+                 [source(huge + 1, '/m/Show S01E01.mkv')]),
+            item('e2', 1, 2, '/m/Show S01E02.mkv',
+                 [source('src-e2', '/m/Show S01E02.mkv')]),
+        ]
+        data = make_data(item_id=str(huge),
+                         media_source_id=str(huge + 1),
+                         basename='Show S01E01.mkv',
+                         media_title='Show S01E01.mkv',
+                         file_path='/m/Show S01E01.mkv', start_sec=7)
+        episodes, _, _ = run_list_episodes(items, data)
+        self.assertEqual(episodes[0]['item_id'], str(huge))
+        self.assertIn(f'/videos/{huge}/', episodes[0]['stream_url'])
+        self.assertIn(f'MediaSourceId={huge + 1}',
+                      episodes[0]['stream_url'])
+        self.assertNotIn('big:', episodes[0]['stream_url'])
+        self.assertEqual(episodes[0]['start_sec'], 7)
+
+    # -- M5: strm sync must not clobber remote alternates --------------------
+    def _strm_remote_items(self):
+        # Names carry no episode marker, so no template heuristic can
+        # mask whether prefer sees the constructed 720p path.
+        return [
+            item('e1', 1, 1, '/m/Apple - 1080p.strm', [
+                source('src-e1a', '/m/Apple - 1080p.strm',
+                       name='Apple - 1080p'),
+                source('src-e1b', 'http://remote/e1b.mkv',
+                       name='Banana - 720p', item_id='e1b',
+                       remote=True),
+            ]),
+            item('e2', 1, 2, '/m/Cat - 1080p.strm', [
+                source('src-e2a', '/m/Cat - 1080p.strm',
+                       name='Cat - 1080p'),
+                source('src-e2b', 'http://remote/e2b.mkv',
+                       name='Dog - 720p', item_id='e2b',
+                       remote=True),
+            ]),
+        ]
+
+    def test_strm_remote_alternate_selectable_by_prefer(self):
+        data = make_data(is_strm=True,
+                         basename='Apple - 1080p.strm',
+                         media_title='Apple - 1080p.strm',
+                         file_path='/m/Apple - 1080p.strm')
+        episodes, _, _ = run_list_episodes(
+            self._strm_remote_items(), data,
+            _Configs(version_prefer=['720']))
+        self.assertEqual(self.source_ids(episodes),
+                         ['src-e1a', 'src-e2b'])
+        self.assertEqual(episodes[1]['file_path'], '/m/Dog - 720p.strm')
+
+    def test_strm_playing_remote_alternate_collapses(self):
+        data = self._playing_720_data(
+            is_strm=True, basename='Banana - 720p.strm',
+            media_title='Banana - 720p.strm',
+            file_path='/m/Banana - 720p.strm')
+        episodes, _, _ = run_list_episodes(
+            self._strm_remote_items(), data,
+            _Configs(version_prefer=['720']))
+        self.assertEqual(self.source_ids(episodes),
+                         ['src-e1b', 'src-e2b'])
+
+    # -- M6 / low: malformed numbers, bool strings, container ----------------
+    def test_malformed_season_number_does_not_crash(self):
+        items = [
+            item('e1', 1, 1, '/m/Show S01E01.mkv',
+                 [source('src-e1', '/m/Show S01E01.mkv')]),
+            item('bad', [10 ** 5000], {'x': 1}, '/m/Bad.mkv',
+                 [source('src-bad', '/m/Bad.mkv')], name='Bad'),
+            item('e2', 1, 2, '/m/Show S01E02.mkv',
+                 [source('src-e2', '/m/Show S01E02.mkv')]),
+        ]
+        data = make_data(item_id='e1', media_source_id='src-e1',
+                         basename='Show S01E01.mkv',
+                         media_title='Show S01E01.mkv',
+                         file_path='/m/Show S01E01.mkv')
+        episodes, _, _ = run_list_episodes(items, data)
+        self.assertEqual(self.item_ids(episodes), ['e1', 'bad', 'e2'])
+
+    def test_is_remote_string_false_stays_local_in_mount_mode(self):
+        items = [
+            item('e1', 1, 1, '/m/Show S01E01.mkv', [
+                dict(source('src-e1', '/m/Show S01E01.mkv'),
+                     IsRemote='false'),
+            ]),
+            item('e2', 1, 2, '/m/Show S01E02.mkv', [
+                dict(source('src-e2', 'http://remote/e2.mkv'),
+                     IsRemote='true'),
+            ]),
+        ]
+        data = make_data(item_id='e1', media_source_id='src-e1',
+                         basename='Show S01E01.mkv',
+                         media_title='Show S01E01.mkv',
+                         file_path='/m/Show S01E01.mkv',
+                         mount_disk_mode=True)
+        with mock.patch.object(data_parser, 'translate_path_by_ini',
+                               side_effect=lambda p: f'/local{p}'):
+            episodes, _, _ = run_list_episodes(items, data)
+        self.assertEqual(episodes[0]['media_path'],
+                         '/local/m/Show S01E01.mkv')
+        self.assertEqual(episodes[1]['media_path'],
+                         episodes[1]['stream_url'])
+
+    def test_source_container_beats_constructed_path_extension(self):
+        items = [
+            item('e1', 1, 1, '/m/Show S01E01 - 1080p.mkv', [
+                source('src-e1a', '/m/Show S01E01 - 1080p.mkv',
+                       name='Show S01E01 - 1080p', container='mkv'),
+                source('src-e1b', '/m/Show S01E01 - 720p.mkv',
+                       name='Show S01E01 - 720p', item_id='e1b',
+                       container='mp4'),
+            ]),
+            item('e2', 1, 2, '/m/Show S01E02 - 1080p.mkv',
+                 [source('src-e2', '/m/Show S01E02 - 1080p.mkv')]),
+        ]
+        episodes, _, _ = run_list_episodes(
+            items, self._playing_720_data())
+        self.assertIn('/original.mp4?', episodes[0]['stream_url'])
+
+    # -- lone special keeps pretty title / intro ------------------------------
+    def test_lone_special_keeps_title_and_intro(self):
+        items = [
+            item('e1', 1, 1, '/m/Show S01E01.mkv',
+                 [source('src-e1', '/m/Show S01E01.mkv')]),
+            item('sp', None, None, '/m/Special.mkv',
+                 [source('src-sp', '/m/Special.mkv')], name='Special'),
+        ]
+        data = make_data(
+            item_id='e1', media_source_id='src-e1',
+            basename='Show S01E01.mkv', media_title='Show S01E01.mkv',
+            file_path='/m/Show S01E01.mkv',
+            episodes_info=[
+                {'SeasonId': 'season', 'SeriesName': 'Show',
+                 'ParentIndexNumber': 1, 'IndexNumber': 1,
+                 'Name': 'First', 'Chapters': []},
+                {'SeasonId': 'season', 'SeriesName': 'Show',
+                 'ParentIndexNumber': None, 'IndexNumber': None,
+                 'Name': 'Beach Episode',
+                 'Chapters': [{'MarkerType': 'IntroStart',
+                               'StartPositionTicks': 3 * 10 ** 7},
+                              {'MarkerType': 'IntroEnd',
+                               'StartPositionTicks': 8 * 10 ** 7}]},
+            ])
+        episodes, _, _ = run_list_episodes(items, data)
+        self.assertIn('Beach Episode', episodes[1]['media_title'])
+        self.assertEqual(episodes[1]['intro_start'], 3)
+        self.assertEqual(episodes[1]['intro_end'], 8)
+
+    def test_two_specials_do_not_share_title(self):
+        items = [
+            item('e1', 1, 1, '/m/Show S01E01.mkv',
+                 [source('src-e1', '/m/Show S01E01.mkv')]),
+            item('sp1', None, None, '/m/Special A.mkv',
+                 [source('src-sp1', '/m/Special A.mkv')],
+                 name='Special A'),
+            item('sp2', None, None, '/m/Special B.mkv',
+                 [source('src-sp2', '/m/Special B.mkv')],
+                 name='Special B'),
+        ]
+        data = make_data(
+            item_id='e1', media_source_id='src-e1',
+            basename='Show S01E01.mkv', media_title='Show S01E01.mkv',
+            file_path='/m/Show S01E01.mkv',
+            episodes_info=[
+                {'SeasonId': 'season', 'SeriesName': 'Show',
+                 'ParentIndexNumber': None, 'IndexNumber': None,
+                 'Name': 'Beach Episode', 'Chapters': []},
+            ])
+        episodes, _, _ = run_list_episodes(items, data)
+        self.assertNotIn('Beach Episode', episodes[1]['media_title'])
+        self.assertNotIn('Beach Episode', episodes[2]['media_title'])
 
 
 if __name__ == '__main__':

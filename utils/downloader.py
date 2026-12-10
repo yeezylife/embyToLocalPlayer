@@ -5,7 +5,7 @@ import time
 import typing
 import urllib.parse
 
-from utils.configs import configs, MyLogger
+from utils.configs import configs, MyLogger, mask_sensitive_text
 from utils.emby_api_thin import EmbyApiThin, LocalTalk
 from utils.net_tools import requests_urllib, tg_notify
 from utils.tools import (load_json_file, dump_json_file, scan_cache_dir, safe_deleter, version_prefer_emby,
@@ -118,7 +118,8 @@ class Downloader:
         resp = requests_urllib(self.url, http_proxy=configs.dl_proxy, res_only=True, method='HEAD', timeout=10)
         length = resp.getheader('Content-Length')
         if not length:
-            print(resp.headers)
+            # 响应头可含 Set-Cookie 等凭据，打印前打码。
+            print(mask_sensitive_text(resp.headers))
         self.size = int(length)
         return self.size
 

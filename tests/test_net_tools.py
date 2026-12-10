@@ -1231,26 +1231,34 @@ class FourthReviewNetTest(_NetToolsServerBase):
         self.assertEqual(_Handler.hits['/loop-a'], 1)
 
     def test_transport_failure_backs_off_both_paths(self):
+        # 两次失败：退避递增 0.1 -> 0.2，两条路径一致（只验首次
+        # 退避测不出 attempt 计数接线错误）。
         born = time.monotonic()
         takes = [(_FakeConn(error=ConnectionRefusedError('refused')),
-                  False, born), (_FakeConn(), False, born)]
+                  False, born),
+                 (_FakeConn(error=ConnectionRefusedError('refused')),
+                  False, born),
+                 (_FakeConn(), False, born)]
         with mock.patch.object(net_tools, '_take_http_connection',
                                side_effect=takes), \
                 mock.patch.object(net_tools.time, 'sleep') as sleep:
             net_tools._pooled_request('http://example.com/x', 'GET',
-                                      None, {}, timeout=1, retry=2)
-        sleep.assert_called_once_with(0.1)
+                                      None, {}, timeout=5, retry=3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list],
+                         [0.1, 0.2])
         opener = mock.Mock()
         opener.open.side_effect = [
+            urllib.error.URLError(ConnectionRefusedError('refused')),
             urllib.error.URLError(ConnectionRefusedError('refused')),
             mock.Mock()]
         with mock.patch.object(net_tools, '_build_http_opener',
                                return_value=opener), \
                 mock.patch.object(net_tools.time, 'sleep') as sleep:
             net_tools._urllib_request('http://example.com/x', 'GET', None,
-                                      {}, 1, net_tools._RetryBudget(2, 1),
+                                      {}, 5, net_tools._RetryBudget(3, 5),
                                       True, '')
-        sleep.assert_called_once_with(0.1)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list],
+                         [0.1, 0.2])
 
     def test_take_connection_closes_expired_before_alive(self):
         net_tools.close_http_pool()
@@ -1390,18 +1398,34 @@ class FourthReviewNetTest(_NetToolsServerBase):
         self.assertEqual(headers['Authorization'], expected)
 
     def test_password_not_in_log_output(self):
-        import queue as queue_module
+        # 假队列的 get 阻塞到测试结束：打印线程即使切到假队列也
+        # 抢不走记录（旧测试换真 SimpleQueue 与打印线程竞态）。
         from utils.configs import MyLogger
+        release = threading.Event()
+        recorded = []
+
+        class _BlockingQueue:
+            def put(self, item):
+                recorded.append(item)
+
+            def get(self):
+                release.wait(5)
+                return '', ''
+
         old_queue = MyLogger._log_queue
-        MyLogger._log_queue = queue_module.SimpleQueue()
+        MyLogger._log_queue = _BlockingQueue()
         try:
             net_tools.logger.error(
                 'urllib http://plex:32400/:/timeline'
-                '?X-Plex-Token=plextoken failed')
-            text, _ = MyLogger._log_queue.get(timeout=1)
+                '?X-Plex-Token=plextoken')
         finally:
             MyLogger._log_queue = old_queue
-        self.assertNotIn('plextoken', text)
+            release.set()
+        # 其他线程的日志也可能落进假队列：只断言目标行存在且
+        # 所有记录都不含 token。
+        self.assertTrue(any('timeline' in text for text, _ in recorded))
+        for text, _ in recorded:
+            self.assertNotIn('plextoken', text)
 
     def test_proxy_bypass_embedded_ipv4_forms(self):
         for url in ('http://[64:ff9b::192.168.1.1]/x',      # NAT64
@@ -1438,7 +1462,10 @@ class FourthReviewNetTest(_NetToolsServerBase):
 
     def test_ssl_context_follows_config(self):
         import ssl as ssl_module
+        # 模块全局 ssl_context 是导入时快照、热更新后过期，已删除。
+        self.assertFalse(hasattr(net_tools, 'ssl_context'))
         old_raw = net_tools.configs.raw
+        net_tools._ssl_context_cache = (None, None)
         try:
             raw = ConfigParser()
             raw.read_dict({'dev': {'skip_certificate_verify': 'yes'}})
@@ -1452,9 +1479,217 @@ class FourthReviewNetTest(_NetToolsServerBase):
             raw.read_dict({'dev': {'skip_certificate_verify': 'no'}})
             net_tools.configs.raw = raw
             self.assertIsNone(net_tools._get_ssl_context())
+            # 切回 yes 必须重建而非命中旧缓存对象。
+            raw = ConfigParser()
+            raw.read_dict({'dev': {'skip_certificate_verify': 'yes'}})
+            net_tools.configs.raw = raw
+            rebuilt = net_tools._get_ssl_context()
+            self.assertIsNot(rebuilt, context)
+            self.assertFalse(rebuilt.check_hostname)
         finally:
             net_tools.configs.raw = old_raw
             net_tools._ssl_context_cache = (None, None)
+
+
+class FifthReviewNetTest(_NetToolsServerBase):
+    """第五轮审查修复的回归测试（旧代码上应失败）。"""
+
+    def test_credential_header_adjacent_variants(self):
+        variants = {
+            'Authorisation': 'a', 'X-Authorisation': 'b',
+            'Authorization2': 'c', 'X-Authorization2': 'd',
+            'X-Pass': 'e', 'X-Passcode': 'f', 'X-Sig': 'g',
+            'DPoP': 'h', 'X-Custom': 'keep', 'X-Turkey': 'dinner',
+            'X-Hockey': 'game', 'X-Author': 'someone',
+            'X-Monkey': 'banana', 'X-Keyboard': 'qwerty'}
+        result = net_tools.requests_urllib(
+            f'{self.base}/redirect-cross-host', headers=variants,
+            get_json=True)
+        received = result['headers']
+        keep = ('X-Custom', 'X-Turkey', 'X-Hockey', 'X-Author',
+                'X-Monkey', 'X-Keyboard')
+        for name in variants:
+            if name in keep:
+                self.assertIn(name.lower(), received, name)
+            else:
+                self.assertNotIn(name.lower(), received, name)
+
+    def test_proxy_bypass_siit_embedded_ipv4(self):
+        self.assertTrue(net_tools._is_bypass_host(
+            'http://[::ffff:0:192.168.1.1]/x'))
+        self.assertFalse(net_tools._is_bypass_host(
+            'http://[::ffff:0:8.8.8.8]/x'))
+
+    def test_redirect_handler_reuse_resets_per_request(self):
+        handler = net_tools.FollowHTTPRedirectHandler()
+        opener = net_tools._build_http_opener('', handler)
+        for _ in range(net_tools._MAX_REDIRECTS + 2):
+            response = opener.open(f'{self.base}/redirect', timeout=5)
+            try:
+                result = json.loads(response.read().decode())
+            finally:
+                response.close()
+            self.assertEqual(result['path'], '/json')
+
+    def test_fallback_wiring_carries_redirect_count(self):
+        # requests_urllib 接线：池化已跟随 MAX 跳后回退，urllib
+        # 下一跳即超限（redirects=e.redirects 漏写时这里会循环
+        # 11 次而不是 1 次）。
+        pending = net_tools._NotPoolable(
+            f'{self.base}/loop-a', 'GET', None, {},
+            redirects=net_tools._MAX_REDIRECTS)
+        with mock.patch.object(net_tools, '_pooled_request',
+                               side_effect=pending):
+            with self.assertRaises(ConnectionError):
+                net_tools.requests_urllib(f'{self.base}/missing',
+                                          get_json=True, retry=1)
+        self.assertEqual(_Handler.hits['/loop-a'], 1)
+
+    def _rst_server(self, response):
+        """原始 socket 服务端：发 response 后延迟 RST 关闭。"""
+        import struct
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(5)
+        hits = []
+
+        def serve():
+            try:
+                while True:
+                    conn, _ = listener.accept()
+                    hits.append(1)
+                    conn.settimeout(2)
+                    try:
+                        conn.recv(65536)
+                    except OSError:
+                        pass
+                    conn.sendall(response)
+                    time.sleep(0.3)  # 让客户端先读到头与 partial
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                    struct.pack('ii', 1, 0))
+                    conn.close()
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(listener.close)
+        return f'http://127.0.0.1:{listener.getsockname()[1]}', hits
+
+    def test_chunked_rst_truncation_semantics(self):
+        # 404 chunked 中途 RST：带状态码 HTTPError、不整请求重试。
+        base, hits = self._rst_server(
+            b'HTTP/1.1 404 Not Found\r\n'
+            b'Transfer-Encoding: chunked\r\n\r\n'
+            b'5\r\nhello\r\n5\r\nhel')
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            net_tools._pooled_request(base + '/x', 'GET', None, {},
+                                      timeout=5, retry=3)
+        self.assertEqual(raised.exception.code, 404)
+        self.assertIn(b'hello', raised.exception.read())
+        raised.exception.close()
+        self.assertEqual(len(hits), 1)
+        # 302 chunked 中途 RST：照常跟随重定向。
+        base, hits = self._rst_server(
+            b'HTTP/1.1 302 Found\r\n'
+            + f'Location: {self.base}/final\r\n'.encode()
+            + b'Transfer-Encoding: chunked\r\n\r\n'
+            b'5\r\nhello\r\n5\r\nhel')
+        data = net_tools._pooled_request(base + '/x', 'GET', None, {},
+                                         timeout=5, retry=1)
+        self.assertIn(b'/final', data)
+        # 200 不需要 body + CL 截断 RST + POST：请求已成功不抛错。
+        net_tools.close_http_pool()  # 清掉 302 目标回池的连接
+        base, hits = self._rst_server(
+            b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n'
+            b'0123456789')
+        net_tools._pooled_request(base + '/x', 'POST', b'{}', {},
+                                  timeout=5, retry=1, need_body=False)
+        self.assertEqual(net_tools._http_pool, {})
+
+    def test_rst_mock_truncation_branches(self):
+        class _RstReply(_FakeReply):
+            def read(self, amt=None):
+                raise ConnectionResetError('rst')
+
+        conn = _FakeConn(reply=_RstReply(status=503, body=b''))
+        conn.reply.length = None
+        with mock.patch.object(net_tools, '_take_http_connection',
+                               return_value=(conn, False,
+                                             time.monotonic())):
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                net_tools._pooled_request('http://example.com/x', 'GET',
+                                          None, {}, timeout=1, retry=1)
+        self.assertEqual(raised.exception.code, 503)
+        raised.exception.close()
+
+    def test_overread_delayed_arrival_rejected_on_borrow(self):
+        left, right = socket.socketpair()
+        try:
+            conn = _FakeConn()
+            conn.sock = left
+            key = ('http', 'a.example', 80)
+            now = time.monotonic()
+            with net_tools._http_pool_lock:
+                net_tools._http_pool[key] = [(conn, now, now)]
+            right.sendall(b'EXTRA')  # 回池后才到达的过读字节
+            sentinel = _FakeConn()
+            with mock.patch.object(net_tools, '_new_http_connection',
+                                   return_value=sentinel):
+                taken, reused, _ = net_tools._take_http_connection(
+                    key, timeout=1)
+            self.assertIs(taken, sentinel)
+            self.assertFalse(reused)
+            self.assertTrue(conn.closed)
+        finally:
+            left.close()
+            right.close()
+
+    def test_overread_check_survives_select_fd_limit(self):
+        # fd >= FD_SETSIZE 时 select 抛 ValueError：poll 路径仍
+        # 能查出未读字节（旧实现吞异常返回 False）。
+        left, right = socket.socketpair()
+        try:
+            conn = _FakeConn()
+            conn.sock = left
+            self.assertFalse(net_tools._connection_has_unread_data(conn))
+            right.sendall(b'EXTRA')
+            with mock.patch.object(net_tools.select, 'select',
+                                   side_effect=ValueError('fd too large')):
+                self.assertTrue(
+                    net_tools._connection_has_unread_data(conn))
+        finally:
+            left.close()
+            right.close()
+
+    def test_update_and_downloader_prints_are_masked(self):
+        import io
+        from contextlib import redirect_stdout
+        from utils import downloader as downloader_module
+        from utils import update as update_module
+        output = io.StringIO()
+        with mock.patch.object(update_module.configs, 'script_proxy',
+                               'user:secretpw@proxy.example:8080'), \
+                mock.patch.object(update_module, 'requests_urllib',
+                                  side_effect=RuntimeError('stop')), \
+                redirect_stdout(output):
+            with self.assertRaises(RuntimeError):
+                update_module.main()
+        self.assertNotIn('secretpw', output.getvalue())
+        # downloader get_size 无 Content-Length 时打印响应头。
+        dl = object.__new__(downloader_module.Downloader)
+        dl.size, dl.url, dl.id = None, 'http://example.com/x', 'x'
+        resp = mock.Mock()
+        resp.getheader.return_value = None
+        resp.headers = {'Set-Cookie': 'id=secretcookie'}
+        output = io.StringIO()
+        with mock.patch.object(downloader_module, 'requests_urllib',
+                               return_value=resp), \
+                redirect_stdout(output):
+            with self.assertRaises(TypeError):
+                dl.get_size()
+        self.assertNotIn('secretcookie', output.getvalue())
 
 
 if __name__ == '__main__':

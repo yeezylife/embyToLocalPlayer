@@ -65,16 +65,22 @@ def _split_ipc_lines(buffer):
     """Split *buffer* into (complete lines, residual, overflow).
 
     Kept for compatibility; the socket threads use _IpcLineBuffer.
-    ``overflow`` means a complete line or the residual exceeded
-    _MAX_IPC_LINE.
+    Semantics match _IpcLineBuffer.feed: lines before the first
+    overlong line are returned, the overlong line and everything after
+    it are discarded (the stream is unusable), and ``overflow`` is set.
+    Previously valid lines after an overlong one were still returned,
+    so a caller dispatching them would act on a desynchronized stream.
     """
     parts = buffer.split(b'\n')
     residual = parts.pop()
-    overflow = len(residual) > _MAX_IPC_LINE or any(
-        len(part) > _MAX_IPC_LINE for part in parts)
-    if overflow:
-        parts = [part for part in parts if len(part) <= _MAX_IPC_LINE]
-    return parts, residual, overflow
+    lines = []
+    for part in parts:
+        if len(part) > _MAX_IPC_LINE:
+            return lines, b'', True
+        lines.append(part)
+    if len(residual) > _MAX_IPC_LINE:
+        return lines, b'', True
+    return lines, residual, False
 
 
 class _QuitGate:
@@ -224,9 +230,32 @@ class WindowsSocket(threading.Thread):
             for offset in range(0, len(payload), 65536):
                 sock.send_bytes(payload[offset:offset + 65536])
         except OSError as ex:
+            # A failed chunk may have partial-written the JSON line, so
+            # the stream is desynchronized exactly as on the Unix path:
+            # close the pipe instead of letting the next command glue
+            # onto the truncated line and every later command wait out
+            # its deadline with quit never firing. Closing should give
+            # the recv thread EOF; claim the quit gate here as well in
+            # case a blocked recv_bytes does not wake on close (the
+            # gate keeps quit_callback exactly-once and stop() wins).
+            self._close_pipe(sock)
+            if self.quit_callback and self._quit_gate.claim_quit():
+                try:
+                    self.quit_callback()
+                except Exception:
+                    log.error("quit_callback failed after pipe send error.",
+                              exc_info=1)
             if len(ex.args) == 1 and ex.args[0] == "handle is closed":
-                raise BrokenPipeError("handle is closed")
-            raise ex
+                raise BrokenPipeError("handle is closed") from ex
+            raise
+
+    def _close_pipe(self, sock):
+        if self.socket is sock:
+            self.socket = None
+        try:
+            sock.close()
+        except OSError:
+            pass # Already closed.
 
     def run(self):
         """Process pipe events. Do not run this directly. Use *start*."""
@@ -252,6 +281,11 @@ class WindowsSocket(threading.Thread):
             if not self._quit_gate.stop_requested:
                 log.error("Pipe connection died.", exc_info=1)
         finally:
+            # Overflow/EOF/death: close our end too. With no
+            # quit_callback nobody else would, and the fd (and a sender
+            # still holding the pipe) would linger on a dead stream.
+            if sock is not None:
+                self._close_pipe(sock)
             if self.quit_callback and self._quit_gate.claim_quit():
                 self.quit_callback()
 
@@ -381,6 +415,17 @@ class UnixSocket(threading.Thread):
             if not self._quit_gate.stop_requested:
                 log.error("Socket connection died.", exc_info=1)
         finally:
+            # Overflow/EOF/death: close our end too. With no
+            # quit_callback nobody else would, and the fd would linger
+            # while senders keep writing into a dead stream.
+            if sock is not None:
+                if self.socket is sock:
+                    self.socket = None
+                self._shutdown(sock)
+                try:
+                    sock.close()
+                except OSError:
+                    pass # Already closed.
             if self.quit_callback and self._quit_gate.claim_quit():
                 self.quit_callback()
 
@@ -696,12 +741,14 @@ class MPV:
 
         Construction time is bounded only conditionally: with
         *start_mpv=False* and no *log_handler* a failed attempt costs at
-        most the pipe/socket connect poll (~5s on Windows) + one 2s
-        command + a 2s cleanup join. *log_handler* adds another 2s
-        command (and its failure cleanup) on top, and *start_mpv=True*
-        adds up to 3 MPVProcess starts at 10s each before IPC even
-        begins; callers budgeting retries (init_player_instance) must
-        include those stages in their attempt budget.
+        most the pipe/socket connect poll (~5s on Windows) + the 2s
+        property-list command + the 2s command-list command + cleanup
+        joins (connection and event handler, 2s each) -- a conservative
+        ~13s when every stage is summed, even though some stages are
+        mutually exclusive in practice. *log_handler* adds another 2s
+        command on top, and *start_mpv=True* adds up to 3 MPVProcess
+        starts at 10s each before IPC even begins; callers budgeting
+        retries (init_player_instance) must include those stages.
         """
         self.properties = {}
         self.event_bindings = {}
@@ -785,9 +832,7 @@ class MPV:
 
             @self.on_event("property-change")
             def event_handler(data):
-                callback = self.property_bindings.get(data.get("id"))
-                if callback is not None:
-                    handler.put_task(callback, data.get("name"), data.get("data"))
+                self._dispatch_property_change(data)
 
             @self.on_event("client-message")
             def client_message_handler(data):
@@ -834,6 +879,40 @@ class MPV:
                 self.quit_callback()
         finally:
             self.terminate(join=False)
+
+    def is_alive(self):
+        """Whether the IPC connection is still usable.
+
+        __init__ re-checks for a peer death before returning, but an
+        EOF landing after that last check still hands back a dead
+        object; callers that retry construction (init_player_instance)
+        use this to reject it and try again instead of treating the
+        first command's BrokenPipeError as a startup failure.
+        """
+        inter = getattr(self, "mpv_inter", None)
+        quit_received = getattr(self, "_quit_received", None)
+        return (inter is not None and not inter._closed.is_set()
+                and not getattr(self, "_terminated", False)
+                and not (quit_received is not None and quit_received.is_set()))
+
+    def _dispatch_property_change(self, data):
+        callback = self.property_bindings.get(data.get("id"))
+        if callback is None:
+            return
+        handler = getattr(self, "event_handler", None)
+        if handler is None:
+            return
+        observer_id = data.get("id")
+        name, value = data.get("name"), data.get("data")
+
+        def deliver():
+            # Re-check at delivery time, not just queue time: an event
+            # queued before unbind (or before a failed bind popped the
+            # binding) must not call a callback nobody owns any more.
+            if self.property_bindings.get(observer_id) is callback:
+                callback(name, value)
+
+        handler.put_task(deliver)
 
     def bind_event(self, name, callback):
         """
@@ -929,12 +1008,29 @@ class MPV:
         self.property_bindings[observer_id] = callback
         try:
             self.command("observe_property", observer_id, name, timeout=timeout)
-        except BaseException:
+        except BaseException as ex:
             # The handler must not outlive a failed bind: it would be
             # called for every later property change with nobody waiting.
             self.property_bindings.pop(observer_id, None)
+            if isinstance(ex, TimeoutError):
+                # The reply timed out but mpv may still register the
+                # observer when it processes the command; without an
+                # unobserve it leaks server-side and streams events
+                # for the rest of the session. IPC commands on one
+                # connection are processed in order, so an unobserve
+                # sent now lands after the observe. Best-effort in the
+                # background: the peer is already unresponsive, and
+                # the caller must not wait another timeout for cleanup.
+                threading.Thread(target=self._best_effort_unobserve,
+                                 args=(observer_id,), daemon=True).start()
             raise
         return observer_id
+
+    def _best_effort_unobserve(self, observer_id):
+        try:
+            self.command("unobserve_property", observer_id, timeout=2)
+        except Exception:
+            pass # Peer gone/silent; nothing more can be done.
 
     def unbind_property_observer(self, observer_id, timeout=2):
         """
@@ -996,6 +1092,14 @@ class MPV:
         def remaining():
             return None if deadline is None else deadline - time.monotonic()
 
+        # Stage caps scale with the total budget: a fixed 2s cap made
+        # wait_for_property(timeout=30) fail at the get/observe stage
+        # whenever a busy mpv answered slower than 2s, and callers
+        # read that TimeoutError as "paused, add anyway" -- the exact
+        # early-add the wait exists to prevent. A third of the budget
+        # per stage still leaves the wait itself the largest share.
+        stage_cap = 2 if timeout is None else max(2.0, timeout / 3)
+
         def stage_timeout(cap):
             wait = remaining()
             if wait is None:
@@ -1003,7 +1107,7 @@ class MPV:
             return max(min(cap, wait - reserve), 0.001)
 
         initial = self.command("get_property", name,
-                               timeout=stage_timeout(2))
+                               timeout=stage_timeout(stage_cap))
         event = threading.Event()
         first_event = True
         def handler(_name=None, data=None):
@@ -1014,7 +1118,7 @@ class MPV:
                     return
             event.set()
         observer_id = self.bind_property_observer(
-            name, handler, timeout=stage_timeout(2))
+            name, handler, timeout=stage_timeout(stage_cap))
         try:
             while not event.is_set():
                 inter = getattr(self, "mpv_inter", None)
@@ -1035,7 +1139,8 @@ class MPV:
             try:
                 self.unbind_property_observer(
                     observer_id,
-                    timeout=2 if wait is None else min(2, max(wait, 0)))
+                    timeout=stage_cap if wait is None
+                    else min(stage_cap, max(wait, 0)))
             except (OSError, MPVError, TimeoutError):
                 pass # Connection already gone; the binding is popped anyway.
 

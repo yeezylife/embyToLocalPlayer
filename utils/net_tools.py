@@ -18,7 +18,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Union
 
-from utils.configs import configs, MyLogger, mask_sensitive_text
+from utils.configs import (configs, MyLogger, is_sensitive_header_name,
+                           mask_sensitive_text)
 
 _ssl_context_cache = (None, None)
 
@@ -28,7 +29,11 @@ def _get_ssl_context():
 
     跳过验证时从 create_default_context 出发只关主机名/证书校验，
     保留默认协议下限与 cipher 策略，不用裸 SSLContext 放宽一切。
+    注意下限 TLSv1.2 是有意硬化：skip 模式下也连不上只支持
+    TLS1.0/1.1 的老服务器（与旧裸 SSLContext 行为不同）。
     正常验证时返回 None，让 http.client/urllib 用各自默认 context。
+    不要把返回值存成模块全局：配置热更新后全局就是过期快照，
+    每次连接现取（有缓存）。
     """
     global _ssl_context_cache
     skip = configs.raw.getboolean('dev', 'skip_certificate_verify',
@@ -44,7 +49,6 @@ def _get_ssl_context():
     return _ssl_context_cache[1]
 
 
-ssl_context = _get_ssl_context()
 bangumi_api_cache = {'cache_time': time.time(), 'bangumi': None}
 sync_third_party_done_ids = {'trakt': [],
                              'bangumi': [],
@@ -67,51 +71,10 @@ _IDEMPOTENT_METHODS = frozenset(('GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS', 'TRA
 _TRANSIENT_STATUSES = frozenset((429, 502, 503, 504))
 # 错误/重定向响应体只保留这么多：够看错误信息，又不让大 body 占内存。
 _ERROR_BODY_MAX = 64 * 1024
-# 请求头中携带凭据的部分，跨主机/降级重定向时必须剥离。名单式枚举
-# 天然会漏项，且头名大小写/分隔符都不敏感：X-AccessToken、
-# X-accesstoken、X-ACCESSTOKEN、X.Access.Token 是同一个头。所以先
-# 归一化（去分隔符、小写）再判断：
-# - 强词干（token/secret/password/apikey/bearer/...）只要出现在
-#   归一化名里就剥离，拼接/复数/带数字后缀（X-Tokens、X-Token2）
-#   一并覆盖；误伤面只是名字里恰好含这些词干的头，安全优先；
-# - 弱词干（auth/key/sign/session）按词段判断：先拆 [-_.] 与
-#   camelCase 边界，词段命中才剥离，Author/Monkey/Keyboard 这类
-#   正常头不误伤（X-Session-Count 含 session 词段会被剥离，属
-#   可接受的安全取舍）；
-# - 归一化名以 key 结尾也剥离（X-PrivateKey、clientkey），
-#   monkey/donkey 等白名单除外。
-_SENSITIVE_HEADERS = frozenset((
-    'authorization', 'proxyauthorization', 'cookie', 'setcookie', 'host'))
-_SENSITIVE_STRONG_STEMS = (
-    'token', 'secret', 'password', 'passwd', 'passphrase', 'credential',
-    'apikey', 'bearer', 'jwt', 'hmac', 'signature', 'cookie', 'otp',
-    'csrf', 'xsrf', 'privatekey', 'session', 'signid', 'keyid')
-# auth 拼接名（X-AUTHID）也要剥，但 author/authority 不是凭据。
-_SENSITIVE_AUTH_RE = re.compile(r'auth(?!or)')
-_SENSITIVE_SEGMENTS = frozenset((
-    'auth', 'authorization', 'key', 'sign', 'session', 'credential',
-    'credentials'))
-_SAFE_HEADER_NAMES = frozenset((
-    'author', 'xauthor', 'monkey', 'xmonkey', 'donkey', 'turkey',
-    'hockey', 'keyboard', 'xkeyboard', 'authority', 'xauthority'))
-_CAMEL_BOUNDARY_RE = re.compile(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])')
-
-
-def _is_sensitive_header(name):
-    name = str(name)
-    normalized = re.sub(r'[^a-z0-9]', '', name.lower())
-    if normalized in _SAFE_HEADER_NAMES:
-        return False
-    if normalized in _SENSITIVE_HEADERS:
-        return True
-    if any(stem in normalized for stem in _SENSITIVE_STRONG_STEMS):
-        return True
-    if _SENSITIVE_AUTH_RE.search(normalized):
-        return True
-    if normalized.endswith('key'):
-        return True
-    segments = re.split(r'[-_.]+', _CAMEL_BOUNDARY_RE.sub('-', name).lower())
-    return any(segment in _SENSITIVE_SEGMENTS for segment in segments)
+# 请求头中携带凭据的部分，跨主机/降级重定向时必须剥离。判断逻辑
+# 与日志打码共用 configs.is_sensitive_header_name（归一化强/弱词干，
+# 见 configs 注释），避免两处名单漂移、一处修了另一处漏。
+_is_sensitive_header = is_sensitive_header_name
 
 
 class _RetryBudget:
@@ -289,10 +252,13 @@ def _parse_inet_aton(host):
 
 _NAT64_NETWORKS = tuple(ipaddress.ip_network(net) for net in (
     '64:ff9b::/96', '64:ff9b:1::/48'))
+# IPv4-translated（SIIT）::ffff:0:a.b.c.d（::ffff:0:0:0/96），
+# 同样路由到内嵌 IPv4。
+_SIIT_NETWORK = ipaddress.ip_network('::ffff:0:0:0/96')
 
 
 def _embedded_ipv4(ip):
-    """IPv6 转换地址内嵌的 IPv4：mapped / 6to4 / Teredo / NAT64。
+    """IPv6 转换地址内嵌的 IPv4：mapped / SIIT / 6to4 / Teredo / NAT64。
 
     这些形式路由到的仍是内嵌的 IPv4 目标，内嵌 LAN 地址若送进
     代理会泄漏内网拓扑且多半连不上，按内嵌地址判 bypass。
@@ -306,6 +272,8 @@ def _embedded_ipv4(ip):
     if ip.teredo is not None:
         return ip.teredo[1]  # (server, client)，目标是 client
     if ip in _NAT64_NETWORKS[0]:  # 64:ff9b::/96，IPv4 在末 32 位
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    if ip in _SIIT_NETWORK:  # ::ffff:0:0:0/96，IPv4 在末 32 位
         return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
     if ip in _NAT64_NETWORKS[1]:
         # 64:ff9b:1::/48（RFC 6052）：IPv4 被 u 字节劈成两半。
@@ -404,10 +372,25 @@ def _connection_has_unread_data(conn):
     except (AttributeError, OSError, ValueError):
         pass
     try:
-        readable, _, _ = select.select([sock], [], [], 0)
-    except (OSError, ValueError, TypeError):
+        fileno = sock.fileno()
+    except (AttributeError, OSError, ValueError):
         return False
-    return bool(readable)
+    if not isinstance(fileno, int) or fileno < 0:
+        return False
+    try:
+        if hasattr(select, 'poll'):
+            # poll 无 FD_SETSIZE 上限：fd >= 1024 时 select 抛
+            # ValueError，旧实现吞掉后检查静默失效、desync 连接
+            # 照样借出。
+            poller = select.poll()
+            poller.register(fileno, select.POLLIN)
+            return bool(poller.poll(0))
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable)
+    except (OSError, ValueError, TypeError):
+        # 检查本身失败（fd 已关等）：保守当作不可复用，宁可新建
+        # 连接也不能借出可能 desync 的。
+        return True
 
 
 def _pool_entry_alive(entry, now):
@@ -748,6 +731,7 @@ class _RedirectState:
     def __init__(self, redirects=0):
         self.redirects = redirects
         self.pending = None  # (url, method, body, headers)
+        self._seen_request = False  # 是否已服务过一条逻辑请求链
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -773,7 +757,21 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_302 = http_error_303 = http_error_307 = http_error_308 \
         = http_error_301
 
+    def _begin_request(self, req):
+        # handler 被复用服务下一条逻辑请求时重置跳数/pending，
+        # 否则状态随实例累积、第 11 条单跳重定向就误报超限。
+        # 本链的后续跳（redirect_request 打了标记）与 _urllib_request
+        # 的重试（打了同一 state 标记）不重置，跳数继续累计；
+        # 构造时携带的初始跳数（池化回退）只在第一条链生效。
+        if getattr(req, '_etlp_redirect_state', None) is self.state:
+            return
+        if self.state._seen_request:
+            self.state.redirects = 0
+            self.state.pending = None
+        self.state._seen_request = True
+
     def _follow_redirect(self, req, fp, code, msg, hdrs):
+        self._begin_request(req)
         location = hdrs.get('Location') or hdrs.get('URI')
         if not location:
             return None
@@ -818,6 +816,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         new = _make_request(
             newurl, data=body, headers=headers, method=new_method,
             origin_req_host=req.origin_req_host, unverifiable=True)
+        new._etlp_redirect_state = self.state
         # 重定向响应体没人需要：限量读掉并关闭，避免标准库 fp.read()
         # 把大 body 全量读入内存。走到这里说明方法/状态允许跟随。
         try:
@@ -865,6 +864,16 @@ def _build_http_opener(proxy='', redirect_handler=None):
     return opener
 
 
+# body 截断的传输形态：FIN（IncompleteRead）与 RST/断管/读超时
+# 语义相同——已收到的状态码/头是可信的，缺的只是 body 尾巴。
+# 真实网络截断常伴随 RST（服务端崩溃/代理断开），只认 FIN 会让
+# 错误状态变成 ConnectionError 整请求重试、重定向不跟随、
+# 不需要 body 的成功请求抛错，与 urllib 路径不一致。
+_TRUNCATED_BODY_ERRORS = (http.client.IncompleteRead,
+                          ConnectionResetError, BrokenPipeError,
+                          TimeoutError)
+
+
 def _read_pooled_body(response, status, need_body):
     """Return ``(data, fully_consumed)`` reading no more than needed.
 
@@ -881,27 +890,33 @@ def _read_pooled_body(response, status, need_body):
         if length is not None and length <= _HTTP_POOL_REUSE_MAX_BODY:
             try:
                 data = response.read()
-            except http.client.IncompleteRead as e:
-                # body 本就不需要：请求已成功，截断只影响连接复用，
-                # 不能把“发完不管”变成重试/抛错（与 urllib 一致）。
-                return e.partial or b'', False
+            except _TRUNCATED_BODY_ERRORS as e:
+                # body 本就不需要：请求已成功，截断（FIN/RST/超时）
+                # 只影响连接复用，不能把“发完不管”变成重试/抛错
+                # （与 urllib 一致）。RST 时已读字节可能随异常丢失，
+                # 返回 partial 或空都行，调用方不需要 body。
+                return getattr(e, 'partial', None) or b'', False
             # 短读说明连接已断，不能当作读完把死连接回池。
             return data, len(data) == length
         return b'', False
     # 错误/重定向/瞬时：限量保留。length 未知时多读 1 字节判截断。
     # 循环读满目标或 EOF：单次 read 可能只返回一个 chunk，短读
     # （声明长度未到就 EOF）绝不能误判 consumed 把死连接回池。
-    # chunked 中途断开时 read(amt) 抛 IncompleteRead：保留 partial
-    # 按截断处理（错误抛带状态码的 HTTPError、重定向照常跟随），
-    # 与 urllib 路径 _cap_http_error 的语义一致，不当传输失败重试。
+    # chunked 中途断开（FIN/RST/超时）时 read(amt) 抛截断异常：
+    # 保留已读 chunks 按截断处理（错误抛带状态码的 HTTPError、
+    # 重定向照常跟随、瞬时状态照常退避重试），与 urllib 路径
+    # _cap_http_error 的语义一致，不当传输失败整请求重试。
     limit = min(length, _ERROR_BODY_MAX) if length is not None \
         else _ERROR_BODY_MAX + 1
     chunks, received = [], 0
+    # read1 增量读：read(amt) 在 chunked 中途 RST 时会把已读的
+    # chunk 随异常一起丢掉，read1 每段落袋为安。
+    reader = getattr(response, 'read1', None) or response.read
     while received < limit:
         try:
-            chunk = response.read(limit - received)
-        except http.client.IncompleteRead as e:
-            chunks.append(e.partial or b'')
+            chunk = reader(limit - received)
+        except _TRUNCATED_BODY_ERRORS as e:
+            chunks.append(getattr(e, 'partial', None) or b'')
             data = b''.join(chunks)[:_ERROR_BODY_MAX]
             return data, False
         if not chunk:
@@ -947,6 +962,12 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False,
         target = _request_target(url)
         while True:
             conn, reused, born = _take_http_connection(key, timeout)
+            if reused and _connection_has_unread_data(conn):
+                # 借出检查后、发送前到达的过读字节：发送前再查
+                # 一次把 desync 窗口缩到最小，命中就换新连接。
+                _close_connections([conn])
+                conn, reused, born = _new_http_connection(key, timeout), \
+                    False, time.monotonic()
             try:
                 send_headers = headers
                 if body is None and method in ('POST', 'PUT', 'PATCH') \
@@ -1107,6 +1128,8 @@ def _urllib_request(url, method, body, headers, timeout, budget, silence,
         if data is None and method in ('POST', 'PUT', 'PATCH'):
             data = b''  # 让 urllib 发 Content-Length: 0
         req = _make_request(url, data=data, method=method, headers=headers)
+        # 重试与首发同属一条逻辑请求链：标记后 handler 不重置跳数。
+        req._etlp_redirect_state = state
         try:
             return opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as e:

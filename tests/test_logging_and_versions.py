@@ -8,8 +8,41 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from utils import tools  # noqa: E402
-from utils.configs import MyLogger, RotatingLogFile, configs  # noqa: E402
+from utils.configs import (MyLogger, RotatingLogFile, configs,  # noqa: E402
+                           mask_sensitive_text)
 from utils.tools import compare_version, match_version_range  # noqa: E402
+
+
+def _make_stdout(folder):
+    """走真实 Stdout.__init__（mock mini_conf/raw_stdout），返回
+    (stdout, raw_capture, log_path, cleanup)。"""
+    import io
+    from utils import configs as configs_module
+    log_path = os.path.join(folder, 'stdout.log')
+
+    class _FakeConf:
+        def get(self, *args, **kwargs):
+            return log_path
+
+    old_mini, old_raw = configs_module.mini_conf, configs_module.raw_stdout
+    old_mix = MyLogger.need_mix
+    raw = io.StringIO()
+    configs_module.mini_conf = lambda: _FakeConf()
+    configs_module.raw_stdout = raw
+    MyLogger.need_mix = False
+    try:
+        stdout = configs_module.Stdout()
+    finally:
+        configs_module.mini_conf = old_mini
+
+    def cleanup():
+        getattr(stdout, 'close', stdout.flush)()
+        if stdout.log_file:
+            stdout.log_file.close()
+        configs_module.raw_stdout = old_raw
+        MyLogger.need_mix = old_mix
+
+    return stdout, raw, log_path, cleanup
 
 
 class LogRotationTest(unittest.TestCase):
@@ -323,57 +356,56 @@ class FourthReviewLoggingTest(unittest.TestCase):
                 self.assertNotIn(secret, masked)
 
     def test_stdout_line_buffering_prevents_interleave(self):
-        import io
         import threading
-        from utils import configs as configs_module
-        stdout = configs_module.Stdout.__new__(configs_module.Stdout)
-        captured = []
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = _make_stdout(folder)
+            stdout._PARTIAL_FLUSH_SEC = None  # 隔离定时器，只测行缓冲
+            try:
+                done = threading.Event()
 
-        class _LogFile:
-            def write(self, text):
-                captured.append(text)
+                def writer_a():
+                    stdout.write('AAA')
+                    done.wait(2)
+                    stdout.write('\n')
 
-            def flush(self):
-                pass
-
-        stdout.log_file = _LogFile()
-        stdout._lock = threading.Lock()
-        stdout._buffers = {}
-        old_raw = configs_module.raw_stdout
-        configs_module.raw_stdout = io.StringIO()
-        try:
-            # A 线程先写半行，B 线程写整行，A 再补完：落盘必须
-            # 是两条完整行，不能交错成 AAA BBB。
-            done = threading.Event()
-
-            def writer_a():
-                stdout.write('AAA')
-                done.wait(2)
-                stdout.write('\n')
-
-            thread = threading.Thread(target=writer_a)
-            thread.start()
-            # 等 A 的半行进缓冲（旧实现则已直接落盘）。
-            for _ in range(100):
-                if captured or stdout._buffers:
-                    break
-                threading.Event().wait(0.01)
-            stdout.write('BBB\n')
-            done.set()
-            thread.join(2)
-        finally:
-            configs_module.raw_stdout = old_raw
-        self.assertEqual(captured, ['BBB\n', 'AAA\n'])
+                thread = threading.Thread(target=writer_a)
+                thread.start()
+                for _ in range(100):
+                    if stdout._buffers:
+                        break
+                    threading.Event().wait(0.01)
+                stdout.write('BBB\n')
+                done.set()
+                thread.join(2)
+                stdout.flush()
+            finally:
+                cleanup()
+            with open(log_path, encoding='utf-8') as file:
+                self.assertEqual(file.read(), 'BBB\nAAA\n')
+            self.assertEqual(raw.getvalue(), 'BBB\nAAA\n')
 
     def test_rotating_log_newline_bytes_exact(self):
+        # Linux 上旧代码也产出 LF，只看文件内容区分不了；断言
+        # open 以 newline='' 打开（关平台换行翻译）才跨平台有效。
+        from utils import configs as configs_module
+        real_open = open
+        calls = []
+
+        def recording_open(*args, **kwargs):
+            calls.append(kwargs)
+            return real_open(*args, **kwargs)
+
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, 'etlp.log')
-            log = RotatingLogFile(path, max_bytes=1000, max_files=3)
-            try:
-                log.write('a\nb\n')
-                self.assertEqual(log.written, 4)
-            finally:
-                log.close()
+            with mock.patch.object(configs_module, 'open', recording_open):
+                log = RotatingLogFile(path, max_bytes=1000, max_files=3)
+                try:
+                    log.write('a\nb\n')
+                    self.assertEqual(log.written, 4)
+                finally:
+                    log.close()
+            self.assertTrue(calls)
+            self.assertTrue(all(kw.get('newline') == '' for kw in calls))
             with open(path, 'rb') as file:
                 self.assertEqual(file.read(), b'a\nb\n')
 
@@ -458,11 +490,180 @@ class FourthReviewLoggingTest(unittest.TestCase):
         self.assertEqual(proxy, 'user:secretpw@proxy.example:8080')
         self.assertNotIn('secretpw', output.getvalue())
 
-    def test_fork_restart_replaces_log_queue(self):
+    def test_fork_restart_parent_is_noop_and_child_restarts(self):
+        # 父进程直调不能多起打印线程/换队列（旧测试正是这么污染
+        # 后续测试的）；真 fork 后子进程才换队列、重置日志文件。
+        import threading
         old_queue = MyLogger._log_queue
+        before = threading.active_count()
         MyLogger._restart_after_fork()
-        self.assertIsNot(MyLogger._log_queue, old_queue)
-        self.assertTrue(MyLogger._printer_started)
+        self.assertIs(MyLogger._log_queue, old_queue)
+        self.assertEqual(threading.active_count(), before)
+        if not hasattr(os, 'fork'):
+            self.skipTest('no os.fork')
+        with tempfile.TemporaryDirectory() as folder:
+            rotating_path = os.path.join(folder, 'rotating.log')
+            rotating = RotatingLogFile(rotating_path, max_bytes=1000)
+            rotating.write('parent-line\n')
+            rotating.flush()
+            stdout, raw, log_path, cleanup = _make_stdout(folder)
+            old_stdout = sys.stdout
+            sys.stdout = stdout
+            read_fd, write_fd = os.pipe()
+            try:
+                pid = os.fork()
+                if pid == 0:  # 子进程：at_fork 已自动重启
+                    try:
+                        os.close(read_fd)
+                        ok = MyLogger._log_queue is not old_queue \
+                            and MyLogger._printer_started
+                        MyLogger.log('child-log-line')
+                        threading.Event().wait(0.3)
+                        sys.stdout.write('child-partial')
+                        sys.stdout.flush()
+                        rotating._reset_after_fork()
+                        rotating.write('child-line\n')
+                        rotating.close()
+                        os.write(write_fd, b'ok' if ok else b'bad')
+                    finally:
+                        os._exit(0)
+                os.close(write_fd)
+                _, status = os.waitpid(pid, 0)
+                result = os.read(read_fd, 10)
+                os.close(read_fd)
+            finally:
+                sys.stdout = old_stdout
+                cleanup()
+                rotating.close()
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+            self.assertEqual(result, b'ok')
+            with open(log_path, encoding='utf-8') as file:
+                content = file.read()
+            self.assertIn('child-log-line', content)
+            self.assertIn('child-partial', content)
+            with open(rotating_path, encoding='utf-8') as file:
+                self.assertEqual(file.read(),
+                                 'parent-line\nchild-line\n')
+            # 父进程队列/打印线程不受子进程影响。
+            self.assertIs(MyLogger._log_queue, old_queue)
+
+
+class FifthReviewLoggingTest(unittest.TestCase):
+    """第五轮审查修复的回归测试（旧代码上应失败）。"""
+
+    def test_masking_adjacent_forms(self):
+        secret = 'SECRETVAL'
+        cases = [
+            'user:p@ss@proxy:8080',
+            f'user:my pass@proxy:8080',
+            f"api_key='{secret}'",
+            f'api_key="{secret}"',
+            f'X-Plex-Token: {secret}',
+            f'password: {secret}',
+            f'password: my {secret} phrase',
+            f'{{"api_key": "{secret}"}}',
+            f"{{'Authorization': 'Bearer {secret}', "
+            f"'X-Plex-Token': '{secret}'}}",
+            f'token = {secret}',
+            f'key={secret} pwd={secret} pass={secret} jwt={secret} '
+            f'sig={secret} bearer={secret} accessKey={secret} '
+            f'private={secret}',
+            f'Authorization: Digest username="u", response="{secret}"',
+            f'Authorization: ApiKey {secret}',
+            f'authorization=Bearer {secret}&x=1',
+            f'X-Emby-Authorization: MediaBrowser Token="{secret}"',
+            f'Cookie: foo={secret}; bar=w',
+            f'Set-Cookie: id={secret}; Path=/',
+            f'https://api.telegram.org/bot123456:AA{secret}',
+            f'http://user:pa?ss#{secret}@example.com/x',
+            'http://user:' + 'p' * 3000 + '@example.com/x',
+            f'dl_proxy: user:p@ss@proxy:8080',
+            f'Authorization Bearer {secret}token',
+        ]
+        for text in cases:
+            with self.subTest(text=text[:60]):
+                masked = mask_sensitive_text(text)
+                self.assertNotIn(secret, masked)
+                self.assertNotIn('p@ss', masked)
+                self.assertNotIn('my pass', masked)
+
+    def test_masking_does_not_overmask_normal_text(self):
+        for text in ('monkey=banana author=someone keyboard=qwerty '
+                     'turkey=dinner hockey=game page=2 sort=asc',
+                     'Content-Type: application/json',
+                     'error: connection refused',
+                     'note: alice@example.com',
+                     'GET http://example.com/x?page=2&sort=asc',
+                     'X-Custom: keep-me'):
+            with self.subTest(text=text):
+                self.assertEqual(mask_sensitive_text(text), text)
+
+    def test_masking_long_strings_are_not_quadratic(self):
+        import time
+        for text in ('a.' * 5000, 'x-token-' * 1000, 'a' * 20000,
+                     '//' + 'a@' * 5000, 'user:' + 'a@' * 5000):
+            start = time.monotonic()
+            mask_sensitive_text(text)
+            # 旧实现前两串分别约 5.6s/3.7s；阈值宽松防 flaky。
+            self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_stdout_progress_and_residual_flush_paths(self):
+        import threading
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = _make_stdout(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = None
+                # \r 进度立即刷出，不等换行。
+                stdout.write('10%\r20%\r')
+                self.assertEqual(raw.getvalue(), '10%\r20%\r')
+                # 进度点残余：flush() 刷全部（含其他线程半行）。
+                done = threading.Event()
+
+                def writer():
+                    stdout.write('half-from-thread')
+                    done.wait(2)
+
+                thread = threading.Thread(target=writer)
+                thread.start()
+                for _ in range(100):
+                    if len(stdout._buffers) >= 1:
+                        break
+                    threading.Event().wait(0.01)
+                stdout.write('...')
+                stdout.flush()
+                self.assertIn('half-from-thread', raw.getvalue())
+                self.assertIn('...', raw.getvalue())
+                done.set()
+                thread.join(2)
+                # 缓冲上限封顶无界积压。
+                stdout._BUFFER_MAX = 16
+                stdout.write('x' * 20)
+                self.assertIn('x' * 20, raw.getvalue())
+                # 死线程残余在下一次 write 时清扫，不泄漏/不拼接。
+                dead = threading.Thread(
+                    target=lambda: stdout.write('dead-partial'))
+                dead.start()
+                dead.join(2)
+                stdout.write('main-line\n')
+                self.assertIn('dead-partialmain-line\n', raw.getvalue())
+                self.assertEqual(stdout._buffers, {})
+            finally:
+                cleanup()
+
+    def test_stdout_partial_flush_timer(self):
+        import threading
+        with tempfile.TemporaryDirectory() as folder:
+            stdout, raw, log_path, cleanup = _make_stdout(folder)
+            try:
+                stdout._PARTIAL_FLUSH_SEC = 0.05
+                stdout.write('.')
+                for _ in range(200):
+                    if raw.getvalue() == '.':
+                        break
+                    threading.Event().wait(0.01)
+                self.assertEqual(raw.getvalue(), '.')
+            finally:
+                cleanup()
 
 
 if __name__ == '__main__':

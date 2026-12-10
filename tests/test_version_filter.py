@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -11,7 +12,9 @@ from utils.version_filter import (  # noqa: E402
     extract_filter_tokens,
     filter_by_raw_name,
     find_current,
+    id_key,
     is_dangerous_regex,
+    normalize_id,
     paths_equal,
     shortest_episode,
     version_filter,
@@ -490,13 +493,17 @@ class SecondReviewRegressionTest(unittest.TestCase):
                         # nesting, optional atoms and decoded escapes.
                         r'((a|aa))+$', r'(?:(a|aa))+$', r'((a|aa)b)+',
                         r'(a?b|b)+$', r'(a?|b)+', r'(\x61|aa)+$',
-                        r'(\141|aa)+$', r'([a]|aa)+'):
+                        r'(\141|aa)+$', r'([a]|aa)+',
+                        # An optional atom inside a quantified group
+                        # varies the iteration length; rejected
+                        # conservatively even when branches are disjoint.
+                        r'(1080p?|720p)+', r'(a?b|c)+'):
             self.assertTrue(is_dangerous_regex(pattern), pattern)
         for pattern in (r'(?:abc)+', r'(vcb|baha)+', r'(vcb|vba)+',
                         r'1080|720', r'a+', r'(a+)?', r'\(a\+\)\+',
                         r'[(+)]+', r'.*remux', r'(?i:vcb|baha)+', '',
                         r'((vcb|baha))+', r'(?:1080p|720p)+',
-                        r'(1080p?|720p)+', r'(a?b|c)+', r'(\x76cb|baha)+',
+                        r'(\x76cb|baha)+',
                         r'vcb|baha', r'1080p|720p', r'remux'):
             self.assertFalse(is_dangerous_regex(pattern), pattern)
 
@@ -625,22 +632,38 @@ class FourthReviewRegressionTest(unittest.TestCase):
     def test_dangerous_regex_length_cap_and_deep_nesting(self):
         self.assertTrue(is_dangerous_regex('a' * 3000))
         self.assertTrue(is_dangerous_regex('(' * 3000 + 'a' + ')' * 3000))
-        # Deep nesting within the cap must not raise anywhere.
+        # Deep nesting within the cap: the guard itself is iterative
+        # and must judge it deterministically, whatever the stack
+        # depth re.compile happens to tolerate on this interpreter.
         deep = '(' * 500 + 'a' + ')' * 500
-        self.assertIsNone(extract_filter_tokens(deep, 'aaa'))
+        self.assertFalse(is_dangerous_regex(deep))
+        self.assertTrue(is_dangerous_regex(
+            '(' * 500 + 'a+' + ')' * 500 + '+'))
+        self.assertIn(extract_filter_tokens(deep, 'aaa'), (None, ['a']))
         eps = [episode('a', 2, '/m/S01E02.720.mkv'),
                episode('b', 2, '/m/S01E02.remux.mkv')]
-        self.assertIsNone(version_prefer_for_playlist(
+        result = version_prefer_for_playlist(
             ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
-            [deep], True))
+            [deep], True)
+        self.assertIn(result, (None, [eps[0]]))
 
     def test_dangerous_regex_safe_shapes_not_rejected(self):
         for pattern in (r'(?:ab{2}c|de)+', r'(?:[0-9]p|720p)+',
                         r'(?:(1080p)|720p)+', r'(?>a|aa)+', r'(a|aa)++',
-                        r'(a{2})+', r'(?:\d{4}|720p)+'):
+                        r'(a{2})+', r'(?:\d{4}|720p)+',
+                        # Possessive quantifiers commit wherever they
+                        # sit, not just on the outer group.
+                        r'(a++)+', r'(\d++)+', r'([a]++)+', r'(a++|b)+',
+                        r'(?>aa?)+', r'([\d]|a)+'):
             self.assertFalse(is_dangerous_regex(pattern), pattern)
         for pattern in (r'(a{1,2})+', r'([a]|aa)+',
-                        '(ſ|ss)+$', '(ς|σσ)+$'):
+                        '(ſ|ss)+$', '(ς|σσ)+$',
+                        # Optional atoms, Unicode folds, class-leading
+                        # ']' and verbose mode must not hide ambiguity.
+                        r'(aa?)+', r'(a?a)+', r'((a)?a)+', r'(a{,1}a)+',
+                        r'(aa??)+', '(ıı|i)+$', '([a-z][a-z]|ı)+$',
+                        r'([]a][]a]|])+', r'(\d\d|５)+$', r'(\s\s|\xa0)+$',
+                        r'(?x)(a |aa)+', r'(?x: a | aa )+'):
             self.assertTrue(is_dangerous_regex(pattern), pattern)
 
     # -- M2: id identity ----------------------------------------------------
@@ -687,7 +710,11 @@ class FourthReviewRegressionTest(unittest.TestCase):
 
     # -- M7: specials priority / anchor --------------------------------------
     def test_playing_special_builtin_beats_prefer_like_numbered(self):
-        eps = [episode('1a', 1, '/m/Apple - 1080p.mkv'),
+        # With an S0 entry in front (the common interleaved shape):
+        # builtin must still beat prefer for the numbered episodes,
+        # exactly as when a numbered episode is playing.
+        eps = [episode('s0', 1, '/m/SP - 720p.mkv', parent=0),
+               episode('1a', 1, '/m/Apple - 1080p.mkv'),
                episode('1b', 1, '/m/Banana - 720p.mkv'),
                episode('sp', None, '/m/Special.mkv', parent=None),
                episode('2a', 2, '/m/Cat - 1080p.mkv'),
@@ -698,8 +725,8 @@ class FourthReviewRegressionTest(unittest.TestCase):
         numbered = version_filter(eps, '/m/Apple - 1080p.mkv',
                                   version_filter_re='zzz',
                                   version_prefer=['720'])
-        self.assertEqual(self.ids(special), ['1a', 'sp', '2a'])
-        self.assertEqual(self.ids(numbered), ['1a', 'sp', '2a'])
+        self.assertEqual(self.ids(special), ['s0', '1a', 'sp', '2a'])
+        self.assertEqual(self.ids(numbered), ['s0', '1a', 'sp', '2a'])
 
     def test_playing_special_anchor_skips_s0(self):
         eps = [episode('s0', 1, '/m/SP - 720p.mkv', parent=0),
@@ -735,6 +762,159 @@ class FourthReviewRegressionTest(unittest.TestCase):
             ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
             ['remux|'], True)
         self.assertEqual(self.ids(result), ['b'])
+
+
+class FifthReviewRegressionTest(unittest.TestCase):
+    """Cases from the fifth review of eb68cb1."""
+
+    def ids(self, result):
+        return [e['Id'] for e in result]
+
+    # -- H1/H2: optional atoms and fold/verbose bypasses -------------------
+    def test_optional_atom_in_quantified_group_is_dangerous(self):
+        for pattern in (r'(aa?)+$', r'(a?a)+$', r'((a)?a)+$',
+                        r'(a{,1}a)+$', r'(aa??)+$', r'((aa?))+$',
+                        r'(ab?c)+', r'((?>a)?a)+'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+        # Common safe rules stay allowed.
+        for pattern in (r'(720p|1080p)+', r'(?:1080p|720p)+',
+                        r'(a{2})+', r'(?:ab{2}c|de)+', r'1080p?',
+                        r'(?:1080p|720p){,1}'):
+            self.assertFalse(is_dangerous_regex(pattern), pattern)
+
+    def test_verbose_mode_cannot_hide_ambiguity(self):
+        for pattern in (r'(?x)(a |aa)+$', r'(?x: a | aa )+$',
+                        '(?x)(a # comment\n|aa)+$',
+                        r'(?x)(aa ?)+$'):
+            self.assertTrue(is_dangerous_regex(pattern), pattern)
+        # Escaped space / class space stay literal in verbose mode.
+        self.assertFalse(is_dangerous_regex(r'(?x)(a\ b|c d)+'))
+
+    # -- H3: the guard itself must stay fast --------------------------------
+    def test_dangerous_regex_guard_is_not_quadratic(self):
+        patterns = [
+            r'(\d{4}' + 'a' * 124 + r'|\d{4}' + 'a' * 124 + ')',
+            r'(\d{4}|\d{4})' * 100,
+            r'([a-z]{4}|' + 'b' * 200 + ')+',
+            '(' + 'a' * 1000 + '|' + 'a' * 1000 + ')+',
+        ]
+        for pattern in patterns:
+            start = time.perf_counter()
+            is_dangerous_regex(pattern)
+            self.assertLess(time.perf_counter() - start, 0.5, pattern[:40])
+
+    # -- M3: id wire form vs comparison key ---------------------------------
+    def test_id_key_canonicalizes_but_wire_form_is_preserved(self):
+        self.assertEqual(normalize_id('0123'), '0123')
+        self.assertEqual(normalize_id('+123'), '+123')
+        self.assertEqual(normalize_id(10 ** 30), '1' + '0' * 30)
+        self.assertEqual(id_key(123), id_key('0123'))
+        self.assertEqual(id_key(123), id_key('+123'))
+        self.assertEqual(id_key(10 ** 30), id_key('1' + '0' * 30))
+        self.assertEqual(id_key(10 ** 5000), '1' + '0' * 5000)
+        # GUID spellings compare equal; opaque ids stay case-sensitive.
+        guid = '01234567-89ab-cdef-0123-456789abcdef'
+        self.assertEqual(id_key(guid.upper()), id_key(guid.replace('-', '')))
+        self.assertNotEqual(id_key('AbC'), id_key('aBc'))
+        self.assertIsNone(id_key(None))
+        self.assertIsNone(id_key(True))
+        self.assertIsNone(id_key(['x']))
+
+    def test_find_current_zero_padded_source_id(self):
+        eps = [episode('a', 1, '/m/S01E01.mkv'),
+               episode('b', 1, '/m/S01E01 - 720p.mkv')]
+        eps[0]['MediaSources'][0]['Id'] = '0111'
+        eps[1]['MediaSources'][0]['Id'] = '0222'
+        self.assertEqual(
+            find_current(eps, '/converted.mkv', '222')['Id'], 'b')
+        self.assertEqual(
+            find_current(eps, '/converted.mkv', 111)['Id'], 'a')
+
+    def test_episode_key_huge_int_str_float_agree(self):
+        def key(parent, index):
+            return episode_key({'ParentIndexNumber': parent,
+                                'IndexNumber': index})
+        self.assertEqual(key(1, 10 ** 30), key(1, '1' + '0' * 30))
+        self.assertEqual(key(1, 10 ** 5000), key(1, '1' + '0' * 5000))
+        self.assertEqual(key(1, float(10 ** 30)),
+                         key(1, int(float(10 ** 30))))
+        self.assertEqual(key('0001', '+02'), '1-2')
+
+    # -- M6: malformed season/episode values --------------------------------
+    def test_episode_key_non_scalar_is_unnumbered(self):
+        self.assertIsNone(episode_key(
+            {'ParentIndexNumber': [10 ** 5000], 'IndexNumber': 1}))
+        self.assertIsNone(episode_key(
+            {'ParentIndexNumber': 1, 'IndexNumber': {'x': 1}}))
+        self.assertIsNone(episode_key(None))
+        self.assertIsNone(episode_key('junk'))
+
+    def test_version_filter_tolerates_non_dict_episodes(self):
+        eps = [None,
+               episode('1a', 1, '/m/Show S01E01 - 1080p.mkv'),
+               episode('1b', 1, '/m/Show S01E01 - 720p.mkv'),
+               episode('2a', 2, '/m/Show S01E02 - 1080p.mkv'),
+               episode('2b', 2, '/m/Show S01E02 - 720p.mkv')]
+        result = version_filter(eps, '/m/Show S01E01 - 1080p.mkv',
+                                version_prefer=['720'])
+        self.assertEqual([e['Id'] if e else None for e in result],
+                         [None, '1a', '2a'])
+        self.assertEqual(version_filter([None, None], '/m/x.mkv'),
+                         [None, None])
+
+    # -- prefer rule semantics ----------------------------------------------
+    def test_prefer_universal_rules_do_not_collapse(self):
+        eps = [episode('a', 2, '/m/S01E02.720.mkv'),
+               episode('b', 2, '/m/S01E02.remux.mkv')]
+        for rules in ([r'\b'], [r'\B'], ['.'], [r'\w+']):
+            self.assertIsNone(version_prefer_for_playlist(
+                ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
+                rules, True), rules)
+
+    def test_prefer_empty_alternative_is_salvaged(self):
+        eps = [episode('a', 2, '/m/S01E02.720.mkv'),
+               episode('b', 2, '/m/S01E02.remux.mkv')]
+        for rule in ('720||remux', '(720||remux)', '(|remux)',
+                     '(remux|)'):
+            result = version_prefer_for_playlist(
+                ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
+                [rule], True)
+            self.assertEqual(self.ids(result), ['a'] if '720' in rule
+                             and rule.index('720') < rule.index('remux')
+                             else ['b'], rule)
+
+    def test_prefer_rule_edge_whitespace_is_trimmed(self):
+        # Documented semantics: ini lists are comma-separated, so edge
+        # whitespace is trimmed instead of matching a literal space.
+        eps = [episode('a', 2, '/m/S01E02.720.mkv'),
+               episode('b', 2, '/m/S01E02.remux.mkv')]
+        result = version_prefer_for_playlist(
+            ['1-2', '1-2'], eps, None, '1-1', '/m/S01E01.x.mkv',
+            [' remux '], True)
+        self.assertEqual(self.ids(result), ['b'])
+
+    def test_playing_special_with_only_s0_numbered_does_not_crash(self):
+        eps = [episode('s0a', 1, '/m/SP - 1080p.mkv', parent=0),
+               episode('s0b', 1, '/m/SP - 720p.mkv', parent=0),
+               episode('sp', None, '/m/Special.mkv', parent=None)]
+        result = version_filter(eps, '/m/Special.mkv',
+                                version_filter_re='zzz',
+                                version_prefer=['720'])
+        self.assertEqual(self.ids(result), ['s0b', 'sp'])
+
+    # -- special anchor with a huge season number ---------------------------
+    def test_playing_special_anchor_huge_season_is_regular(self):
+        huge = 10 ** 30
+        eps = [episode('s0', 1, '/m/SP - 720p.mkv', parent=0),
+               episode('1a', 1, '/m/Apple - 1080p.mkv', parent=huge),
+               episode('1b', 1, '/m/Banana - 720p.mkv', parent=huge),
+               episode('sp', None, '/m/Special.mkv', parent=None),
+               episode('2a', 2, '/m/Cat - 1080p.mkv', parent=huge),
+               episode('2b', 2, '/m/Dog - 720p.mkv', parent=huge)]
+        result = version_filter(eps, '/m/Special.mkv',
+                                version_filter_re='zzz',
+                                version_prefer=['720'])
+        self.assertEqual(self.ids(result), ['s0', '1a', 'sp', '2a'])
 
 
 if __name__ == '__main__':

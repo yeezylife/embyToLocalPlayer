@@ -349,48 +349,95 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
     def _apply_redirect(self, mpv, ep, next_ep, ne_url, ne_re_url, cu_re_url):
         """Rewrite mpv's next entry to the resolved redirect URL.
 
-        Returns 'done', 'stale' (playlist changed under us; abandon this
-        pass), 'failed' (loadfile never landed; caller may retry a
-        bounded number of times), 'failed_after_load' (the redirect copy
-        was appended but could not be moved into place; retrying would
-        append duplicates, so the caller must not retry) or 'exit'
-        (mpv is gone).
+        Returns 'done', 'stale' (playlist changed under us before
+        loadfile; abandon this pass), 'failed' (loadfile never landed;
+        caller may retry a bounded number of times),
+        'failed_after_load' (the redirect copy was appended but could
+        not be put in place safely; retrying would append duplicates,
+        so the caller must not retry), 'remove_pending' (the copy is
+        in place and only removing the old next entry failed; the
+        caller retries just that step, see _retry_redirect_remove) or
+        'exit' (mpv is gone).
 
-        The playlist snapshot that located the current episode is stale
-        by the time get_redirect_url returns (a network request): the
-        user may have skipped, the episode may have ended, or the
-        adding thread may have appended. So the current/next entries
-        are re-validated immediately before loadfile, the appended
-        redirect entry is located by filename afterwards instead of
-        trusting a remembered length, and ``next_ep['mpv_cmd']`` is only
-        rewritten after every step succeeded -- previously it was
-        mutated up front, so one failed move left every later pass
-        comparing against the redirect URL and retrying a dead end
-        every 5 seconds forever.
+        Identity is the mpv playlist entry ``id`` (unique per entry),
+        never the filename or a remembered index: the adding thread
+        may append/insert and the user may edit the playlist between
+        any two IPC commands, and a same-filename legitimate episode
+        must not be mistaken for the redirect copy. The copy is the
+        entry whose id was not present before loadfile; before move
+        and before remove a fresh snapshot re-locates current/old-next/
+        copy by id and verifies their relative positions, so a shift
+        (insert-at 0, append) is absorbed and a real change degrades
+        to abandoning the copy instead of deleting the playing
+        episode. IPC has no compare-and-swap, so the window between
+        the final snapshot and remove cannot be eliminated, only
+        narrowed to one command round-trip.
+
+        Old mpv without entry ids degrades to filename identity with
+        the same re-validation; same-filename ambiguity then cannot
+        be resolved and the copy is left alone rather than guessed at.
+        ``next_ep['mpv_cmd']`` is only rewritten after every step
+        succeeded.
         """
-        def snapshot():
+        pending = next_ep.get('_redirect_pending_remove')
+        if pending:
+            return self._retry_redirect_remove(mpv, next_ep, pending)
+
+        def entry_id(item):
+            value = item.get('id') if isinstance(item, dict) else None
+            if isinstance(value, bool) or not isinstance(value, (int, str)):
+                return None
+            return value
+
+        def raw_snapshot():
             playlist = mpv.command('get_property', 'playlist')
-            if not isinstance(playlist, list):
-                return None, None
+            return playlist if isinstance(playlist, list) else None
+
+        def locate_pair(playlist):
             cu_index = next(
                 (i for i, item in enumerate(playlist)
                  if isinstance(item, dict) and item.get('playing')
                  and item.get('filename') in (ep['stream_url'], cu_re_url)), None)
             if cu_index is None or cu_index + 1 >= len(playlist):
-                return None, None
+                return None
             next_item = playlist[cu_index + 1]
             if not isinstance(next_item, dict) or next_item.get('filename') != ne_url:
-                return None, None
-            return playlist, cu_index
+                return None
+            return cu_index
+
+        def find_id(playlist, wanted):
+            return next((i for i, item in enumerate(playlist)
+                         if entry_id(item) == wanted), None)
+
+        def remove_copy_by_id(copy_id):
+            """Best-effort removal of our appended copy, by id only."""
+            if copy_id is None:
+                return
+            try:
+                playlist = raw_snapshot()
+                if playlist is None:
+                    return
+                index = find_id(playlist, copy_id)
+                if index is not None and not playlist[index].get('playing'):
+                    mpv.command('playlist-remove', index)
+            except Exception:
+                pass
 
         try:
-            _playlist, cu_index = snapshot()
+            playlist = raw_snapshot()
         except OSError:
             return 'exit'
         except Exception:
             return 'failed'
-        if cu_index is None:
+        if playlist is None or locate_pair(playlist) is None:
             return 'stale'
+        cu_index = locate_pair(playlist)
+        known_ids = [entry_id(item) for item in playlist]
+        use_ids = (all(value is not None for value in known_ids)
+                   and len(set(known_ids)) == len(known_ids))
+        cu_id = entry_id(playlist[cu_index]) if use_ids else None
+        old_next_id = entry_id(playlist[cu_index + 1]) if use_ids else None
+        known_id_set = set(known_ids) if use_ids else set()
 
         new_cmd = list(next_ep['mpv_cmd'])
         new_cmd[1] = ne_re_url
@@ -401,50 +448,165 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
         except Exception:
             return 'failed'
 
-        # The redirect copy is appended somewhere after the old next
-        # entry; find it by filename in a fresh snapshot and confirm the
-        # current/next pair is still the one we validated.
         try:
-            playlist, cu_index = snapshot()
+            playlist = raw_snapshot()
         except OSError:
             return 'exit'
         except Exception:
-            playlist, cu_index = None, None
-        appended = None
-        if playlist is not None:
-            appended = next(
-                (i for i in range(len(playlist) - 1, cu_index + 1, -1)
-                 if isinstance(playlist[i], dict)
-                 and playlist[i].get('filename') == ne_re_url), None)
-        if appended is None:
-            # Either the pair changed under us or the appended entry
-            # cannot be identified; try to remove a stray redirect copy
-            # rather than leaving a duplicate to play later.
+            playlist = None
+        if playlist is None:
+            return 'failed_after_load'
+        if use_ids:
+            candidates = [i for i, item in enumerate(playlist)
+                          if entry_id(item) is not None
+                          and entry_id(item) not in known_id_set
+                          and item.get('filename') == ne_re_url]
+        else:
+            candidates = [i for i, item in enumerate(playlist)
+                          if isinstance(item, dict)
+                          and item.get('filename') == ne_re_url
+                          and not item.get('playing')]
+        if len(candidates) != 1:
+            # Zero: the copy cannot be identified. More than one: a
+            # same-filename entry was appended around ours and there
+            # is no way to tell which is the copy -- guessing moves/
+            # deletes a legitimate episode, so leave both and give up
+            # (a duplicate plays, nothing is lost or reordered).
+            return 'failed_after_load'
+        copy_id = entry_id(playlist[candidates[0]]) if use_ids else None
+
+        # Re-validate immediately before move, re-locating by id so a
+        # shift since loadfile (insert-at 0, appends) is absorbed.
+        try:
+            playlist = raw_snapshot()
+        except OSError:
+            return 'exit'
+        except Exception:
+            playlist = None
+        if playlist is None:
+            remove_copy_by_id(copy_id)
+            return 'failed_after_load'
+        if use_ids:
+            cu_index = find_id(playlist, cu_id)
+            old_index = find_id(playlist, old_next_id)
+            copy_index = find_id(playlist, copy_id)
+            valid = (cu_index is not None and old_index == cu_index + 1
+                     and copy_index is not None and copy_index > cu_index + 1
+                     and playlist[cu_index].get('playing'))
+        else:
+            cu_index = locate_pair(playlist)
+            copy_index = candidates[0] if cu_index is not None else None
+            valid = (cu_index is not None and copy_index is not None
+                     and copy_index > cu_index + 1
+                     and copy_index < len(playlist)
+                     and playlist[copy_index].get('filename') == ne_re_url)
+        if not valid:
+            remove_copy_by_id(copy_id)
+            return 'failed_after_load'
+        try:
+            mpv.command('playlist-move', copy_index, cu_index + 1)
+        except OSError:
+            return 'exit'
+        except Exception:
+            # The move may have applied despite the error reply; only
+            # abandon (and clean up the copy) if it clearly did not.
             try:
-                current = mpv.command('get_property', 'playlist')
+                playlist = raw_snapshot()
             except Exception:
-                current = None
-            if isinstance(current, list):
-                stray = next(
-                    (i for i in range(len(current) - 1, -1, -1)
-                     if isinstance(current[i], dict)
-                     and current[i].get('filename') == ne_re_url
-                     and not current[i].get('playing')), None)
-                if stray is not None:
-                    try:
-                        mpv.command('playlist-remove', stray)
-                    except Exception:
-                        pass
-            return 'failed_after_load'
+                playlist = None
+            moved = False
+            if playlist is not None and use_ids:
+                cu_now = find_id(playlist, cu_id)
+                copy_now = find_id(playlist, copy_id)
+                moved = cu_now is not None and copy_now == cu_now + 1
+            if not moved:
+                remove_copy_by_id(copy_id)
+                return 'failed_after_load'
+
+        pending = {
+            'cu_id': cu_id, 'old_next_id': old_next_id, 'copy_id': copy_id,
+            'cu_filenames': (ep['stream_url'], cu_re_url),
+            'ne_url': ne_url, 'ne_re_url': ne_re_url,
+            'new_cmd': new_cmd, 'attempts': 0,
+        }
+        next_ep['_redirect_pending_remove'] = pending
+        return self._retry_redirect_remove(mpv, next_ep, pending)
+
+    def _retry_redirect_remove(self, mpv, next_ep, pending):
+        """Remove the old next entry after the redirect copy is in place.
+
+        Only this step is retried (bounded by the caller): re-running
+        the whole redirect would loadfile another copy. Identity and
+        relative positions are re-validated from a fresh snapshot, so
+        inserts/appends since the move shift indices harmlessly and a
+        changed playlist degrades to 'failed_after_load' (duplicate
+        left playing) instead of removing the wrong entry.
+        """
+        def entry_id(item):
+            value = item.get('id') if isinstance(item, dict) else None
+            if isinstance(value, bool) or not isinstance(value, (int, str)):
+                return None
+            return value
+
+        def find_id(playlist, wanted):
+            return next((i for i, item in enumerate(playlist)
+                         if entry_id(item) == wanted), None)
+
         try:
-            mpv.command('playlist-move', appended, cu_index + 1)
-            mpv.command('playlist-remove', cu_index + 2)
+            playlist = mpv.command('get_property', 'playlist')
         except OSError:
             return 'exit'
         except Exception:
+            return 'remove_pending'
+        if not isinstance(playlist, list):
+            return 'remove_pending'
+
+        if pending.get('cu_id') is not None:
+            cu_index = find_id(playlist, pending['cu_id'])
+            copy_index = find_id(playlist, pending['copy_id'])
+            old_index = find_id(playlist, pending['old_next_id'])
+        else:
+            cu_index = next(
+                (i for i, item in enumerate(playlist)
+                 if isinstance(item, dict) and item.get('playing')
+                 and item.get('filename') in pending['cu_filenames']), None)
+            copy_index = cu_index + 1 if cu_index is not None else None
+            if copy_index is not None and not (
+                    copy_index < len(playlist)
+                    and isinstance(playlist[copy_index], dict)
+                    and playlist[copy_index].get('filename') == pending['ne_re_url']):
+                copy_index = None
+            old_index = next(
+                (i for i in range((cu_index or 0) + 2, len(playlist))
+                 if isinstance(playlist[i], dict)
+                 and playlist[i].get('filename') == pending['ne_url']
+                 and not playlist[i].get('playing')), None) \
+                if cu_index is not None else None
+
+        def finalize():
+            next_ep['mpv_cmd'] = pending['new_cmd']
+            next_ep['redirect_url'] = pending['ne_re_url']
+            next_ep.pop('_redirect_pending_remove', None)
+            return 'done'
+
+        if (cu_index is not None and copy_index == cu_index + 1
+                and playlist[cu_index].get('playing') and old_index is None):
+            # A previous remove applied despite its error reply.
+            return finalize()
+        valid = (cu_index is not None and copy_index == cu_index + 1
+                 and old_index is not None and old_index > cu_index + 1
+                 and playlist[cu_index].get('playing')
+                 and not playlist[old_index].get('playing'))
+        if not valid:
+            next_ep.pop('_redirect_pending_remove', None)
             return 'failed_after_load'
-        next_ep['mpv_cmd'] = new_cmd
-        return 'done'
+        try:
+            mpv.command('playlist-remove', old_index)
+        except OSError:
+            return 'exit'
+        except Exception:
+            return 'remove_pending'
+        return finalize()
 
     def redirect_next_ep_loop(self):
         mpv = self.player_kwargs.get('mpv')
@@ -488,6 +650,30 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 next_ep_index = ep_index + 1
                 next_ep_key = list(self.playlist_data.keys())[next_ep_index]
                 next_ep = list_playlist_data[next_ep_index]
+                pending = next_ep.get('_redirect_pending_remove')
+                if pending:
+                    # Copy already in place, only the old-next removal
+                    # failed: retry just that step, without resolving
+                    # or loadfile-ing another copy. Bounded, then the
+                    # duplicate is left rather than retried forever.
+                    result = self._retry_redirect_remove(mpv, next_ep, pending)
+                    if result == 'exit':
+                        logger.info('redirect_next_ep: mpv exception found, exit')
+                        return
+                    if result == 'remove_pending':
+                        pending['attempts'] = pending.get('attempts', 0) + 1
+                        logger.info(f"redirect_next_ep: remove retry "
+                                    f"{pending['attempts']}")
+                        if pending['attempts'] >= 3:
+                            next_ep.pop('_redirect_pending_remove', None)
+                            done_list.append(key)
+                        continue
+                    if result == 'done':
+                        logger.info(f"redirect_next_ep: {next_ep['mpv_cmd']}")
+                    else:
+                        logger.info('redirect_next_ep: pending remove abandoned')
+                    done_list.append(key)
+                    continue
                 try:
                     playlist = mpv.command('get_property', 'playlist')
                 except Exception:
@@ -498,6 +684,14 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 cu_re_url = self.data['stream_url'] if ep['file_path'] == self.data['file_path'] \
                     else ep.get('redirect_url', '')
                 if not isinstance(playlist, list):
+                    # Property unavailable / malformed reply: count it
+                    # like a stale pass instead of re-resolving every
+                    # 5 seconds for the whole session.
+                    redirect_attempts[key] = redirect_attempts.get(key, 0) + 1
+                    logger.info(f"redirect_next_ep: playlist unavailable, "
+                                f"attempt {redirect_attempts[key]}")
+                    if redirect_attempts[key] >= 3:
+                        done_list.append(key)
                     continue
                 cu_mpv_list = [i for i in playlist if isinstance(i, dict) and i.get('playing')
                                and i.get('filename') in (cu_url, cu_re_url)]
@@ -545,8 +739,24 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 if result == 'stale':
                     # Playlist changed during resolution; next pass
                     # re-evaluates from fresh state instead of acting
-                    # on stale indices.
-                    logger.info('redirect_next_ep: playlist changed during resolve, defer')
+                    # on stale indices. Counted: a playlist that keeps
+                    # changing (or a snapshot that never validates)
+                    # must not trigger a network resolve every pass
+                    # for the whole session.
+                    redirect_attempts[key] = redirect_attempts.get(key, 0) + 1
+                    logger.info(f"redirect_next_ep: playlist changed during "
+                                f"resolve, attempt {redirect_attempts[key]}")
+                    if redirect_attempts[key] >= 3:
+                        done_list.append(key)
+                    continue
+                if result == 'remove_pending':
+                    pending = next_ep.get('_redirect_pending_remove') or {}
+                    pending['attempts'] = pending.get('attempts', 0) + 1
+                    logger.info(f"redirect_next_ep: remove failed, retry "
+                                f"remove only, attempt {pending['attempts']}")
+                    if pending['attempts'] >= 3:
+                        next_ep.pop('_redirect_pending_remove', None)
+                        done_list.append(key)
                     continue
                 if result == 'failed':
                     redirect_attempts[key] = redirect_attempts.get(key, 0) + 1
