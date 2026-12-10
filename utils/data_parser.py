@@ -642,8 +642,9 @@ def list_episodes(data: dict):
                 return episodes_data
         elif main_ep_info.get('CanDelete') \
                 or match_version_range(data['server_version'], '0-4.8.99'):
-            # Jellyfin 没有 version_filter 兜底，保持旧的 CanDelete/版本判定，
-            # 避免给管理员的多版本季平白增加重复条目。
+            # Jellyfin 没有 version_filter 兜底，保持旧的 CanDelete/版本判定：
+            # 管理员本就能看到全部条目，4.9 以下也不缺多版本条目，都无需扁平化。
+            # 上界写 4.8.99 而不是 4.8：版本比较会补零，'0-4.8' 不含 4.8.x。
             return episodes_data
 
         id_set = set()

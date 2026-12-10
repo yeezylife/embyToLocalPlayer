@@ -329,8 +329,8 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 list_playlist_data = list(self.playlist_data.values())
                 if ep == list_playlist_data[-1]:
                     break
-                start_file_index = list_playlist_data.index(
-                    [e for e in list_playlist_data if e.get('is_start_file')][0])
+                start_file_index = next(
+                    (i for i, e in enumerate(list_playlist_data) if e.get('is_start_file')), 0)
                 next_ep_index = list_playlist_data.index(ep) + 1
                 if next_ep_index <= start_file_index:
                     logger.info(f'redirect_next_ep: not support pre ep, skip {next_ep_index}')

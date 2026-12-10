@@ -7,6 +7,7 @@ import unittest
 import urllib.error
 from configparser import ConfigParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -96,6 +97,15 @@ class NetToolsTest(unittest.TestCase):
         self.assertEqual(raised.exception.code, 300)
         raised.exception.close()
 
+    def test_not_poolable_fallback_requests_pending_url(self):
+        # A redirect to a non-poolable URL must not replay the original POST.
+        pending = net_tools._NotPoolable(
+            f'{self.base}/echo', 'POST', json.dumps({'a': 1}).encode(),
+            {'Content-type': 'application/json'})
+        with mock.patch.object(net_tools, '_pooled_request', side_effect=pending):
+            result = net_tools.requests_urllib(f'{self.base}/missing', _json={'a': 2}, get_json=True)
+        self.assertEqual(result, {'echo': {'a': 1}})
+
 
 class PoolCleanupTest(unittest.TestCase):
     def test_idle_sweep_closes_expired_sockets(self):
@@ -110,8 +120,14 @@ class PoolCleanupTest(unittest.TestCase):
         fake = FakeConnection()
         with net_tools._http_pool_lock:
             net_tools._http_pool[key] = [(fake, time.monotonic() - 1000)]
-        net_tools._HTTP_POOL_LAST_SWEEP = 0
-        net_tools._sweep_http_pool(time.monotonic())
+        last_sweep = net_tools._HTTP_POOL_LAST_SWEEP
+        try:
+            net_tools._HTTP_POOL_LAST_SWEEP = 0
+            # A synthetic "now" keeps the interval guard testable on hosts whose
+            # monotonic clock has not reached the sweep interval yet.
+            net_tools._sweep_http_pool(time.monotonic() + net_tools._HTTP_POOL_SWEEP_SEC)
+        finally:
+            net_tools._HTTP_POOL_LAST_SWEEP = last_sweep
         self.assertTrue(fake.closed)
         with net_tools._http_pool_lock:
             self.assertNotIn(key, net_tools._http_pool)

@@ -268,6 +268,14 @@ def _merge_by_key(prefer, matched, seq_keys):
     return [by_key[key] for key in seq_keys if key in by_key]
 
 
+def _fill_missing_keys(matched, episodes, seq_keys):
+    """One episode per key: matches win, unmatched keys take the first source."""
+    by_key = {episode_key(ep): ep for ep in matched}
+    for ep in episodes:
+        by_key.setdefault(episode_key(ep), ep)
+    return [by_key[key] for key in seq_keys if key in by_key]
+
+
 def version_prefer_for_playlist(cur_list, eps_data, ep_success_map=None, current_key='',
                                 file_path='', rules=(), enabled=True):
     """Choose one version per episode key for the playlist.
@@ -390,8 +398,11 @@ def version_filter(episodes, file_path, media_source_id='', playlist=False,
         if prefer:
             return _merge_by_key(prefer, template_partial, seq_keys) \
                 if template_partial else prefer
-        # A partial template cannot fill unmatched episode keys on its own.
-        # Keep the original list instead of silently dropping those episodes.
+        if template_partial:
+            # The template matched only part of the season. Fill the gaps with
+            # any source rather than dropping those episodes or repeating the
+            # ones that already collapsed to a single version.
+            return _fill_missing_keys(template_partial, episodes, seq_keys)
         return list(episodes)
 
     builtin_kind, builtin_res = _builtin_pass(

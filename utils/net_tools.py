@@ -39,7 +39,27 @@ _http_pool_lock = threading.Lock()
 
 
 class _NotPoolable(Exception):
-    """The (possibly redirected) URL needs urllib's protocol support."""
+    """The (possibly redirected) URL needs urllib's protocol support.
+
+    Carries the pending request so the fallback can issue it directly instead
+    of replaying the original one (which may be a non-idempotent POST).
+    """
+
+    def __init__(self, url, method='GET', body=None, headers=None):
+        super().__init__(url)
+        self.url = url
+        self.method = method
+        self.body = body
+        self.headers = headers or {}
+
+    def as_request(self):
+        # A bodyless POST/PUT/PATCH still needs Content-Length: 0 for some
+        # servers, which urllib adds only when data is not None.
+        body = self.body
+        if body is None and self.method in ('POST', 'PUT', 'PATCH'):
+            body = b''
+        return urllib.request.Request(self.url, data=body, method=self.method,
+                                      headers=dict(self.headers))
 
 
 # Redirect URL cache: key -> (target_url, inserted_at). TTL is evaluated
@@ -68,7 +88,7 @@ def tg_notify(msg, silence=False):
     if not chat_id:
         return
     if msg == '_get_chat_id':
-        msg = f'message test success\n`chat_id = {chat_id}`\nneed to set `get_chat_id \= no`'
+        msg = f'message test success\n`chat_id = {chat_id}`\nneed to set `get_chat_id = no`'
     if silence_time:
         silence_time = [range(int(start), int(end)) for (start, end) in
                         [time_range.split('-') for time_range in silence_time]]
@@ -135,7 +155,7 @@ def _close_connections(connections):
 
 
 def _sweep_http_pool(now):
-    """Drop idle sockets that outlived their TTL; cap growth across hosts."""
+    """Drop idle sockets that outlived their TTL and empty pool buckets."""
     global _HTTP_POOL_LAST_SWEEP
     if now - _HTTP_POOL_LAST_SWEEP < _HTTP_POOL_SWEEP_SEC:
         return
@@ -193,10 +213,18 @@ def _return_http_connection(key, conn):
 
 
 def close_http_pool():
-    """Close every idle keep-alive connection (clean shutdown / tests)."""
-    with _http_pool_lock:
+    """Close every idle keep-alive connection (clean shutdown / tests).
+
+    Bounded lock wait so interpreter shutdown cannot hang when a worker thread
+    still holds the pool lock.
+    """
+    if not _http_pool_lock.acquire(timeout=1):
+        return
+    try:
         idle = [conn for bucket in _http_pool.values() for conn, _ in bucket]
         _http_pool.clear()
+    finally:
+        _http_pool_lock.release()
     _close_connections(idle)
 
 
@@ -234,7 +262,7 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False):
     while True:
         key = _pool_key(url)
         if key is None:
-            raise _NotPoolable(url)
+            raise _NotPoolable(url, method, body, headers)
         target = _request_target(url)
         attempts = 0
         stale_retry = True
@@ -286,12 +314,12 @@ def _pooled_request(url, method, body, headers, timeout, retry, silence=False):
                 if redirects > 5:
                     raise ConnectionError(f'too many redirects: {url}')
                 url = safe_url(urllib.parse.urljoin(url, location))
-                if _pool_key(url) is None:
-                    raise _NotPoolable(url)
                 if status in (301, 302, 303) and method != 'HEAD':
                     method, body = 'GET', None
                     headers = {k: v for k, v in headers.items()
                                if k.lower() not in ('content-type', 'content-length', 'transfer-encoding')}
+                if _pool_key(url) is None:
+                    raise _NotPoolable(url, method, body, headers)
                 continue
 
         # Match urllib: any non-2xx status is an HTTPError, including
@@ -335,8 +363,10 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
                                    timeout, retry, silence)
         except _NotPoolable as e:
             # A redirect left the poolable subset (IPv6/userinfo/other scheme);
-            # let urllib handle the whole request instead.
+            # hand the pending request to urllib instead of replaying this one.
             logger.info(f'http pool fallback to urllib: {e}')
+            req = e.as_request()
+            _json = None
         else:
             if decode:
                 return data.decode()
@@ -352,13 +382,13 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
                 return response
             break
         except socket.timeout:
-            logger.error(f'urllib timeout {try_times=} {host=}', silence=silence)
+            logger.error(f'urllib timeout {try_times=} {req.full_url=}', silence=silence)
             if try_times == retry:
-                raise TimeoutError(f'{try_times=} {host=}') from None
+                raise TimeoutError(f'{try_times=} {req.full_url=}') from None
         except urllib.error.URLError as e:
-            logger.error(f'urllib {try_times=} {host=}\n{str(e)[:100]}', silence=silence)
+            logger.error(f'urllib {try_times=} {req.full_url=}\n{str(e)[:100]}', silence=silence)
             if try_times == retry:
-                raise ConnectionError(f'{try_times=} {host=} \n{str(e)[:100]}') from None
+                raise ConnectionError(f'{try_times=} {req.full_url=} \n{str(e)[:100]}') from None
     if decode:
         return response.read().decode()
     if get_json:

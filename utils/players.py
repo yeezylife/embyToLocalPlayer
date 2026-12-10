@@ -211,7 +211,7 @@ title=Main
 
 
 def locate_current_index(episodes, data):
-    """Index of the playing episode, falling back to basename then 0.
+    """Index of the playing episode, or ``None`` when it is not in the list.
 
     Identity fields are tested in priority order over the whole list, so a
     same-numbered episode from another season can never shadow the real
@@ -231,7 +231,11 @@ def locate_current_index(episodes, data):
             elif value == wanted:
                 return i
 
+    # Plex playback data exposes ``index`` directly; Emby/Jellyfin expose it
+    # through ``main_ep_info`` only.
     index = data.get('index')
+    if index is None:
+        index = (data.get('main_ep_info') or {}).get('IndexNumber')
     if index is not None:
         parent = (data.get('main_ep_info') or {}).get('ParentIndexNumber')
         matches = [i for i, ep in enumerate(episodes)
@@ -240,12 +244,8 @@ def locate_current_index(episodes, data):
         if len(matches) == 1:
             return matches[0]
 
-    index = next((i for i, ep in enumerate(episodes)
-                  if ep.get('basename') == data.get('basename')), None)
-    if index is None:
-        logger.warn('playlist: current episode not found, default to first')
-        return 0
-    return index
+    return next((i for i, ep in enumerate(episodes)
+                 if ep.get('basename') == data.get('basename')), None)
 
 
 def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
@@ -335,9 +335,13 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
                 logger.error('mpv exit: by playlist_add_mpv: except OSError')
                 return {}
 
-    # 多版本时 basename 可能与起播版本不同，先按 item_id/路径定位，
-    # 再退回 basename，避免 cur_index=None 导致 TypeError。
+    # 多版本时 basename 可能与起播版本不同，先按 item_id/路径定位，再退回
+    # basename。定位失败时不要猜第一集：标记错集会把真正的一集从列表里删掉。
     cur_index = locate_current_index(episodes, data)
+    start_index = cur_index
+    if cur_index is None:
+        logger.warn('playlist: current episode not found, keep the full list')
+        cur_index = 0
 
     for _index, _ep in enumerate(episodes):
         _basename = _ep['basename']
@@ -346,7 +350,7 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
             playlist_data[_basename] = _ep
         else:
             playlist_data[_media_title] = _ep
-        if _index == cur_index:
+        if _index == start_index:
             _ep['is_start_file'] = True
     pre_index = max(0, cur_index - limit)
     pre_list = episodes[pre_index:cur_index]

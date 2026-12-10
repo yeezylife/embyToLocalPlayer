@@ -20,6 +20,7 @@ from utils.tools import (configs, MyLogger, open_local_folder, play_media_file,
                          activate_window_by_pid, get_player_cmd, ThreadWithReturnValue,
                          create_sparse_file)
 from utils.trakt_sync import trakt_api_client
+from utils.version_filter import paths_equal
 
 player_is_running = False
 logger = MyLogger()
@@ -346,12 +347,16 @@ def start_play(data):
         if total_sec == 86400:
             logger.info('skip update progress, cuz miss runtime data, may need to enable playlist')
         eps_data = eps_data_thread.join()
-        current_ep = [i for i in eps_data if i['file_path'] == data['file_path']][0]
-        current_ep['_stop_sec'] = stop_sec
-        for provider in 'trakt', 'bangumi', 'simkl':
-            if configs.raw.get(provider, 'enable_host', fallback=''):
-                threading.Thread(target=sync_third_party_for_eps,
-                                 kwargs={'eps': [current_ep], 'provider': provider}, daemon=True).start()
+        current_ep = next((i for i in eps_data
+                           if paths_equal(i.get('file_path'), data['file_path'])), None)
+        if current_ep:
+            current_ep['_stop_sec'] = stop_sec
+            for provider in 'trakt', 'bangumi', 'simkl':
+                if configs.raw.get(provider, 'enable_host', fallback=''):
+                    threading.Thread(target=sync_third_party_for_eps,
+                                     kwargs={'eps': [current_ep], 'provider': provider}, daemon=True).start()
+        else:
+            logger.warn('current episode not found in playlist, skip third party sync')
 
         if configs.gui_is_enable \
                 and progress_percent * 100 > configs.raw.getfloat('gui', 'delete_at', fallback=99.9):

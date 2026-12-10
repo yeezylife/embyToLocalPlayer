@@ -94,7 +94,7 @@ class Stdout:
     def flush(self):
         try:
             raw_stdout.flush()
-        except ValueError:
+        except (ValueError, OSError):
             pass
         if self.log_file:
             self.log_file.flush()
