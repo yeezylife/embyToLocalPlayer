@@ -801,3 +801,65 @@ class EditServerTest(LocalBrowserTestBase):
             self.client.login('https://emby.example.com:8096',
                               'alice', 'secret-pw', name=123)
         self.assertEqual(self.transport.calls, [])
+
+
+class ResumeRefreshTest(LocalBrowserTestBase):
+    def test_refresh_resume_one_request_and_cache_updated(self):
+        self.login()
+        self.client.resume()
+        calls = len(self.transport.calls)
+        self.client.resume()  # cached: no request
+        self.assertEqual(len(self.transport.calls), calls)
+        self.assertTrue(self.client.refresh_resume())
+        self.assertEqual(len(self.transport.calls), calls + 1)
+        self.assertIn('/Items/Resume', self.transport.calls[-1]['url'])
+        self.assertEqual(self.client._resume_version, 1)
+        self.client.resume()  # fresh cache again: no request
+        self.assertEqual(len(self.transport.calls), calls + 1)
+
+    def test_scheduled_refresh_fires_and_coalesces(self):
+        import time as _time
+        self.login()
+        self.client.schedule_resume_refresh(delay=0.05)
+        self.client.schedule_resume_refresh(delay=0.05)
+        _time.sleep(0.3)
+        self.assertEqual(self.client._resume_version, 1)
+
+    def test_scheduled_refresh_skipped_after_switch(self):
+        import time as _time
+        self.login()
+        self.client.login('https://other.example.com:8096',
+                          'alice', 'secret-pw')
+        self.store.switch('https://emby.example.com:8096')
+        self.client.schedule_resume_refresh(delay=0.05)
+        self.store.switch('https://other.example.com:8096')
+        _time.sleep(0.3)
+        self.assertEqual(self.client._resume_version, 0)
+
+    def test_page_polls_resume_version(self):
+        self.assertIn('resume_version', lb.PAGE_HTML)
+        self.assertIn('notify_playback_finished',
+                      open('utils/player_manager.py').read())
+
+
+class ResumeRefreshReviewTest(LocalBrowserTestBase):
+    def test_refresh_with_cache_disabled_makes_no_request(self):
+        self.login()
+        self.client.api_cache_days = 0
+        calls = len(self.transport.calls)
+        self.assertTrue(self.client.refresh_resume())
+        self.assertEqual(len(self.transport.calls), calls)
+        self.assertEqual(self.client._resume_version, 1)
+
+    def test_page_polls_light_version_endpoint(self):
+        self.assertIn('api("version")', lb.PAGE_HTML)
+        self.assertIn('window.scrollTo(0, y)', lb.PAGE_HTML)
+        src = open('utils/local_browser.py').read()
+        self.assertIn("'version': lambda", src)
+        self.assertIn('threading.Thread(target=client.refresh_resume',
+                      src)
+
+    def test_notify_only_when_progress_reported(self):
+        src = open('utils/player_manager.py').read()
+        self.assertIn('if progress_reported:', src)
+        self.assertEqual(src.count('progress_reported = True'), 2)

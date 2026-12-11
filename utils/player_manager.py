@@ -192,6 +192,7 @@ class BaseManager(BaseInit):
 
     def update_playback_for_eps(self):
         need_update_eps = []
+        progress_reported = False
         if not self.playlist_data:
             logger.error(f'skip update progress: playlist_data not found')
             return
@@ -247,6 +248,7 @@ class BaseManager(BaseInit):
                     ep['total_sec'] = total_sec
                     if _stop_sec / total_sec > 0.9 or _total_sec:
                         update_server_playback_progress(stop_sec=_stop_sec, data=ep)
+                        progress_reported = True
                         _skip = False
                 _skip and logger.info(f"skip update progress, {ep['basename']} miss runtime data")
             else:
@@ -259,8 +261,15 @@ class BaseManager(BaseInit):
                 # realtime_playing_request_sender(cur_sec=_stop_sec, data=ep, method='playing')
                 # realtime_playing_request_sender(cur_sec=_stop_sec, data=ep, method='end')
                 update_server_playback_progress(stop_sec=_stop_sec, data=ep)
+                progress_reported = True
             need_update_eps.append(ep)
         threading.Thread(target=self.prefetch_next_ep_playback_info, daemon=True).start()
+        if progress_reported:
+            try:
+                from utils import local_browser
+                local_browser.notify_playback_finished()
+            except Exception:
+                pass
         if not need_update_eps:
             return
         for provider in 'trakt', 'bangumi', 'simkl':

@@ -303,6 +303,9 @@ class EmbyClient:
         self.cache_dir = self.image_cache_dir
         self._relogin_lock = threading.Lock()
         self._last_relogin = {}
+        self._resume_version = 0
+        self._resume_timer = None
+        self._resume_timer_lock = threading.Lock()
         self._prune_started = False
         self._migrate_legacy_image_cache()
 
@@ -588,7 +591,8 @@ class EmbyClient:
                 'resume': _RESUME_CACHE_DAYS}
         return min(caps[tier], self.api_cache_days) * 86400
 
-    def _cached_get(self, kind, tier, path, params=None, timeout=15):
+    def _cached_get(self, kind, tier, path, params=None, timeout=15,
+                    force=False):
         server, entry = self._session()
         ttl = self._tier_ttl(tier)
         if not ttl:
@@ -601,7 +605,7 @@ class EmbyClient:
                 record = json.load(f)
             if isinstance(record, dict) and 'data' in record:
                 age = time.time() - float(record.get('fetched_at', 0))
-                if 0 <= age < ttl:
+                if not force and 0 <= age < ttl:
                     return record['data']
                 stale = record['data']
         except Exception:
@@ -706,14 +710,52 @@ class EmbyClient:
                                 f"Users/{entry['user_id']}/Views")
         return {'items': _items(data)}
 
-    def resume(self, limit=24):
+    def resume(self, limit=24, force=False):
         server, entry = self._session()
         data = self._cached_get('resume', 'resume',
                                 f"Users/{entry['user_id']}/Items/Resume", params={
             'Limit': _clamp_int(limit, 1, 100, 24),
             'Fields': _ITEM_FIELDS, 'MediaTypes': 'Video',
-            'EnableImageTypes': 'Primary,Backdrop,Thumb'})
+            'EnableImageTypes': 'Primary,Backdrop,Thumb'}, force=force)
         return {'items': _items(data)}
+
+    def refresh_resume(self):
+        """Refetch only continue-watching for the active server
+        (one request) and rewrite its cache entry.  Called after
+        playback progress is reported and on server switch, the two
+        moments the cached row is known to be stale; everything
+        else stays cached."""
+        if not self.api_cache_days:
+            self._resume_version += 1
+            return True
+        try:
+            self.resume(force=True)
+        except Exception as e:
+            logger.info(f'local browser resume refresh skipped: {e}')
+            return False
+        self._resume_version += 1
+        logger.info('local browser resume refreshed')
+        return True
+
+    def schedule_resume_refresh(self, delay=5):
+        """Refresh continue-watching `delay` seconds from now,
+        coalescing repeats.  Playback progress is reported first;
+        the short wait lets the server settle (next-up/resume rows
+        are computed server-side) before the single refetch.  If the
+        user switches server meanwhile, the switch already refreshed
+        the new server, so the stale timer does nothing."""
+        server = self.store.active()[0]
+        if not server:
+            return
+        with self._resume_timer_lock:
+            if self._resume_timer is not None:
+                self._resume_timer.cancel()
+            def fire():
+                if self.store.active()[0] == server:
+                    self.refresh_resume()
+            self._resume_timer = threading.Timer(delay, fire)
+            self._resume_timer.daemon = True
+            self._resume_timer.start()
 
     def latest(self, parent_id=None, limit=24):
         server, entry = self._session()
@@ -1235,7 +1277,23 @@ def _send_json(handler, status, data):
 
 def _state_with_cache(client, state=None):
     state = state if state is not None else client.store.public_state()
-    return {**state, 'cache': client.cache_stats()}
+    return {**state, 'cache': client.cache_stats(),
+            'resume_version': client._resume_version}
+
+
+def notify_playback_finished():
+    """Called by the player pipeline after progress is reported:
+    refresh the local page's continue-watching row shortly after,
+    even if the page itself has not been opened yet this run (the
+    cache is what the next visit reads).  No saved server, no
+    request."""
+    try:
+        if _client is None and not os.path.exists(
+                os.path.join(configs.cwd, SESSION_FILENAME)):
+            return
+        _default_client().schedule_resume_refresh(delay=5)
+    except Exception:
+        pass
 
 
 def handle_local_request(handler, method, play_callback, client=None):
@@ -1285,6 +1343,8 @@ def handle_local_request(handler, method, play_callback, client=None):
         if method == 'GET':
             routes = {
                 'state': lambda: _state_with_cache(client),
+                'version': lambda: {
+                    'resume_version': client._resume_version},
                 'views': client.views,
                 'resume': lambda: client.resume(query.get('limit', 24)),
                 'latest': lambda: client.latest(query.get('parent_id'),
@@ -1330,6 +1390,8 @@ def handle_local_request(handler, method, play_callback, client=None):
                     'all' if body.get('scope') == 'all' else 'api')
             elif action == 'switch':
                 client.store.switch(body.get('server'))
+                threading.Thread(target=client.refresh_resume,
+                                 daemon=True).start()
                 result = _state_with_cache(client)
             elif action == 'edit':
                 result = _state_with_cache(client, client.edit_server(
@@ -2148,6 +2210,28 @@ $("clearCacheBtn").addEventListener("click", () => {
 $("searchBtn").addEventListener("click", doSearch);
 $("searchInput").addEventListener("keydown",
   e => { if (e.key === "Enter") doSearch(); });
+let resumeVersion = null;
+setInterval(async () => {
+  if (!state || !state.logged_in || document.hidden) return;
+  try {
+    const fresh = await api("version");
+    if (resumeVersion === null) {
+      resumeVersion = fresh.resume_version;
+      return;
+    }
+    if (fresh.resume_version !== resumeVersion) {
+      resumeVersion = fresh.resume_version;
+      // Background refresh landed: redraw home (cache-only reads,
+      // no server request) if that is what is on screen.
+      if (currentView === null && currentDetailId === null &&
+          !$("browse").classList.contains("hidden")) {
+        const y = window.scrollY;
+        await showView(null, false);
+        window.scrollTo(0, y);
+      }
+    }
+  } catch (e) { /* local service momentarily busy */ }
+}, 3000);
 init();
 </script>
 </body>
