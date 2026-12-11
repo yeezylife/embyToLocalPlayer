@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import os
 import re
@@ -1751,10 +1752,42 @@ def list_episodes(data: dict):
             del params['SeasonId']
             logger.info('playlist: season_id not found fallback to series_id, may leak error')
         # 改用 season_id，避免S0命名不规范导致美化标题失败，不知道会不会影响S0混播。
-        # if _ := data['episodes_info']: 可能没有视频数据。
-        #     episodes = {'Items': _}
-        # else:
-        episodes = emby_thin.list_season_eps(season_id=season_id, params=params)
+        # The season fetch is one request through the user's proxy;
+        # when it fails or returns nothing, fall back to the episode
+        # list the caller already fetched (the local page always
+        # sends one with media sources) instead of degrading the
+        # playlist to the single playing episode.
+        try:
+            episodes = emby_thin.list_season_eps(
+                season_id=season_id, params=params)
+        except Exception as e:
+            logger.error(f'playlist season fetch failed: {e!r}')
+            episodes = None
+        fetched = episodes.get('Items') if isinstance(
+            episodes, dict) else None
+        if not fetched:
+            # The caller list is only trusted when it actually
+            # contains the playing episode (item or source id): an
+            # intercepted list from another season/show must not
+            # become the playlist.
+            playing_ids = {id_key(data.get('item_id')),
+                           id_key(data.get('media_source_id'))}
+            playing_ids.discard(None)
+            fallback = [ep for ep in (data.get('episodes_info') or [])
+                        if isinstance(ep, dict)
+                        and ep.get('MediaSources')]
+            contains_playing = any(
+                id_key(ep.get('Id')) in playing_ids
+                or any(isinstance(source, dict)
+                       and (id_key(source.get('Id')) in playing_ids
+                            or id_key(source.get('ItemId'))
+                            in playing_ids)
+                       for source in ep.get('MediaSources') or [])
+                for ep in fallback)
+            if fallback and contains_playing:
+                logger.info('playlist: using caller episode list '
+                            f'({len(fallback)} items)')
+                episodes = {'Items': copy.deepcopy(fallback)}
     # dump_json_file(episodes, 'z_playlist_movie.json')
     raw_items = episodes.get('Items') if isinstance(episodes, dict) else []
     if not isinstance(raw_items, (list, tuple)):
@@ -2108,6 +2141,7 @@ def list_episodes(data: dict):
             chosen_blocked = chosen_order is None and len(by_path) > 1
     episodes = [parse_item(i, o) for (o, i) in enumerate(episodes)]
 
+
     if title_intro_map_fail:
         debug_beep_win32()
         logger.info('pretty title: title_intro_map_fail')
@@ -2121,6 +2155,7 @@ def list_episodes(data: dict):
             and _paths_match(ep['file_path'], playing_path)]
         if len(targets) == 1:
             episodes[targets[0]]['media_title'] = data['media_title']
+
 
 
     stream_redirect = configs.check_str_match(episodes[0]['stream_url'], 'dev', 'stream_redirect', get_pair=True)

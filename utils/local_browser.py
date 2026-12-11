@@ -72,7 +72,8 @@ _ITEM_FIELDS = ('PrimaryImageAspectRatio,BasicSyncInfo,MediaSourceCount,'
 _DETAIL_FIELDS = ('Overview,Genres,People,Studios,ProviderIds,Path,'
                   'MediaSources,Chapters,Taglines,ProductionYear,'
                   'CommunityRating,OfficialRating,RunTimeTicks,PremiereDate')
-_EPISODE_FIELDS = 'MediaSources,Path,ProviderIds,Overview,RunTimeTicks'
+_EPISODE_FIELDS = ('MediaSources,Path,ProviderIds,Overview,'
+                   'RunTimeTicks,AlternateMediaSources,Chapters')
 _SORTS = {
     'added': ('DateCreated', 'Descending'),
     'name': ('SortName', 'Ascending'),

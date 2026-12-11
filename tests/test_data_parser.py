@@ -2735,3 +2735,90 @@ class StreamChoiceMatchTest(unittest.TestCase):
         from utils import data_parser
         source = inspect.getsource(data_parser.parse_received_data_emby)
         self.assertIn('not sub_none and not sub_delivery_url', source)
+
+
+class PlaylistFallbackTest(unittest.TestCase):
+    """Season fetch failure must not degrade to a single episode
+    when the caller already supplied the episode list (local page)."""
+
+    def _items(self):
+        return [
+            item('e1a', 1, 1, '/m/Show S01E01 - 1080p.mkv',
+                 [source('src-e1a', '/m/Show S01E01 - 1080p.mkv')]),
+            item('e2', 1, 2, '/m/Show S01E02 - 1080p.mkv',
+                 [source('src-e2', '/m/Show S01E02 - 1080p.mkv')]),
+        ]
+
+    def _run(self, thin_result, episodes_info):
+        class FakeThin:
+            def __init__(self, _data):
+                pass
+
+            def list_season_eps(self, season_id, params):
+                if isinstance(thin_result, Exception):
+                    raise thin_result
+                return thin_result
+
+        data = make_data(episodes_info=episodes_info)
+        with mock.patch.object(data_parser, 'EmbyApiThin', FakeThin), \
+                mock.patch.object(data_parser, 'configs', _Configs()), \
+                mock.patch.object(data_parser, 'logger', mock.Mock()):
+            return data_parser.list_episodes(data)
+
+    def test_fetch_error_falls_back_to_caller_list(self):
+        episodes = self._run(TimeoutError('slow proxy'), self._items())
+        self.assertEqual([ep['item_id'] for ep in episodes],
+                         ['e1a', 'e2'])
+
+    def test_empty_fetch_falls_back_to_caller_list(self):
+        episodes = self._run({'Items': []}, self._items())
+        self.assertEqual([ep['item_id'] for ep in episodes],
+                         ['e1a', 'e2'])
+
+    def test_sourceless_caller_list_not_used(self):
+        episodes = self._run({'Items': []},
+                             [{'Id': 'e1a'}, {'Id': 'e2'}])
+        self.assertEqual(len(episodes), 1)  # single-episode degrade
+
+    def test_fallback_does_not_mutate_caller_list(self):
+        items = self._items()
+        self._run(TimeoutError('slow proxy'), items)
+        self.assertEqual(items[0]['Id'], 'e1a')
+        self.assertNotIn('_path_identity', items[0])
+
+    def test_wrong_season_caller_list_not_used(self):
+        wrong = [
+            item('f1', 2, 1, '/m/Show S02E01.mkv',
+                 [source('src-f1', '/m/Show S02E01.mkv')]),
+            item('f2', 2, 2, '/m/Show S02E02.mkv',
+                 [source('src-f2', '/m/Show S02E02.mkv')]),
+        ]
+        data = make_data(item_id='e2', media_source_id='src-e2',
+                         basename='Show S01E02.mkv',
+                         media_title='Show S01E02.mkv',
+                         file_path='/m/Show S01E02.mkv',
+                         episodes_info=wrong)
+        episodes, _, _ = run_list_episodes([], data)
+        self.assertEqual(len(episodes), 1)  # single-episode degrade
+        self.assertNotIn(episodes[0]['item_id'], ('f1', 'f2'))
+
+    def test_caller_list_matched_by_source_item_id(self):
+        # Collapsed alternate: playing id only rides as a source
+        # ItemId inside another entry.
+        caller = [
+            item('e1', 1, 1, '/m/Show S01E01.mkv', [
+                source('src-e1', '/m/Show S01E01.mkv'),
+                source('src-e1b', '/m/Show S01E01 - 720p.mkv',
+                       item_id='e1b'),
+            ]),
+            item('e2', 1, 2, '/m/Show S01E02.mkv',
+                 [source('src-e2', '/m/Show S01E02.mkv')]),
+        ]
+        data = make_data(item_id='e1b', media_source_id='src-e1b',
+                         basename='Show S01E01 - 720p.mkv',
+                         media_title='Show S01E01 - 720p.mkv',
+                         file_path='/m/Show S01E01 - 720p.mkv',
+                         episodes_info=caller)
+        episodes, _, _ = run_list_episodes([], data)
+        self.assertEqual([ep['item_id'] for ep in episodes],
+                         ['e1b', 'e2'])

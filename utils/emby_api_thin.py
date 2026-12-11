@@ -83,8 +83,11 @@ class EmbyApiThin:
         return res
 
     def list_season_eps(self, season_id, params):
-        res = self.get(f'Shows/{season_id}/Episodes', params=params)
-        return res
+        # Whole-season payload through a proxy can be slow; the
+        # default 5s made the playlist intermittently degrade to
+        # the single playing episode.
+        return self.get(f'Shows/{season_id}/Episodes', params=params,
+                        timeout=15)
 
 
     def update_playing(self, data):
