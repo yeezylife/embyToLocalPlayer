@@ -3128,14 +3128,32 @@ class EighthReviewNetTest(_NetToolsServerBase):
         def from_net_tools():
             # Direct caller only: stdlib-internal paths (parse_headers,
             # putheader) legitimately reach these helpers from net_tools
-            # one frame further up.
-            return 'net_tools' in inspect.stack()[2].filename
+            # one frame further up.  Match the basename exactly -- this
+            # test file's own name contains 'net_tools' too.
+            return os.path.basename(
+                inspect.stack()[2].filename) == 'net_tools.py'
+
+        # Whether the real helper takes max_headers depends on the
+        # running Python (no on 3.12, required on 3.15); adapt the
+        # delegation to it instead of assuming either shape.
+        try:
+            original_takes_max = len(
+                inspect.signature(original_read).parameters) >= 2
+        except (TypeError, ValueError):
+            original_takes_max = False
 
         def read_headers_315(fp, max_headers=None):
             if max_headers is None and from_net_tools():
                 raise TypeError(
                     "_read_headers() missing 1 required positional "
                     "argument: 'max_headers'")
+            if original_takes_max:
+                # Stdlib-internal callers pass whatever their own
+                # version's signature requires; forward it untouched.
+                # Discarding it and calling original_read(fp) would
+                # TypeError on a real 3.15.
+                return original_read(
+                    fp, 100 if max_headers is None else max_headers)
             return original_read(fp)
 
         def legal_name(header):
@@ -3191,16 +3209,67 @@ class EighthReviewNetTest(_NetToolsServerBase):
         self.assertIn(b'CONNECT example.com:443 HTTP/1.1', seen[0])
         self.assertIn(b'Proxy-Authorization: Basic eA==', seen[0])
 
-        # The local replacement keeps the stdlib caps.
+        # The wrapper itself must accept the two-arg form on any
+        # Python version, forwarding max_headers when the real
+        # helper requires it (3.15) and not when it does not (3.12).
+        self.assertEqual(
+            read_headers_315(io.BytesIO(b'A: b\r\n\r\n'), 100),
+            [b'A: b\r\n', b'\r\n'])
+
+        # The local replacement keeps the stdlib caps, pinned at the
+        # exact boundaries so an off-by-one cannot pass unnoticed:
+        # 99 header lines + blank line = 100 entries is allowed,
+        # one more header line is not; a 65536-byte line including
+        # CRLF is allowed, 65537 is not.
         self.assertEqual(
             net_tools._read_raw_headers(io.BytesIO(b'A: b\r\n\r\n')),
             [b'A: b\r\n', b'\r\n'])
+        self.assertEqual(
+            len(net_tools._read_raw_headers(
+                io.BytesIO(b'A: b\r\n' * 99 + b'\r\n'))), 100)
         with self.assertRaises(http.client.HTTPException):
             net_tools._read_raw_headers(
-                io.BytesIO(b'A: b\r\n' * 101 + b'\r\n'))
+                io.BytesIO(b'A: b\r\n' * 100 + b'\r\n'))
+        self.assertEqual(
+            net_tools._read_raw_headers(
+                io.BytesIO(b'x' * 65534 + b'\r\n\r\n'))[0],
+            b'x' * 65534 + b'\r\n')
         with self.assertRaises(http.client.LineTooLong):
             net_tools._read_raw_headers(
-                io.BytesIO(b'A: ' + b'x' * 65536 + b'\r\n\r\n'))
+                io.BytesIO(b'x' * 65535 + b'\r\n\r\n'))
+
+    def test_proxy_tunnel_validators_reject_injection(self):
+        # The local tunnel validators replaced http.client's private
+        # ones in ee6b722; pin their rejection behavior so a regex
+        # edit cannot silently reopen CONNECT header injection.
+        # Validation runs before any send, so no socket is needed:
+        # if a case slips through, _tunnel fails on the missing
+        # socket with a different exception and the test goes red.
+        def attempt(host='example.com', headers=None):
+            conn = net_tools._HTTPConnection('127.0.0.1', 9, timeout=5)
+            try:
+                conn.set_tunnel('example.com', 443, headers=headers)
+                # Bypass set_tunnel's host parsing to exercise
+                # _tunnel's own host check directly.
+                conn._tunnel_host = host
+                with self.assertRaises(ValueError):
+                    conn._tunnel()
+            finally:
+                conn.close()
+
+        for host in ('exa mple.com', 'example.com\r\nInjected: x',
+                     'example.com\n', 'example\t.com',
+                     'example\x00.com', 'example\x7f.com'):
+            with self.subTest(host=repr(host)):
+                attempt(host=host)
+        for name in ('', ':x', 'a:b', 'a\r\nInjected', 'a\nb',
+                     ' a', '\ta'):
+            with self.subTest(header_name=repr(name)):
+                attempt(headers={name: 'v'})
+        for value in ('x\r\nInjected: y', 'x\ny', 'x\ry', 'x\r',
+                      'x\n', 'x\r\n'):
+            with self.subTest(header_value=repr(value)):
+                attempt(headers={'X-Test': value})
 
     def test_close_http_pool_during_in_flight_not_repopulated(self):
         net_tools.close_http_pool()
