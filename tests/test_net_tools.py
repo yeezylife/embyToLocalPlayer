@@ -3109,6 +3109,99 @@ class EighthReviewNetTest(_NetToolsServerBase):
         self.assertEqual(seen, [b'CONNECT example.com:80 HTTP/1.1',
                                 b'GET /x HTTP/1.1'])
 
+    def test_proxy_tunnel_survives_private_api_signature_change(self):
+        # Python 3.15 made http.client._read_headers(fp, max_headers)
+        # require the second argument; calling the private helper with
+        # the old one-arg form broke every proxied HTTPS request
+        # (playlist fetch and progress report) in real use.  Simulate
+        # that signature -- stdlib-internal callers pass the argument,
+        # external one-arg callers get TypeError -- and require the
+        # tunnel to work without the private helpers at all.
+        import http.client
+        import inspect
+        import io
+
+        original_read = http.client._read_headers
+        original_legal = http.client._is_legal_header_name
+        original_illegal = http.client._is_illegal_header_value
+
+        def from_net_tools():
+            # Direct caller only: stdlib-internal paths (parse_headers,
+            # putheader) legitimately reach these helpers from net_tools
+            # one frame further up.
+            return 'net_tools' in inspect.stack()[2].filename
+
+        def read_headers_315(fp, max_headers=None):
+            if max_headers is None and from_net_tools():
+                raise TypeError(
+                    "_read_headers() missing 1 required positional "
+                    "argument: 'max_headers'")
+            return original_read(fp)
+
+        def legal_name(header):
+            if from_net_tools():
+                raise AssertionError('private _is_legal_header_name used')
+            return original_legal(header)
+
+        def illegal_value(value):
+            if from_net_tools():
+                raise AssertionError('private _is_illegal_header_value used')
+            return original_illegal(value)
+
+        listener = socket.socket()
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        seen = []
+
+        def serve():
+            conn, _ = listener.accept()
+            conn.settimeout(5)
+            try:
+                buf = b''
+                while b'\r\n\r\n' not in buf:
+                    buf += conn.recv(4096)
+                seen.append(buf)
+                conn.sendall(b'HTTP/1.1 200 Established\r\n\r\n')
+                buf = b''
+                while b'\r\n\r\n' not in buf:
+                    buf += conn.recv(4096)
+                conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}')
+            finally:
+                conn.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        with mock.patch.object(http.client, '_read_headers',
+                               read_headers_315), \
+                mock.patch.object(http.client, '_is_legal_header_name',
+                                  legal_name), \
+                mock.patch.object(http.client, '_is_illegal_header_value',
+                                  illegal_value):
+            conn = net_tools._HTTPConnection(
+                '127.0.0.1', listener.getsockname()[1], timeout=5)
+            conn.set_tunnel('example.com', 443,
+                            headers={'Proxy-Authorization': 'Basic eA=='})
+            try:
+                conn.request('GET', '/x')
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), b'{}')
+            finally:
+                conn.close()
+        self.assertIn(b'CONNECT example.com:443 HTTP/1.1', seen[0])
+        self.assertIn(b'Proxy-Authorization: Basic eA==', seen[0])
+
+        # The local replacement keeps the stdlib caps.
+        self.assertEqual(
+            net_tools._read_raw_headers(io.BytesIO(b'A: b\r\n\r\n')),
+            [b'A: b\r\n', b'\r\n'])
+        with self.assertRaises(http.client.HTTPException):
+            net_tools._read_raw_headers(
+                io.BytesIO(b'A: b\r\n' * 101 + b'\r\n'))
+        with self.assertRaises(http.client.LineTooLong):
+            net_tools._read_raw_headers(
+                io.BytesIO(b'A: ' + b'x' * 65536 + b'\r\n\r\n'))
+
     def test_close_http_pool_during_in_flight_not_repopulated(self):
         net_tools.close_http_pool()
         conn = _FakeConn()

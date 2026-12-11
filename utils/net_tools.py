@@ -555,6 +555,35 @@ class _HTTPResponse(http.client.HTTPResponse):
         return False
 
 
+# Local equivalents of the http.client private helpers _tunnel needs.
+# Private stdlib signatures change between Python releases -- 3.15 made
+# _read_headers(fp, max_headers) require the second argument, which
+# broke every proxied HTTPS request (playlist fetch, progress report)
+# with a TypeError.  The tunnel path is too critical to depend on
+# private APIs, so keep stdlib-equivalent semantics here instead.
+_TUNNEL_MAX_HEADER_LINE = 65536  # http.client._MAXLINE
+_TUNNEL_MAX_HEADERS = 100        # http.client._MAXHEADERS
+_disallowed_tunnel_host_re = re.compile('[\x00-\x20\x7f]')
+_legal_header_name_re = re.compile(rb'[^:\s][^:\r\n]*')
+_illegal_header_value_re = re.compile(rb'\n(?![ \t])|\r(?![ \t\n])')
+
+
+def _read_raw_headers(fp):
+    """http.client._read_headers equivalent: raw lines up to blank."""
+    headers = []
+    while True:
+        line = fp.readline(_TUNNEL_MAX_HEADER_LINE + 1)
+        if len(line) > _TUNNEL_MAX_HEADER_LINE:
+            raise http.client.LineTooLong('header line')
+        headers.append(line)
+        if len(headers) > _TUNNEL_MAX_HEADERS:
+            raise http.client.HTTPException(
+                f'got more than {_TUNNEL_MAX_HEADERS} headers')
+        if line in (b'\r\n', b'\n', b''):
+            break
+    return headers
+
+
 class _ConnectionMixin:
     response_class = _HTTPResponse
 
@@ -564,8 +593,7 @@ class _ConnectionMixin:
         Mirrors http.client._tunnel (which reads exactly one status
         line) with the same interim caps as _HTTPResponse.begin().
         """
-        if http.client._contains_disallowed_url_pchar_re.search(
-                self._tunnel_host):
+        if _disallowed_tunnel_host_re.search(self._tunnel_host):
             raise ValueError('Tunnel host can\'t contain control '
                              'characters %r' % (self._tunnel_host,))
         connect = b'CONNECT %s:%d %s\r\n' % (
@@ -575,9 +603,9 @@ class _ConnectionMixin:
         for header, value in self._tunnel_headers.items():
             header_bytes = header.encode('latin-1')
             value_bytes = value.encode('latin-1')
-            if not http.client._is_legal_header_name(header_bytes):
+            if not _legal_header_name_re.fullmatch(header_bytes):
                 raise ValueError('Invalid header name %r' % (header_bytes,))
-            if http.client._is_illegal_header_value(value_bytes):
+            if _illegal_header_value_re.search(value_bytes):
                 raise ValueError('Invalid header value %r' % (value_bytes,))
             headers.append(b'%s: %s\r\n' % (header_bytes, value_bytes))
         headers.append(b'\r\n')
@@ -589,7 +617,7 @@ class _ConnectionMixin:
             interim_bytes = 0
             while True:
                 version, code, message = response._read_status()
-                raw_headers = http.client._read_headers(response.fp)
+                raw_headers = _read_raw_headers(response.fp)
                 if code == 101 or not 100 <= code < 200:
                     break
                 interim += 1
