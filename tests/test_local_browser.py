@@ -678,7 +678,7 @@ class DetailPageTest(LocalBrowserTestBase):
     def test_page_has_no_mount_disk_or_title(self):
         self.assertNotIn('mountDisk', lb.PAGE_HTML)
         self.assertNotIn('本地选片', lb.PAGE_HTML)
-        self.assertIn('renameServerBtn', lb.PAGE_HTML)
+        self.assertIn('editServerBtn', lb.PAGE_HTML)
         self.assertIn('versionSelect', lb.PAGE_HTML)
         self.assertIn('audioSelect', lb.PAGE_HTML)
         self.assertIn('subtitleSelect', lb.PAGE_HTML)
@@ -724,3 +724,80 @@ class ReviewFix2Test(LocalBrowserTestBase):
             self.store.rename('https://emby.example.com:8096',
                               {'evil': 1})
         self.assertEqual(lb._clamp_int(True, -1, 999, -1), -1)
+
+
+class EditServerTest(LocalBrowserTestBase):
+    def test_login_with_name_at_top(self):
+        state = self.client.login(
+            'https://emby.example.com:8096', 'alice', 'secret-pw',
+            name='我的服务器')
+        self.assertEqual(state['name'], '我的服务器')
+        self.assertEqual(state['username'], 'alice')
+
+    def test_edit_name_only_makes_no_server_request(self):
+        self.login()
+        calls = len(self.transport.calls)
+        state = self.client.edit_server(
+            'https://emby.example.com:8096', '新名字',
+            'https://emby.example.com:8096', 'alice', '')
+        self.assertEqual(state['name'], '新名字')
+        self.assertEqual(len(self.transport.calls), calls)
+
+    def test_edit_address_and_credentials_reauthenticates(self):
+        self.login()
+        state = self.client.edit_server(
+            'https://emby.example.com:8096', '搬家了',
+            'https://new.example.com:8096', 'alice', 'secret-pw')
+        self.assertEqual(state['server'],
+                         'https://new.example.com:8096')
+        self.assertEqual(state['name'], '搬家了')
+        self.assertIsNone(
+            self.store.entry('https://emby.example.com:8096'))
+        entry = self.store.entry('https://new.example.com:8096')
+        self.assertEqual(entry['password'], 'secret-pw')
+
+    def test_edit_wrong_password_keeps_old_entry(self):
+        self.login()
+        with self.assertRaises(lb.LocalBrowserError):
+            self.client.edit_server(
+                'https://emby.example.com:8096', 'x',
+                'https://emby.example.com:8096', 'alice', 'wrong')
+        entry = self.store.entry('https://emby.example.com:8096')
+        self.assertEqual(entry['password'], 'secret-pw')
+        self.assertNotIn('custom_name', entry)
+
+    def test_edit_to_existing_address_rejected(self):
+        self.login()
+        self.client.login('https://other.example.com:8096',
+                          'alice', 'secret-pw')
+        with self.assertRaises(lb.LocalBrowserError):
+            self.client.edit_server(
+                'https://other.example.com:8096', 'x',
+                'https://emby.example.com:8096', 'alice', '')
+
+    def test_page_history_and_edit_panel(self):
+        self.assertIn('loginName', lb.PAGE_HTML)
+        self.assertIn('editPanel', lb.PAGE_HTML)
+        self.assertIn('编辑当前服务器', lb.PAGE_HTML)
+        self.assertIn('popstate', lb.PAGE_HTML)
+        self.assertIn('pushState', lb.PAGE_HTML)
+        self.assertIn('history.back()', lb.PAGE_HTML)
+        # Emby hover states: gray shade + gray button on poster
+        # hover, green button on button hover.
+        self.assertIn('.card .poster:hover::after', lb.PAGE_HTML)
+        self.assertIn('.card .play-overlay:hover', lb.PAGE_HTML)
+        self.assertIn('background:var(--accent)', lb.PAGE_HTML)
+        # History states are tagged with their server, and the
+        # edit/add panels are history states themselves.
+        self.assertIn('navState.server', lb.PAGE_HTML)
+        self.assertIn('nav.server !== state.server', lb.PAGE_HTML)
+        self.assertIn('kind: "edit"', lb.PAGE_HTML)
+        self.assertIn('kind: "add"', lb.PAGE_HTML)
+        self.assertIn('$("editName").value = state.custom_name || ""',
+                      lb.PAGE_HTML)
+
+    def test_login_bad_name_rejected_before_any_request(self):
+        with self.assertRaises(lb.LocalBrowserError):
+            self.client.login('https://emby.example.com:8096',
+                              'alice', 'secret-pw', name=123)
+        self.assertEqual(self.transport.calls, [])

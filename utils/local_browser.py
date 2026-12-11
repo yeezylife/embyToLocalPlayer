@@ -228,6 +228,7 @@ class SessionStore:
                     'name': self._display_name(active, entry)
                     if active else '',
                     'custom_name': entry.get('custom_name', ''),
+                    'username': entry.get('username', ''),
                     'servers': servers}
 
     def rename(self, server, name):
@@ -261,6 +262,19 @@ class SessionStore:
             if server not in self._data['servers']:
                 raise LocalBrowserError('该服务器尚未登录', 404)
             self._data['active'] = server
+            self._save_locked()
+
+    def replace(self, old_server, new_server, entry):
+        with self._lock:
+            if old_server not in self._data['servers']:
+                raise LocalBrowserError('该服务器尚未登录', 404)
+            if new_server != old_server \
+                    and new_server in self._data['servers']:
+                raise LocalBrowserError('这个服务器地址已经保存过了')
+            self._data['servers'].pop(old_server, None)
+            self._data['servers'][new_server] = entry
+            if self._data.get('active') == old_server:
+                self._data['active'] = new_server
             self._save_locked()
 
     def remove(self, server=None):
@@ -476,7 +490,9 @@ class EmbyClient:
                 'display_name': user.get('Name') or username,
                 'password': password or ''}
 
-    def login(self, server_text, username, password):
+    def login(self, server_text, username, password, name=None):
+        if name is not None and not isinstance(name, str):
+            raise LocalBrowserError('服务器名称不对')
         try:
             server = normalize_server_url(server_text)
         except ValueError as e:
@@ -492,12 +508,56 @@ class EmbyClient:
                       'server_version': info.get('Version') or '',
                       'server_id': info.get('Id') or ''})
         old = self.store.entry(server)
-        if old and old.get('custom_name'):
-            entry['custom_name'] = old['custom_name']
+        custom_name = (name or '').strip()[:60] \
+            or (old.get('custom_name') if old else '')
+        if custom_name:
+            entry['custom_name'] = custom_name
         if old and old.get('user_id') != entry['user_id']:
             self._clear_for_entry(server, old, 'all')
         self.store.put(server, entry)
         logger.info(f'local browser login ok: {server}')
+        return self.store.public_state()
+
+    def edit_server(self, server, name, address, username, password):
+        old = self.store.entry(server)
+        if old is None:
+            raise LocalBrowserError('该服务器尚未登录', 404)
+        if name is not None and not isinstance(name, str):
+            raise LocalBrowserError('服务器名称不对')
+        try:
+            new_server = normalize_server_url(address)
+        except ValueError as e:
+            raise LocalBrowserError(f'服务器地址不对：{e}') from None
+        username = (username or '').strip() \
+            if isinstance(username, str) else ''
+        if not username:
+            raise LocalBrowserError('请填写用户名')
+        if password is not None and not isinstance(password, str):
+            raise LocalBrowserError('密码不对')
+        password = password or old.get('password', '')
+        custom_name = (name or '').strip()[:60]
+        if new_server == server and username == old.get('username') \
+                and password == old.get('password', ''):
+            entry = dict(old)  # name-only edit: no server request
+        else:
+            info = self._request(new_server, 'System/Info/Public',
+                                 timeout=10)
+            if not isinstance(info, dict) or not info.get('Id'):
+                raise LocalBrowserError('这不像一个 Emby 服务器', 502)
+            entry = self._authenticate(new_server, username, password)
+            entry.update({'server_name': info.get('ServerName') or '',
+                          'server_version': info.get('Version') or '',
+                          'server_id': info.get('Id') or ''})
+        if custom_name:
+            entry['custom_name'] = custom_name
+        else:
+            entry.pop('custom_name', None)
+        self.store.replace(server, new_server, entry)
+        if new_server != server or old.get('user_id') != entry.get(
+                'user_id'):
+            # Cache is keyed by server+user; the old keys are orphaned.
+            self._clear_for_entry(server, old, 'all')
+        logger.info(f'local browser server edited: {new_server}')
         return self.store.public_state()
 
     # -- API JSON cache (cache/api/) -----------------------------------
@@ -1258,7 +1318,7 @@ def handle_local_request(handler, method, play_callback, client=None):
             if action == 'login':
                 result = _state_with_cache(client, client.login(
                     body.get('server'), body.get('username'),
-                    body.get('password')))
+                    body.get('password'), body.get('name')))
             elif action == 'logout':
                 server = body.get('server') or client.store.active()[0]
                 if server:
@@ -1271,6 +1331,11 @@ def handle_local_request(handler, method, play_callback, client=None):
             elif action == 'switch':
                 client.store.switch(body.get('server'))
                 result = _state_with_cache(client)
+            elif action == 'edit':
+                result = _state_with_cache(client, client.edit_server(
+                    body.get('server') or client.store.active()[0],
+                    body.get('name'), body.get('address'),
+                    body.get('username'), body.get('password')))
             elif action == 'rename':
                 client.store.rename(
                     body.get('server') or client.store.active()[0],
@@ -1354,19 +1419,31 @@ PAGE_HTML = r'''
   .card .poster { position:relative; aspect-ratio:2/3; background:#262a31;
     border-radius:8px; overflow:hidden; }
   .card img { width:100%; height:100%; object-fit:cover; display:block; }
-  .card .play-overlay { position:absolute; top:50%; left:50%;
+  /* Hover states, matching Emby: plain poster at rest; hovering the
+     poster lays a translucent gray shade over it and shows a gray
+     play button; hovering the button itself turns it green while
+     the shade stays. */
+  .card .poster::after { content:""; position:absolute; inset:0;
+    background:rgba(32,36,42,.55); opacity:0; pointer-events:none;
+    transition:opacity .15s ease; }
+  .card .poster:hover::after, .card:focus-within .poster::after {
+    opacity:1; }
+  .card .play-overlay { position:absolute; top:50%; left:50%; z-index:1;
     transform:translate(-50%,-50%); width:56px; height:56px;
     border-radius:50%; border:none; padding:0; cursor:pointer;
-    background:rgba(20,22,26,.62); opacity:0;
-    transition:opacity .15s ease; display:flex;
+    background:rgba(58,63,72,.72); opacity:0;
+    transition:opacity .15s ease, background .15s ease; display:flex;
     align-items:center; justify-content:center; }
   .card .play-overlay::after { content:""; margin-left:4px;
     border-style:solid; border-width:11px 0 11px 18px;
     border-color:transparent transparent transparent #fff; }
-  .card:hover .play-overlay, .card:focus-within .play-overlay {
-    opacity:1; }
-  .card .play-overlay:hover { background:rgba(20,22,26,.85); }
-  @media (hover:none) { .card .play-overlay { opacity:.9; } }
+  .card .poster:hover .play-overlay,
+  .card:focus-within .play-overlay { opacity:1; }
+  .card .play-overlay:hover { background:var(--accent); }
+  @media (hover:none) {
+    .card .play-overlay { opacity:.9; }
+    .card .poster::after { display:none; }
+  }
   @media (max-width:720px) {
     header { grid-template-columns:1fr; }
     .header-search { justify-self:stretch; }
@@ -1378,7 +1455,7 @@ PAGE_HTML = r'''
     display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
     overflow:hidden; }
   .card .sub { color:var(--muted); font-size:12px; margin-top:2px; }
-  .progress { position:absolute; left:0; right:0; bottom:0; height:4px;
+  .progress { position:absolute; z-index:1; left:0; right:0; bottom:0; height:4px;
     background:rgba(255,255,255,.25); }
   .progress > div { height:100%; background:var(--accent); }
   .tabs { display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 6px; }
@@ -1426,7 +1503,7 @@ PAGE_HTML = r'''
     <button id="settingsBtn" class="hidden" title="设置"
       aria-label="设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94L14.4 2.81c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87C2.62 9.082.66 9.34 2.86 9.48l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0.59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg></button>
     <div id="settingsMenu" class="hidden">
-      <button id="renameServerBtn">给当前服务器改名</button>
+      <button id="editServerBtn">编辑当前服务器</button>
       <button id="addServerBtn">添加服务器</button>
       <button id="removeServerBtn">删除当前服务器</button>
       <button id="refreshBtn"
@@ -1444,6 +1521,8 @@ PAGE_HTML = r'''
 <main>
   <section id="loginPanel" class="panel hidden">
     <h2>登录 Emby 服务器</h2>
+    <label>服务器名称（可选，自己好认的名字）</label>
+    <input id="loginName" placeholder="例如：家里 / 朋友的">
     <label>服务器地址</label>
     <input id="loginServer" placeholder="https://example.com:8096">
     <label>用户名</label>
@@ -1462,6 +1541,19 @@ PAGE_HTML = r'''
       浏览数据和图片会缓存在安装目录的 cache 文件夹里，重复打开
       不再请求服务器；服务器有新内容时在左上角设置里点“刷新数据”。</p>
   </section>
+  <section id="editPanel" class="panel hidden">
+    <h2>编辑当前服务器</h2>
+    <label>服务器名称</label>
+    <input id="editName">
+    <label>服务器地址</label>
+    <input id="editServer">
+    <label>用户名</label>
+    <input id="editUser" autocomplete="username">
+    <label>密码（留空表示不修改）</label>
+    <input id="editPass" type="password" autocomplete="current-password">
+    <button id="editSaveBtn" class="primary">保存</button>
+    <button id="editCancelBtn">取消，返回选片</button>
+  </section>
   <section id="browse" class="hidden">
     <div class="tabs" id="viewTabs"></div>
     <div id="content"></div>
@@ -1478,8 +1570,13 @@ let currentView = null;      // null = 首页, otherwise library id
 let listStart = 0, listTotal = 0, listParent = null, listSearch = null;
 let listSort = "added";
 let renderSeq = 0;           // drops out-of-order async renders
-let navStack = [];           // detail ids / "list" for the Back button
 let currentDetailId = null;
+function pushHistory(navState) {
+  // Tag with the current server: after switching/removing/editing a
+  // server, Back must not replay another server's item ids.
+  navState.server = state ? state.server : null;
+  try { history.pushState(navState, ""); } catch (e) { /* file:// */ }
+}
 let lastPlayAt = 0, lastPlayId = null;
 
 function toast(msg) {
@@ -1596,7 +1693,7 @@ async function play(itemId, mediaSourceId, startTicks,
 }
 
 async function openItem(id, type, pushNav = true) {
-  if (pushNav) navStack.push(currentDetailId || "list");
+  if (pushNav) pushHistory({kind: "detail", id});
   const seq = ++renderSeq;
   try {
     const data = await api("item?id=" + encodeURIComponent(id));
@@ -1666,13 +1763,7 @@ function renderDetail(item, defaults = {}) {
     </div>
     <div id="seriesArea"></div>`;
   currentDetailId = item.Id;
-  $("backBtn").addEventListener("click", () => {
-    const prev = navStack.pop();
-    if (prev && prev !== "list") { openItem(prev, null, false); return; }
-    currentDetailId = null;
-    if (listSearch) { renderSeq++; renderList().catch(e => toast(e.message)); }
-    else showView(currentView);
-  });
+  $("backBtn").addEventListener("click", () => history.back());
   if (!isSeries && sources.length) {
     const versionSel = $("versionSelect");
     // Preselect the configured preference (version_prefer winner);
@@ -1833,9 +1924,10 @@ async function renderList(append = false) {
     grid.innerHTML = '<p class="muted">没有找到内容</p>';
 }
 
-async function showView(viewId) {
+async function showView(viewId, pushNav = true) {
   currentDetailId = null;
-  navStack = [];
+  if (pushNav) pushHistory(viewId
+    ? {kind: "list", view: viewId} : {kind: "home"});
   const seq = ++renderSeq;
   currentView = viewId;
   listParent = viewId; listSearch = null;
@@ -1861,6 +1953,7 @@ function renderState() {
   $("loginPanel").classList.toggle("hidden", !!loggedIn);
   if (loggedIn) $("cancelAddBtn").classList.add("hidden");
   $("browse").classList.toggle("hidden", !loggedIn);
+  if (loggedIn) $("editPanel").classList.add("hidden");
   for (const id of ["serverSelect", "settingsBtn",
                     "searchInput", "searchBtn"])
     $(id).classList.toggle("hidden", !loggedIn);
@@ -1885,19 +1978,53 @@ async function switchServer(server) {
     state = await api("switch", {method: "POST", body: {server}});
     renderState();
     await refreshTabs();
-    await showView(null);
+    await showView(null, false);
   } catch (e) { toast(e.message); }
 }
+
+window.addEventListener("popstate", async e => {
+  const nav = e.state || {kind: "home"};
+  if (!state || !state.logged_in) return;
+  if (nav.server && nav.server !== state.server) {
+    $("editPanel").classList.add("hidden");
+    $("loginPanel").classList.add("hidden");
+    $("browse").classList.remove("hidden");
+    await showView(null, false);
+    return;
+  }
+  if (nav.kind === "edit") { showEditPanel(); return; }
+  if (nav.kind === "add") { showAddPanel(); return; }
+  $("editPanel").classList.add("hidden");
+  $("loginPanel").classList.add("hidden");
+  $("browse").classList.remove("hidden");
+  try {
+    if (nav.kind === "detail" && nav.id) {
+      await openItem(nav.id, null, false);
+    } else if (nav.kind === "list" && nav.view) {
+      await showView(nav.view, false);
+    } else if (nav.kind === "search" && nav.term) {
+      currentDetailId = null;
+      listParent = null; listSearch = nav.term;
+      $("searchInput").value = nav.term;
+      renderSeq++;
+      await renderList();
+    } else {
+      await showView(null, false);
+    }
+  } catch (err) { toast(err.message); }
+});
 
 async function init() {
   try {
     state = await api("state");
     renderState();
-    if (state.logged_in) { await refreshTabs(); await showView(null); }
+    history.replaceState(
+      {kind: state.logged_in ? "home" : "login"}, "");
+    if (state.logged_in) { await refreshTabs(); await showView(null, false); }
   } catch (e) { toast(e.message); }
 }
 
-for (const id of ["loginServer", "loginUser", "loginPass"])
+for (const id of ["loginName", "loginServer", "loginUser", "loginPass"])
   $(id).addEventListener("keydown", e => {
     if (e.key === "Enter") $("loginBtn").click();
   });
@@ -1908,20 +2035,23 @@ $("loginServer").addEventListener("input", e => {
   $("httpWarn").classList.toggle("hidden", !isHttp);
 });
 $("cancelAddBtn").addEventListener("click", async () => {
-  renderState();
-  await showView(currentView);
+  if (history.state && history.state.kind === "add") history.back();
+  else { renderState(); await showView(currentView, false); }
 });
 $("loginBtn").addEventListener("click", async () => {
   try {
     state = await api("login", {method: "POST", body: {
+      name: $("loginName").value,
       server: $("loginServer").value,
       username: $("loginUser").value,
       password: $("loginPass").value,
     }});
     $("loginPass").value = "";
+    $("loginName").value = "";
     renderState();
     await refreshTabs();
-    await showView(null);
+    await showView(null, false);
+    history.replaceState({kind: "home"}, "");
     toast("登录成功");
   } catch (e) { toast(e.message); }
 });
@@ -1937,35 +2067,64 @@ document.addEventListener("click", e => {
   if (!$("settingsMenu").contains(e.target))
     $("settingsMenu").classList.add("hidden");
 });
-$("renameServerBtn").addEventListener("click", async () => {
-  const current = (state.servers || []).find(
-    s => s.server === state.server) || {};
-  const name = prompt("给这个服务器起个名字（留空恢复服务器原名）",
-                      current.custom_name || current.name || "");
-  if (name === null) return;
+function showEditPanel() {
+  $("editName").value = state.custom_name || "";
+  $("editName").placeholder = state.name || "";
+  $("editServer").value = state.server || "";
+  $("editUser").value = state.username || "";
+  $("editPass").value = "";
+  $("browse").classList.add("hidden");
+  $("loginPanel").classList.add("hidden");
+  $("editPanel").classList.remove("hidden");
+}
+$("editServerBtn").addEventListener("click", () => {
+  pushHistory({kind: "edit"});
+  showEditPanel();
+});
+$("editCancelBtn").addEventListener("click", () => {
+  if (history.state && history.state.kind === "edit") history.back();
+  else { $("editPanel").classList.add("hidden"); renderState(); }
+});
+$("editSaveBtn").addEventListener("click", async () => {
   try {
-    state = await api("rename", {method: "POST",
-      body: {server: state.server, name}});
+    state = await api("edit", {method: "POST", body: {
+      server: state.server,
+      name: $("editName").value,
+      address: $("editServer").value,
+      username: $("editUser").value,
+      password: $("editPass").value,
+    }});
+    $("editPass").value = "";
+    $("editPanel").classList.add("hidden");
     renderState();
-    toast("已改名");
+    await refreshTabs();
+    await showView(null, false);
+    history.replaceState({kind: "home"}, "");
+    toast("已保存");
   } catch (e) { toast(e.message); }
 });
-$("addServerBtn").addEventListener("click", () => {
+function showAddPanel() {
   $("browse").classList.add("hidden");
+  $("editPanel").classList.add("hidden");
   $("loginPanel").classList.remove("hidden");
   $("cancelAddBtn").classList.remove("hidden");
+}
+$("addServerBtn").addEventListener("click", () => {
+  pushHistory({kind: "add"});
+  showAddPanel();
 });
 $("removeServerBtn").addEventListener("click", async () => {
   if (!confirm("删除当前服务器的保存登录信息？")) return;
   try {
     state = await api("logout", {method: "POST", body: {server: state.server}});
     renderState();
-    if (state.logged_in) { await refreshTabs(); await showView(null); }
+    if (state.logged_in) { await refreshTabs(); await showView(null, false); }
   } catch (e) { toast(e.message); }
 });
 async function doSearch() {
   const term = $("searchInput").value.trim();
   if (!term) { showView(currentView); return; }
+  pushHistory({kind: "search", term});
   listParent = null; listSearch = term;
   renderSeq++;
   try { await renderList(); } catch (e) { toast(e.message); }
@@ -1978,7 +2137,7 @@ async function clearCache(scope, label) {
     state = await api("state");
     renderState();
     await refreshTabs();
-    await showView(currentView);
+    await showView(currentView, false);
   } catch (e) { toast(e.message); }
 }
 $("refreshBtn").addEventListener("click", () => clearCache("api", "刷新"));
