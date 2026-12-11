@@ -41,9 +41,11 @@ class FakeTransport:
         self.image_payload = b'\xff\xd8poster'
 
     def __call__(self, url, params=None, _json=None, headers=None,
-                 get_json=False, res_only=False, timeout=15, retry=2):
+                 get_json=False, res_only=False, timeout=15, retry=2,
+                 method=None):
         self.calls.append({'url': url, 'params': params, 'json': _json,
-                           'headers': headers or {}})
+                           'headers': headers or {}, 'method': method,
+                           'get_json': get_json})
         if 'System/Info/Public' in url:
             return {'Id': 'srv1', 'ServerName': 'MyEmby', 'Version': '4.8'}
         if 'AuthenticateByName' in url:
@@ -54,6 +56,8 @@ class FakeTransport:
         token = (headers or {}).get('X-Emby-Token')
         if token in self.expired_tokens:
             raise http_error(401)
+        if 'PlayedItems' in url:
+            return {'Played': method == 'POST'}
         if '/Images/' in url:
             return FakeResponse(self.image_payload)
         if 'PlaybackInfo' in url:
@@ -917,3 +921,36 @@ class ServerOrderReviewTest(LocalBrowserTestBase):
         self.assertIn('draggable="true"', lb.PAGE_HTML)
         self.assertIn('服务器列表已变化，请重新排序', lb.PAGE_HTML)
         self.assertIn('$("sortServersBtn").disabled', lb.PAGE_HTML)
+
+
+class MarkPlayedTest(LocalBrowserTestBase):
+    def test_mark_played_posts_and_unplayed_deletes(self):
+        self.login()
+        result = self.client.mark_played('ep1', True)
+        self.assertEqual(result, {'ok': True, 'played': True})
+        call = self.transport.urls('PlayedItems')[0]
+        self.assertEqual(call['method'], 'POST')
+        self.assertIn('/emby/Users/user1/PlayedItems/ep1', call['url'])
+        # 204/empty replies must not become JSON parse failures.
+        self.assertFalse(call['get_json'])
+        self.client.mark_played('ep1', False)
+        call = self.transport.urls('PlayedItems')[1]
+        self.assertEqual(call['method'], 'DELETE')
+
+    def test_mark_played_rejects_non_bool_and_bad_id(self):
+        self.login()
+        with self.assertRaises(lb.LocalBrowserError):
+            self.client.mark_played('ep1', 'yes')
+        with self.assertRaises(lb.LocalBrowserError):
+            self.client.mark_played('../x', True)
+        self.assertEqual(self.transport.urls('PlayedItems'), [])
+
+    def test_mark_played_invalidates_resume_cache(self):
+        self.login()
+        self.client.resume()
+        self.assertTrue(self.transport.urls('/Items/Resume'))
+        self.client.mark_played('ep1', True)
+        before = len(self.transport.urls('/Items/Resume'))
+        self.client.resume()
+        self.assertEqual(len(self.transport.urls('/Items/Resume')),
+                         before + 1)

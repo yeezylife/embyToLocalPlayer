@@ -406,12 +406,14 @@ class EmbyClient:
         return headers
 
     def _request(self, server, path, *, token=None, params=None, body=None,
-                 timeout=15):
+                 timeout=15, method=None, get_json=True):
         url = f'{server}/emby/{path}'
+        extra = {'method': method} if method else {}
         try:
             return self.transport(url, params=params, _json=body,
                                   headers=self._headers(token),
-                                  get_json=True, timeout=timeout, retry=2)
+                                  get_json=get_json, timeout=timeout,
+                                  retry=2, **extra)
         except urllib.error.HTTPError as e:
             code = e.code
             e.close()
@@ -442,6 +444,44 @@ class EmbyClient:
             entry = self._relogin(server, entry)
             return self._request(server, path, token=entry['token'],
                                  params=params, timeout=timeout)
+
+    def _send(self, path, method, timeout=15):
+        """Authenticated write with the same re-login retry as _get."""
+        server, entry = self._session()
+        if not entry.get('token'):
+            entry = self._relogin(server, entry)
+        try:
+            return self._request(server, path, token=entry['token'],
+                                 timeout=timeout, method=method,
+                                 get_json=False)
+        except LocalBrowserError as e:
+            if e.status != 401:
+                raise
+            entry = self._relogin(server, entry)
+            return self._request(server, path, token=entry['token'],
+                                 timeout=timeout, method=method,
+                                 get_json=False)
+
+    def mark_played(self, item_id, played):
+        """Emby 标记为已看/未看: POST/DELETE PlayedItems."""
+        if not isinstance(played, bool):
+            raise LocalBrowserError('played 参数不对')
+        server, entry = self._session()
+        self._send(
+            f"Users/{entry['user_id']}/PlayedItems/"
+            f"{_valid_id(item_id)}",
+            'POST' if played else 'DELETE')
+        # Played state shows in resume/next-up/detail/episode
+        # lists: drop those caches so the next visit refetches.
+        prefix = self._server_prefix(server, entry) + '_'
+        self._delete_cache_files(
+            self.api_cache_dir,
+            lambda name: name.startswith(
+                (prefix + 'resume_', prefix + 'nextup_',
+                 prefix + 'item_', prefix + 'episodes_')))
+        logger.info(f'local browser mark '
+                    f'{"played" if played else "unplayed"}: {item_id}')
+        return {'ok': True, 'played': played}
 
     def _relogin(self, server, stale_entry):
         """Token expired: log in again with the saved credentials.
@@ -1420,6 +1460,11 @@ def handle_local_request(handler, method, play_callback, client=None):
                     body.get('server') or client.store.active()[0],
                     body.get('name'))
                 result = _state_with_cache(client)
+            elif action == 'mark_played':
+                result = client.mark_played(body.get('item_id'),
+                                            body.get('played'))
+                threading.Thread(target=client.refresh_resume,
+                                 daemon=True).start()
             elif action == 'play':
                 payload = client.build_play_payload(
                     body.get('item_id'),
@@ -1817,10 +1862,13 @@ function renderDetail(item, defaults = {}) {
   const resumeMin = ud.PlaybackPositionTicks
     ? Math.floor(ud.PlaybackPositionTicks / 600000000) : 0;
   const isSeries = item.Type === "Series";
-  const playButtons = isSeries ? "" :
+  const markBtn = `<button id="markPlayedBtn">${
+    ud.Played ? "标记为未看" : "标记为已看"}</button>`;
+  const playButtons = isSeries ? markBtn :
     `<button class="primary" id="playBtn">${resumeMin
         ? "继续播放（" + resumeMin + " 分钟处）" : "播放"}</button>
-     ${resumeMin ? '<button id="playFromStartBtn">从头播放</button>' : ""}`;
+     ${resumeMin ? '<button id="playFromStartBtn">从头播放</button>' : ""}
+     ${markBtn}`;
   const pickers = isSeries || !sources.length ? "" : `
     <div class="actions">
       <label class="muted">视频版本</label>
@@ -1897,6 +1945,20 @@ function renderDetail(item, defaults = {}) {
     $("playFromStartBtn").addEventListener("click", () => {
       const c = choice();
       play(item.Id, c.source, 0, c.audio, c.subtitle);
+    });
+  if ($("markPlayedBtn"))
+    $("markPlayedBtn").addEventListener("click", async () => {
+      const btn = $("markPlayedBtn");
+      const target = !ud.Played;
+      btn.disabled = true;
+      try {
+        await api("mark_played", {method: "POST",
+          body: {item_id: item.Id, played: target}});
+        ud.Played = target;
+        btn.textContent = target ? "标记为未看" : "标记为已看";
+        toast(target ? "已标记为已看" : "已标记为未看");
+      } catch (e) { toast(e.message); }
+      btn.disabled = false;
     });
   // Series detail and episode detail both carry season/episode lists.
   const seriesId = isSeries ? item.Id : item.SeriesId;
