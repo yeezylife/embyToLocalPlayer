@@ -863,3 +863,57 @@ class ResumeRefreshReviewTest(LocalBrowserTestBase):
         src = open('utils/player_manager.py').read()
         self.assertIn('if progress_reported:', src)
         self.assertEqual(src.count('progress_reported = True'), 2)
+
+
+class ServerOrderTest(LocalBrowserTestBase):
+    def _three_servers(self):
+        self.login()
+        self.client.login('https://b.example.com:8096',
+                          'alice', 'secret-pw', name='B')
+        self.client.login('https://c.example.com:8096',
+                          'alice', 'secret-pw', name='C')
+
+    def test_reorder_persists_in_state(self):
+        self._three_servers()
+        order = ['https://c.example.com:8096',
+                 'https://emby.example.com:8096',
+                 'https://b.example.com:8096']
+        self.store.reorder(order)
+        state = self.store.public_state()
+        self.assertEqual([s['server'] for s in state['servers']], order)
+        reloaded = lb.SessionStore(path=self.store.path)
+        self.assertEqual(
+            [s['server'] for s in reloaded.public_state()['servers']],
+            order)
+
+    def test_reorder_rejects_non_permutation(self):
+        self._three_servers()
+        for bad in (['https://b.example.com:8096'],
+                    ['https://b.example.com:8096'] * 3,
+                    'not-a-list', [1, 2, 3], None):
+            with self.assertRaises(lb.LocalBrowserError):
+                self.store.reorder(bad)
+
+    def test_edit_address_keeps_position(self):
+        self._three_servers()
+        self.client.edit_server(
+            'https://b.example.com:8096', 'B',
+            'https://b2.example.com:8096', 'alice', 'secret-pw')
+        servers = [s['server']
+                   for s in self.store.public_state()['servers']]
+        self.assertEqual(servers[1], 'https://b2.example.com:8096')
+
+    def test_sort_panel_in_page(self):
+        self.assertIn('服务器排序', lb.PAGE_HTML)
+        self.assertIn('sortPanel', lb.PAGE_HTML)
+        self.assertIn('kind: "sort"', lb.PAGE_HTML)
+        # Menu order: edit, then sort.
+        self.assertLess(lb.PAGE_HTML.index('编辑当前服务器'),
+                        lb.PAGE_HTML.index('服务器排序'))
+
+
+class ServerOrderReviewTest(LocalBrowserTestBase):
+    def test_sort_panel_drag_address_and_stale_handling(self):
+        self.assertIn('draggable="true"', lb.PAGE_HTML)
+        self.assertIn('服务器列表已变化，请重新排序', lb.PAGE_HTML)
+        self.assertIn('$("sortServersBtn").disabled', lb.PAGE_HTML)

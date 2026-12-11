@@ -271,10 +271,23 @@ class SessionStore:
             if new_server != old_server \
                     and new_server in self._data['servers']:
                 raise LocalBrowserError('这个服务器地址已经保存过了')
-            self._data['servers'].pop(old_server, None)
-            self._data['servers'][new_server] = entry
+            self._data['servers'] = {
+                (new_server if url == old_server else url):
+                (entry if url == old_server else existing)
+                for url, existing in self._data['servers'].items()}
             if self._data.get('active') == old_server:
                 self._data['active'] = new_server
+            self._save_locked()
+
+    def reorder(self, order):
+        if not isinstance(order, list) or not all(
+                isinstance(url, str) for url in order):
+            raise LocalBrowserError('服务器排序不对')
+        with self._lock:
+            if sorted(order) != sorted(self._data['servers']):
+                raise LocalBrowserError('服务器排序不对')
+            self._data['servers'] = {
+                url: self._data['servers'][url] for url in order}
             self._save_locked()
 
     def remove(self, server=None):
@@ -1393,6 +1406,9 @@ def handle_local_request(handler, method, play_callback, client=None):
                 threading.Thread(target=client.refresh_resume,
                                  daemon=True).start()
                 result = _state_with_cache(client)
+            elif action == 'reorder':
+                client.store.reorder(body.get('order'))
+                result = _state_with_cache(client)
             elif action == 'edit':
                 result = _state_with_cache(client, client.edit_server(
                     body.get('server') or client.store.active()[0],
@@ -1566,6 +1582,7 @@ PAGE_HTML = r'''
       aria-label="设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94L14.4 2.81c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87C2.62 9.082.66 9.34 2.86 9.48l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0.59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg></button>
     <div id="settingsMenu" class="hidden">
       <button id="editServerBtn">编辑当前服务器</button>
+      <button id="sortServersBtn">服务器排序</button>
       <button id="addServerBtn">添加服务器</button>
       <button id="removeServerBtn">删除当前服务器</button>
       <button id="refreshBtn"
@@ -1615,6 +1632,14 @@ PAGE_HTML = r'''
     <input id="editPass" type="password" autocomplete="current-password">
     <button id="editSaveBtn" class="primary">保存</button>
     <button id="editCancelBtn">取消，返回选片</button>
+  </section>
+  <section id="sortPanel" class="panel hidden">
+    <h2>服务器排序</h2>
+    <p class="muted" style="font-size:13px">用上移/下移调整顺序，
+      保存后服务器下拉框按这个顺序显示。</p>
+    <div id="sortList"></div>
+    <button id="sortSaveBtn" class="primary">保存</button>
+    <button id="sortCancelBtn">取消，返回选片</button>
   </section>
   <section id="browse" class="hidden">
     <div class="tabs" id="viewTabs"></div>
@@ -2015,11 +2040,16 @@ function renderState() {
   $("loginPanel").classList.toggle("hidden", !!loggedIn);
   if (loggedIn) $("cancelAddBtn").classList.add("hidden");
   $("browse").classList.toggle("hidden", !loggedIn);
-  if (loggedIn) $("editPanel").classList.add("hidden");
+  if (loggedIn) {
+    $("editPanel").classList.add("hidden");
+    $("sortPanel").classList.add("hidden");
+  }
   for (const id of ["serverSelect", "settingsBtn",
                     "searchInput", "searchBtn"])
     $(id).classList.toggle("hidden", !loggedIn);
   if (!loggedIn) $("settingsMenu").classList.add("hidden");
+  $("sortServersBtn").disabled =
+    !state.servers || state.servers.length < 2;
   const sel = $("serverSelect");
   sel.innerHTML = (state.servers || []).map(s =>
     `<option value="${esc(s.server)}" ${s.server === state.server ? "selected" : ""}>
@@ -2049,14 +2079,17 @@ window.addEventListener("popstate", async e => {
   if (!state || !state.logged_in) return;
   if (nav.server && nav.server !== state.server) {
     $("editPanel").classList.add("hidden");
+    $("sortPanel").classList.add("hidden");
     $("loginPanel").classList.add("hidden");
     $("browse").classList.remove("hidden");
     await showView(null, false);
     return;
   }
   if (nav.kind === "edit") { showEditPanel(); return; }
+  if (nav.kind === "sort") { showSortPanel(); return; }
   if (nav.kind === "add") { showAddPanel(); return; }
   $("editPanel").classList.add("hidden");
+  $("sortPanel").classList.add("hidden");
   $("loginPanel").classList.add("hidden");
   $("browse").classList.remove("hidden");
   try {
@@ -2137,6 +2170,7 @@ function showEditPanel() {
   $("editPass").value = "";
   $("browse").classList.add("hidden");
   $("loginPanel").classList.add("hidden");
+  $("sortPanel").classList.add("hidden");
   $("editPanel").classList.remove("hidden");
 }
 $("editServerBtn").addEventListener("click", () => {
@@ -2168,9 +2202,85 @@ $("editSaveBtn").addEventListener("click", async () => {
 function showAddPanel() {
   $("browse").classList.add("hidden");
   $("editPanel").classList.add("hidden");
+  $("sortPanel").classList.add("hidden");
   $("loginPanel").classList.remove("hidden");
   $("cancelAddBtn").classList.remove("hidden");
 }
+let sortOrder = [];
+function renderSortList() {
+  const names = Object.fromEntries(
+    (state.servers || []).map(s => [s.server, s.name]));
+  $("sortList").innerHTML = sortOrder.map((url, i) => `
+    <div draggable="true" data-i="${i}"
+      style="display:flex;gap:8px;align-items:center;padding:6px 0;
+             cursor:grab">
+      <span style="flex:1">${esc(names[url] || url)}<br>
+        <span class="muted" style="font-size:12px">${esc(url)}</span></span>
+      <button data-move="-1" data-i="${i}" ${i === 0 ? "disabled" : ""}
+        aria-label="上移">↑</button>
+      <button data-move="1" data-i="${i}"
+        ${i === sortOrder.length - 1 ? "disabled" : ""}
+        aria-label="下移">↓</button>
+    </div>`).join("");
+  $("sortList").querySelectorAll("button[data-move]").forEach(btn =>
+    btn.addEventListener("click", () => {
+      const i = Number(btn.dataset.i);
+      const j = i + Number(btn.dataset.move);
+      [sortOrder[i], sortOrder[j]] = [sortOrder[j], sortOrder[i]];
+      renderSortList();
+    }));
+  let dragFrom = null;
+  $("sortList").querySelectorAll("div[draggable]").forEach(row => {
+    row.addEventListener("dragstart", () => {
+      dragFrom = Number(row.dataset.i);
+    });
+    row.addEventListener("dragover", e => e.preventDefault());
+    row.addEventListener("drop", e => {
+      e.preventDefault();
+      const to = Number(row.dataset.i);
+      if (dragFrom === null || dragFrom === to) return;
+      const [moved] = sortOrder.splice(dragFrom, 1);
+      sortOrder.splice(to, 0, moved);
+      dragFrom = null;
+      renderSortList();
+    });
+  });
+}
+function showSortPanel() {
+  sortOrder = (state.servers || []).map(s => s.server);
+  renderSortList();
+  $("browse").classList.add("hidden");
+  $("loginPanel").classList.add("hidden");
+  $("editPanel").classList.add("hidden");
+  $("sortPanel").classList.remove("hidden");
+}
+$("sortServersBtn").addEventListener("click", () => {
+  pushHistory({kind: "sort"});
+  showSortPanel();
+});
+$("sortCancelBtn").addEventListener("click", () => {
+  if (history.state && history.state.kind === "sort") history.back();
+  else { $("sortPanel").classList.add("hidden"); renderState(); }
+});
+$("sortSaveBtn").addEventListener("click", async () => {
+  try {
+    state = await api("reorder", {method: "POST",
+                                 body: {order: sortOrder}});
+    renderState();  // refresh the dropdown order behind the panel
+    toast("已保存");
+    if (history.state && history.state.kind === "sort") history.back();
+    else {
+      $("sortPanel").classList.add("hidden");
+      await showView(currentView, false);
+    }
+  } catch (e) {
+    try {
+      state = await api("state");
+      showSortPanel();
+      toast("服务器列表已变化，请重新排序");
+    } catch (err) { toast(e.message); }
+  }
+});
 $("addServerBtn").addEventListener("click", () => {
   pushHistory({kind: "add"});
   showAddPanel();
