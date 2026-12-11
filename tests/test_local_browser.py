@@ -120,7 +120,8 @@ class LoginTest(LocalBrowserTestBase):
         self.assertNotIn('secret-pw', blob)
         self.assertNotIn('token-1', blob)
         self.assertTrue(state['logged_in'])
-        self.assertEqual(state['username'], 'Alice')
+        self.assertEqual(state['name'], 'MyEmby')
+        self.assertNotIn('Alice', blob)
 
     def test_own_identity_headers(self):
         self.login()
@@ -278,7 +279,9 @@ class HandleRequestTest(LocalBrowserTestBase):
         handled, _ = self.handle(handler)
         self.assertTrue(handled)
         self.assertEqual(handler.status, 200)
-        self.assertIn('本地选片', handler.wfile.getvalue().decode())
+        page = handler.wfile.getvalue().decode()
+        self.assertIn('<title>embyToLocalPlayer</title>', page)
+        self.assertNotIn('本地选片', page)
 
     def test_api_requires_custom_header(self):
         handler = FakeHandler('/local/api/state')
@@ -620,3 +623,104 @@ class HttpServerReviewFixTest(unittest.TestCase):
             with self.assertRaises(lb.LocalBrowserError) as ctx:
                 http_server._local_play({})
         self.assertEqual(ctx.exception.status, 409)
+
+
+class DetailPageTest(LocalBrowserTestBase):
+    def test_server_custom_name_wins_and_survives_relogin(self):
+        state = self.login()
+        # No username suffix, server-reported name until renamed.
+        self.assertEqual(state['servers'][0]['name'], 'MyEmby')
+        self.store.rename(state['server'], '我的服务器')
+        state = self.store.public_state()
+        self.assertEqual(state['name'], '我的服务器')
+        self.assertEqual(state['servers'][0]['name'], '我的服务器')
+        state = self.login()  # relogin keeps the custom name
+        self.assertEqual(state['name'], '我的服务器')
+        self.store.rename(state['server'], '')
+        self.assertEqual(self.store.public_state()['name'], 'MyEmby')
+
+    def test_playback_defaults_follow_version_prefer_and_subtitle_rules(self):
+        item = {'Id': 'm1', 'MediaSources': [
+            {'Id': 'a', 'Name': 'Other', 'Path': '/m/Movie.Other.mkv',
+             'MediaStreams': [
+                 {'Type': 'Audio', 'Index': 1, 'IsDefault': True},
+                 {'Type': 'Subtitle', 'Index': 2, 'Title': 'English'}]},
+            {'Id': 'b', 'Name': 'GoodVersion',
+             'Path': '/m/Movie.GoodVersion.mkv',
+             'MediaStreams': [
+                 {'Type': 'Video', 'Index': 0},
+                 {'Type': 'Audio', 'Index': 1},
+                 {'Type': 'Audio', 'Index': 2, 'IsDefault': True},
+                 {'Type': 'Subtitle', 'Index': 3, 'Title': 'English'},
+                 {'Type': 'Subtitle', 'Index': 4,
+                  'Title': '简体中文', 'IsExternal': True}]},
+        ]}
+        defaults = lb._playback_defaults(item)
+        # Shipped version_prefer lists GoodVersion.
+        self.assertEqual(defaults['preferred_source_id'], 'b')
+        self.assertEqual(defaults['source_defaults']['b'],
+                         {'audio': 2, 'subtitle': 4})
+        self.assertEqual(defaults['source_defaults']['a']['audio'], 1)
+
+    def test_play_payload_carries_audio_and_subtitle_choice(self):
+        self.login()
+        payload = self.client.build_play_payload(
+            'ep1', media_source_id='ms1', audio_stream_index=2,
+            subtitle_stream_index=-2)
+        self.assertIn('AudioStreamIndex=2', payload['playbackUrl'])
+        self.assertIn('SubtitleStreamIndex=-2', payload['playbackUrl'])
+        self.assertEqual(payload['mountDiskEnable'], 'false')
+        params = self.transport.urls('PlaybackInfo')[0]['params']
+        self.assertEqual(params['AudioStreamIndex'], 2)
+        # The -2 sentinel never reaches the server: Emby sees -1.
+        self.assertEqual(params['SubtitleStreamIndex'], -1)
+
+    def test_page_has_no_mount_disk_or_title(self):
+        self.assertNotIn('mountDisk', lb.PAGE_HTML)
+        self.assertNotIn('本地选片', lb.PAGE_HTML)
+        self.assertIn('renameServerBtn', lb.PAGE_HTML)
+        self.assertIn('versionSelect', lb.PAGE_HTML)
+        self.assertIn('audioSelect', lb.PAGE_HTML)
+        self.assertIn('subtitleSelect', lb.PAGE_HTML)
+        # Hover play button on posters: direct play vs detail page.
+        self.assertIn('play-overlay', lb.PAGE_HTML)
+        self.assertIn('playCard', lb.PAGE_HTML)
+        self.assertIn('stopPropagation', lb.PAGE_HTML)
+        # Header: server + settings gear left, search centred, all
+        # other options inside the settings menu, no cache readout.
+        self.assertIn('settingsBtn', lb.PAGE_HTML)
+        self.assertIn('settingsMenu', lb.PAGE_HTML)
+        self.assertIn('header-search', lb.PAGE_HTML)
+        self.assertNotIn('cacheInfo', lb.PAGE_HTML)
+
+
+class ReviewFix2Test(LocalBrowserTestBase):
+    def test_forced_subtitle_preselected_and_audio_auto(self):
+        item = {'MediaSources': [{'Id': 'a', 'Path': '/m/x.mkv',
+                'MediaStreams': [
+                    {'Type': 'Audio', 'Index': 1},
+                    {'Type': 'Subtitle', 'Index': 2,
+                     'Title': 'English Forced', 'IsForced': True},
+                    {'Type': 'Subtitle', 'Index': 3,
+                     'Title': 'English'}]}]}
+        defaults = lb._playback_defaults(item)['source_defaults']['a']
+        self.assertEqual(defaults['subtitle'], 2)
+        # No marked default audio -> automatic, not forced first track.
+        self.assertEqual(defaults['audio'], -1)
+
+    def test_string_false_is_not_default(self):
+        item = {'MediaSources': [{'Id': 'a', 'Path': '/m/x.mkv',
+                'MediaStreams': [
+                    {'Type': 'Audio', 'Index': 1},
+                    {'Type': 'Audio', 'Index': 2, 'IsDefault': 'false'},
+                    {'Type': 'Subtitle', 'Index': 3, 'Title': 'x',
+                     'IsForced': 'false'}]}]}
+        defaults = lb._playback_defaults(item)['source_defaults']['a']
+        self.assertEqual(defaults, {'audio': -1, 'subtitle': -1})
+
+    def test_rename_rejects_non_string_and_bool_index(self):
+        self.login()
+        with self.assertRaises(lb.LocalBrowserError):
+            self.store.rename('https://emby.example.com:8096',
+                              {'evil': 1})
+        self.assertEqual(lb._clamp_int(True, -1, 999, -1), -1)

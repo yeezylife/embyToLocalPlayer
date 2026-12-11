@@ -19,6 +19,10 @@ CONFIG_NAME = 'embyToLocalPlayer_config.ini'
 # 源码包里其余文件（tests、README、embyBangumi 等）不解压，
 # 以前更新残留的同名文件在更新成功后清理掉。
 KEEP_ROOT_FILES = {'embyToLocalPlayer.py', 'embyToLocalPlayer_debug.bat'}
+# Windows 启动器 exe：包里有就解压更新，包里没有也不报错、不清理
+# 本地已有的（它不是未知文件清理名单里的一项）。
+# 小写存放，比较时 rel.lower() 后查（见 unpack_update）。
+OPTIONAL_ROOT_FILES = {'embytolocalplayer.exe'}
 # 本地配置的全部合法命名（平台变体优先级高于 _config.ini，见 configs.py）：
 # 任一存在都视为已有本地配置，永不覆盖、永不清理。
 LOCAL_CONFIG_NAMES = {
@@ -194,7 +198,11 @@ def unpack_update(zip_path, cwd, is_nt=None):
 
         manifest = set()
         for info, rel in plan:
-            if rel not in KEEP_ROOT_FILES and not rel.startswith('utils/'):
+            # Windows 文件名不分大小写：包里 exe 写成别的
+            # 大小写也要认（落盘时用包里的名字）。
+            if rel not in KEEP_ROOT_FILES \
+                    and rel.lower() not in OPTIONAL_ROOT_FILES \
+                    and not rel.startswith('utils/'):
                 continue
             # 跳过判断一律小写比较：Windows 上大小写不同的同名文件
             # 照样会落到同一个位置。

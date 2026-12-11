@@ -42,7 +42,7 @@ import uuid
 
 from utils.configs import configs, MyLogger
 from utils.net_tools import requests_urllib
-from utils.tools import show_version_info
+from utils.tools import show_version_info, version_prefer_emby
 
 logger = MyLogger()
 
@@ -201,12 +201,18 @@ class SessionStore:
                 return (None, None)
             return server, dict(entry)
 
+    @staticmethod
+    def _display_name(url, entry):
+        # The user's own name wins; the server-reported name is only
+        # a fallback until they rename it.  No username suffix.
+        return (entry.get('custom_name') or entry.get('server_name')
+                or url)
+
     def public_state(self):
         with self._lock:
             servers = [{'server': url,
-                        'username': entry.get('display_name')
-                        or entry.get('username', ''),
-                        'server_name': entry.get('server_name', '')}
+                        'name': self._display_name(url, entry),
+                        'custom_name': entry.get('custom_name', '')}
                        for url, entry in self._data['servers'].items()
                        if isinstance(entry, dict)]
             active = self._data.get('active')
@@ -219,10 +225,24 @@ class SessionStore:
                 entry.get('username') and 'password' in entry))
             return {'logged_in': bool(active and can_login),
                     'server': active,
-                    'username': entry.get('display_name')
-                    or entry.get('username', ''),
-                    'server_name': entry.get('server_name', ''),
+                    'name': self._display_name(active, entry)
+                    if active else '',
+                    'custom_name': entry.get('custom_name', ''),
                     'servers': servers}
+
+    def rename(self, server, name):
+        if name is not None and not isinstance(name, str):
+            raise LocalBrowserError('服务器名称不对')
+        name = (name or '').strip()[:60]
+        with self._lock:
+            entry = self._data['servers'].get(server)
+            if not isinstance(entry, dict):
+                raise LocalBrowserError('该服务器尚未登录', 404)
+            if name:
+                entry['custom_name'] = name
+            else:
+                entry.pop('custom_name', None)
+            self._save_locked()
 
     def put(self, server, entry, activate=True):
         with self._lock:
@@ -472,6 +492,8 @@ class EmbyClient:
                       'server_version': info.get('Version') or '',
                       'server_id': info.get('Id') or ''})
         old = self.store.entry(server)
+        if old and old.get('custom_name'):
+            entry['custom_name'] = old['custom_name']
         if old and old.get('user_id') != entry['user_id']:
             self._clear_for_entry(server, old, 'all')
         self.store.put(server, entry)
@@ -678,7 +700,7 @@ class EmbyClient:
             'item', 'meta',
             f"Users/{entry['user_id']}/Items/{_valid_id(item_id)}",
             params={'Fields': _DETAIL_FIELDS})
-        return {'item': data}
+        return {'item': data, **_playback_defaults(data)}
 
     def seasons(self, series_id):
         server, entry = self._session()
@@ -868,7 +890,8 @@ class EmbyClient:
 
     # -- playback ------------------------------------------------------
     def build_play_payload(self, item_id, media_source_id=None,
-                           start_ticks=None, mount_disk=False):
+                           start_ticks=None, audio_stream_index=None,
+                           subtitle_stream_index=None):
         """Synthesize the userscript payload, all fetched by Python."""
         server, entry = self._session()
         item_id = _valid_id(item_id)
@@ -885,6 +908,15 @@ class EmbyClient:
                   'StartTimeTicks': start_ticks, 'IsPlayback': 'true'}
         if media_source_id:
             params['MediaSourceId'] = _valid_id(media_source_id)
+        audio_stream_index = _clamp_int(audio_stream_index, -1, 999, -1)
+        # -2 = explicit no-subtitle from the detail page.
+        subtitle_stream_index = _clamp_int(
+            subtitle_stream_index, -2, 999, -1)
+        if audio_stream_index >= 0:
+            params['AudioStreamIndex'] = audio_stream_index
+        # -2 (explicit no-subtitle) is a local sentinel between the
+        # page and the playback pipeline; Emby only knows -1.
+        params['SubtitleStreamIndex'] = max(-1, subtitle_stream_index)
         playback_data = self._get(f'Items/{item_id}/PlaybackInfo',
                                   params=params, timeout=20)
         if not isinstance(playback_data, dict) \
@@ -905,6 +937,9 @@ class EmbyClient:
                  'UserId': entry['user_id'], 'IsPlayback': 'true'}
         if media_source_id:
             query['MediaSourceId'] = media_source_id
+        if audio_stream_index >= 0:
+            query['AudioStreamIndex'] = audio_stream_index
+        query['SubtitleStreamIndex'] = subtitle_stream_index
         playback_url = (f'{server}/emby/Items/{item_id}/PlaybackInfo?'
                         + urllib.parse.urlencode(query))
         return {
@@ -913,7 +948,7 @@ class EmbyClient:
             'playbackData': playback_data,
             'playbackUrl': playback_url,
             'request': {'headers': {}},
-            'mountDiskEnable': 'true' if mount_disk else 'false',
+            'mountDiskEnable': 'false',
             'extraData': {
                 'mainEpInfo': main_ep_info,
                 'episodesInfo': episodes_info,
@@ -924,6 +959,85 @@ class EmbyClient:
                 'userAgent': USER_AGENT,
             },
         }
+
+
+def _stream_index(stream):
+    index = stream.get('Index')
+    return index if isinstance(index, int) and not isinstance(
+        index, bool) else -1
+
+
+def _subtitle_order(stream):
+    title = (str(stream.get('Title') or '') + ','
+             + str(stream.get('DisplayTitle') or '')).lower()
+    try:
+        return configs.check_str_match(
+            title, 'dev', 'subtitle_priority', log=False,
+            order_only=True) or 0
+    except Exception:
+        return 0
+
+
+def _is_true(value):
+    return value is True or (isinstance(value, str)
+                             and value.strip().lower() == 'true')
+
+
+def _source_defaults(source):
+    """Default audio/subtitle stream Index for one media source,
+    mirroring what playback would pick without an explicit choice:
+    subtitle_priority rules first (external before internal, as in
+    subtitle_checker), then the stream the server marks default."""
+    streams = [s for s in source.get('MediaStreams') or []
+               if isinstance(s, dict)]
+    audios = [s for s in streams if s.get('Type') == 'Audio']
+    # No server-marked default -> automatic (-1), so mpv's own
+    # language preference still applies, as with hover play.
+    audio = next((s for s in audios if _is_true(s.get('IsDefault'))),
+                 None)
+    subtitles = [s for s in streams if s.get('Type') == 'Subtitle']
+    subtitle = None
+    for pool in ([s for s in subtitles if _is_true(s.get('IsExternal'))],
+                 [s for s in subtitles
+                  if not _is_true(s.get('IsExternal'))]):
+        matched = [s for s in pool if _subtitle_order(s)]
+        if matched:
+            subtitle = min(matched, key=_subtitle_order)
+            break
+    if subtitle is None:
+        # Forced subtitles (foreign-dialogue) are meant to show.
+        subtitle = next((s for s in subtitles
+                         if _is_true(s.get('IsForced'))), None)
+    if subtitle is None:
+        subtitle = next((s for s in subtitles
+                         if _is_true(s.get('IsDefault'))), None)
+    return {'audio': _stream_index(audio) if audio else -1,
+            'subtitle': _stream_index(subtitle) if subtitle else -1}
+
+
+def _playback_defaults(item):
+    """Detail-page preselection: the version_prefer winner (the same
+    rule playback applies when no version is chosen) plus per-source
+    audio/subtitle defaults, so the page opens already set to the
+    user's configured preferences when they exist."""
+    sources = [s for s in (item.get('MediaSources') or [])
+               if isinstance(s, dict)] if isinstance(item, dict) else []
+    preferred = None
+    if sources:
+        preferred = sources[0]
+        if len(sources) > 1:
+            try:
+                candidate = version_prefer_emby(sources)
+                if isinstance(candidate, dict) and candidate in sources:
+                    preferred = candidate
+            except Exception:
+                pass
+    return {
+        'preferred_source_id': preferred.get('Id') if preferred else None,
+        'source_defaults': {
+            str(source.get('Id')): _source_defaults(source)
+            for source in sources},
+    }
 
 
 def _items(data):
@@ -940,6 +1054,8 @@ def _valid_id(value):
 
 
 def _clamp_int(value, low, high, fallback):
+    if isinstance(value, bool):
+        return fallback
     try:
         number = int(value)
     except (TypeError, ValueError):
@@ -1155,12 +1271,19 @@ def handle_local_request(handler, method, play_callback, client=None):
             elif action == 'switch':
                 client.store.switch(body.get('server'))
                 result = _state_with_cache(client)
+            elif action == 'rename':
+                client.store.rename(
+                    body.get('server') or client.store.active()[0],
+                    body.get('name'))
+                result = _state_with_cache(client)
             elif action == 'play':
                 payload = client.build_play_payload(
                     body.get('item_id'),
                     media_source_id=body.get('media_source_id'),
                     start_ticks=body.get('start_ticks'),
-                    mount_disk=bool(body.get('mount_disk')))
+                    audio_stream_index=body.get('audio_stream_index'),
+                    subtitle_stream_index=body.get(
+                        'subtitle_stream_index'))
                 client.invalidate_after_play()
                 try:
                     play_callback(payload)
@@ -1192,17 +1315,31 @@ PAGE_HTML = r'''
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>embyToLocalPlayer 本地选片</title>
+<title>embyToLocalPlayer</title>
 <style>
   :root { color-scheme: dark; --bg:#14161a; --panel:#1d2026; --line:#2c3038;
           --text:#e8eaed; --muted:#9aa0a6; --accent:#52b54b; }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--text);
          font-family: system-ui, "Microsoft YaHei", sans-serif; }
-  header { display:flex; flex-wrap:wrap; gap:8px; align-items:center;
-           padding:10px 16px; background:var(--panel);
+  header { display:grid; grid-template-columns:1fr auto 1fr; gap:8px;
+           align-items:center; padding:10px 16px; background:var(--panel);
            border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
-  header .title { font-weight:600; margin-right:8px; }
+  .header-left { display:flex; gap:8px; align-items:center;
+                 justify-self:start; position:relative; }
+  .header-search { display:flex; gap:8px; align-items:center;
+                   justify-self:center; }
+  #settingsBtn { padding:5px 8px; line-height:0; }
+  #settingsBtn svg { width:18px; height:18px; fill:var(--muted); }
+  #settingsBtn:hover svg { fill:var(--text); }
+  #settingsMenu { position:absolute; top:calc(100% + 8px); left:0;
+    min-width:190px; background:var(--panel);
+    border:1px solid var(--line); border-radius:10px; padding:6px;
+    box-shadow:0 10px 28px rgba(0,0,0,.45); z-index:10;
+    display:flex; flex-direction:column; }
+  #settingsMenu button { text-align:left; border:none;
+    background:transparent; padding:9px 10px; border-radius:6px; }
+  #settingsMenu button:hover { background:#262a31; }
   select, input, button { background:#262a31; color:var(--text);
     border:1px solid var(--line); border-radius:6px; padding:6px 10px;
     font-size:14px; }
@@ -1217,6 +1354,24 @@ PAGE_HTML = r'''
   .card .poster { position:relative; aspect-ratio:2/3; background:#262a31;
     border-radius:8px; overflow:hidden; }
   .card img { width:100%; height:100%; object-fit:cover; display:block; }
+  .card .play-overlay { position:absolute; top:50%; left:50%;
+    transform:translate(-50%,-50%); width:56px; height:56px;
+    border-radius:50%; border:none; padding:0; cursor:pointer;
+    background:rgba(20,22,26,.62); opacity:0;
+    transition:opacity .15s ease; display:flex;
+    align-items:center; justify-content:center; }
+  .card .play-overlay::after { content:""; margin-left:4px;
+    border-style:solid; border-width:11px 0 11px 18px;
+    border-color:transparent transparent transparent #fff; }
+  .card:hover .play-overlay, .card:focus-within .play-overlay {
+    opacity:1; }
+  .card .play-overlay:hover { background:rgba(20,22,26,.85); }
+  @media (hover:none) { .card .play-overlay { opacity:.9; } }
+  @media (max-width:720px) {
+    header { grid-template-columns:1fr; }
+    .header-search { justify-self:stretch; }
+    .header-search input { flex:1; min-width:0; }
+  }
   .card .noimg { display:flex; align-items:center; justify-content:center;
     height:100%; color:var(--muted); padding:8px; text-align:center; }
   .card .name { margin-top:6px; font-size:14px; line-height:1.35;
@@ -1266,18 +1421,25 @@ PAGE_HTML = r'''
 </head>
 <body>
 <header>
-  <span class="title">本地选片</span>
-  <select id="serverSelect" class="hidden"></select>
-  <button id="addServerBtn" class="hidden">添加服务器</button>
-  <button id="removeServerBtn" class="hidden">删除当前服务器</button>
-  <button id="refreshBtn" class="hidden" title="清掉浏览数据缓存，重新从服务器拉取（图片缓存保留）">刷新数据</button>
-  <button id="clearCacheBtn" class="hidden" title="清掉当前服务器的全部缓存，包括图片">清除缓存</button>
-  <span id="cacheInfo" class="muted hidden" style="font-size:12px"></span>
-  <span style="flex:1"></span>
-  <label id="mountDiskLabel" class="hidden" style="font-size:14px">
-    <input type="checkbox" id="mountDisk"> 读盘模式</label>
-  <input id="searchInput" class="hidden" placeholder="搜索片名" size="22">
-  <button id="searchBtn" class="hidden">搜索</button>
+  <div class="header-left">
+    <select id="serverSelect" class="hidden"></select>
+    <button id="settingsBtn" class="hidden" title="设置"
+      aria-label="设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94L14.4 2.81c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87C2.62 9.082.66 9.34 2.86 9.48l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0.59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg></button>
+    <div id="settingsMenu" class="hidden">
+      <button id="renameServerBtn">给当前服务器改名</button>
+      <button id="addServerBtn">添加服务器</button>
+      <button id="removeServerBtn">删除当前服务器</button>
+      <button id="refreshBtn"
+        title="清掉浏览数据缓存，重新从服务器拉取（图片缓存保留）">刷新数据</button>
+      <button id="clearCacheBtn"
+        title="清掉当前服务器的全部缓存，包括图片">清除缓存</button>
+    </div>
+  </div>
+  <div class="header-search">
+    <input id="searchInput" class="hidden" placeholder="搜索片名" size="30">
+    <button id="searchBtn" class="hidden">搜索</button>
+  </div>
+  <div></div>
 </header>
 <main>
   <section id="loginPanel" class="panel hidden">
@@ -1298,7 +1460,7 @@ PAGE_HTML = r'''
       embyToLocalPlayer 本地程序发出，服务器看不到浏览器。
       用户名、密码和 token 保存在本机，token 过期会自动重新登录。
       浏览数据和图片会缓存在安装目录的 cache 文件夹里，重复打开
-      不再请求服务器；服务器有新内容时点右上角“刷新数据”。</p>
+      不再请求服务器；服务器有新内容时在左上角设置里点“刷新数据”。</p>
   </section>
   <section id="browse" class="hidden">
     <div class="tabs" id="viewTabs"></div>
@@ -1316,6 +1478,8 @@ let currentView = null;      // null = 首页, otherwise library id
 let listStart = 0, listTotal = 0, listParent = null, listSearch = null;
 let listSort = "added";
 let renderSeq = 0;           // drops out-of-order async renders
+let navStack = [];           // detail ids / "list" for the Back button
+let currentDetailId = null;
 let lastPlayAt = 0, lastPlayId = null;
 
 function toast(msg) {
@@ -1378,17 +1542,42 @@ function cardHtml(item) {
   return `<div class="card" data-id="${esc(item.Id)}" data-type="${esc(item.Type)}">
     <div class="poster">${url
       ? `<img loading="lazy" src="${esc(url)}" alt="">`
-      : `<div class="noimg">${esc(item.Name || "")}</div>`}${progress}</div>
+      : `<div class="noimg">${esc(item.Name || "")}</div>`}${progress}
+      <button class="play-overlay" title="直接播放"
+        aria-label="直接播放"></button></div>
     <div class="name">${esc(item.Name || "")}</div>
     <div class="sub">${esc(subText(item))}</div></div>`;
 }
 
 function bindCards(root) {
-  root.querySelectorAll(".card").forEach(el =>
-    el.addEventListener("click", () => openItem(el.dataset.id, el.dataset.type)));
+  root.querySelectorAll(".card").forEach(el => {
+    if (el._bound) return;
+    el._bound = true;
+    // Poster (outside the button) opens the detail page; the
+    // centred play button plays straight away, like Emby.
+    el.addEventListener("click",
+      () => openItem(el.dataset.id, el.dataset.type));
+    const btn = el.querySelector(".play-overlay");
+    if (btn) btn.addEventListener("click", e => {
+      e.stopPropagation();
+      playCard(el.dataset.id, el.dataset.type);
+    });
+  });
 }
 
-async function play(itemId, mediaSourceId, startTicks) {
+async function playCard(id, type) {
+  if (type !== "Series") { play(id); return; }
+  // A series has nothing to play itself: play its next-up episode,
+  // falling back to the detail page when there is none.
+  try {
+    const {items} = await api("nextup?series_id=" + encodeURIComponent(id));
+    if (items && items.length) play(items[0].Id);
+    else { toast("没有下一集，进详情页看看"); openItem(id, type); }
+  } catch (e) { toast(e.message); }
+}
+
+async function play(itemId, mediaSourceId, startTicks,
+                    audioIndex, subtitleIndex) {
   const now = Date.now();
   if (itemId === lastPlayId && now - lastPlayAt < 3000) return;
   lastPlayId = itemId; lastPlayAt = now;
@@ -1398,38 +1587,67 @@ async function play(itemId, mediaSourceId, startTicks) {
       item_id: itemId,
       media_source_id: mediaSourceId || null,
       start_ticks: startTicks === undefined ? null : startTicks,
-      mount_disk: $("mountDisk").checked,
+      audio_stream_index: audioIndex === undefined ? null : audioIndex,
+      subtitle_stream_index:
+        subtitleIndex === undefined ? null : subtitleIndex,
     }});
     toast("已交给 mpv 播放");
   } catch (e) { toast(e.message); }
 }
 
-async function openItem(id, type, forceDetail = false) {
-  if (!forceDetail && (type === "Episode" || type === "Video")) {
-    play(id); return;
-  }
+async function openItem(id, type, pushNav = true) {
+  if (pushNav) navStack.push(currentDetailId || "list");
   const seq = ++renderSeq;
   try {
-    const {item} = await api("item?id=" + encodeURIComponent(id));
+    const data = await api("item?id=" + encodeURIComponent(id));
     if (seq !== renderSeq) return;
-    renderDetail(item);
+    renderDetail(data.item, data);
   } catch (e) { toast(e.message); }
 }
 
-function renderDetail(item) {
+function versionLabel(src) {
+  const parts = [src.Name || src.Path || src.Id];
+  const video = (src.MediaStreams || []).find(x => x.Type === "Video");
+  if (video && video.Height) parts.push(video.Height + "p");
+  if (src.Container) parts.push(String(src.Container).toUpperCase());
+  if (src.Size) parts.push((src.Size / 1073741824).toFixed(1) + " GB");
+  return parts.join(" · ");
+}
+
+function streamLabel(stream) {
+  const parts = [stream.DisplayTitle || stream.Title ||
+                 stream.Language || ""];
+  if (stream.Type === "Audio" && stream.Codec)
+    parts.push(stream.Codec.toUpperCase());
+  if (stream.Type === "Subtitle")
+    parts.push(stream.IsExternal ? "外挂" : "内封");
+  return parts.filter(Boolean).join(" · ") ||
+    ("轨道 " + stream.Index);
+}
+
+function renderDetail(item, defaults = {}) {
   const url = imgUrl(item, "Primary", 500);
   const sources = item.MediaSources || [];
   const ud = item.UserData || {};
   const resumeMin = ud.PlaybackPositionTicks
     ? Math.floor(ud.PlaybackPositionTicks / 600000000) : 0;
-  const versionSelect = sources.length > 1
-    ? `<select id="versionSelect">${sources.map(s =>
-        `<option value="${esc(s.Id)}">${esc(s.Name || s.Path || s.Id)}</option>`
-      ).join("")}</select>` : "";
-  const playButtons = item.Type === "Series" ? "" :
+  const isSeries = item.Type === "Series";
+  const playButtons = isSeries ? "" :
     `<button class="primary" id="playBtn">${resumeMin
         ? "继续播放（" + resumeMin + " 分钟处）" : "播放"}</button>
      ${resumeMin ? '<button id="playFromStartBtn">从头播放</button>' : ""}`;
+  const pickers = isSeries || !sources.length ? "" : `
+    <div class="actions">
+      <label class="muted">视频版本</label>
+      <select id="versionSelect" ${sources.length < 2 ? "disabled" : ""}>${
+        sources.map(src =>
+        `<option value="${esc(src.Id)}">${esc(versionLabel(src))}</option>`
+        ).join("")}</select>
+      <label class="muted">音频</label>
+      <select id="audioSelect"></select>
+      <label class="muted">字幕</label>
+      <select id="subtitleSelect"></select>
+    </div>`;
   $("content").innerHTML = `
     <button id="backBtn">← 返回</button>
     <div class="detail" style="margin-top:14px">
@@ -1439,61 +1657,115 @@ function renderDetail(item) {
         <div class="meta">${esc(subText(item))}${
           item.Genres && item.Genres.length
             ? " · " + esc(item.Genres.join(" / ")) : ""}</div>
-        <div class="actions">${playButtons}${versionSelect}</div>
+        <div class="actions">${playButtons}</div>
+        ${pickers}
+        ${pickers ? '<div class="muted" style="font-size:12px">' +
+          '版本/轨道信息来自本地缓存，与服务器不一致时在设置里点“刷新数据”</div>' : ""}
         <div class="overview">${esc(item.Overview || "")}</div>
       </div>
     </div>
     <div id="seriesArea"></div>`;
+  currentDetailId = item.Id;
   $("backBtn").addEventListener("click", () => {
+    const prev = navStack.pop();
+    if (prev && prev !== "list") { openItem(prev, null, false); return; }
+    currentDetailId = null;
     if (listSearch) { renderSeq++; renderList().catch(e => toast(e.message)); }
     else showView(currentView);
   });
-  const selectedSource = () => {
-    const sel = $("versionSelect");
-    return sel ? sel.value : null;
-  };
-  if ($("playBtn")) $("playBtn").addEventListener("click",
-    () => play(item.Id, selectedSource()));
-  if ($("playFromStartBtn")) $("playFromStartBtn").addEventListener("click",
-    () => play(item.Id, selectedSource(), 0));
-  if (item.Type === "Series") renderSeasons(item.Id);
+  if (!isSeries && sources.length) {
+    const versionSel = $("versionSelect");
+    // Preselect the configured preference (version_prefer winner);
+    // audio/subtitle defaults follow the chosen version.
+    if (defaults.preferred_source_id != null)
+      versionSel.value = String(defaults.preferred_source_id);
+    const fillStreams = () => {
+      const src = sources.find(
+        x => String(x.Id) === versionSel.value) || sources[0];
+      const streams = src.MediaStreams || [];
+      const def = (defaults.source_defaults || {})[String(src.Id)] || {};
+      const audios = streams.filter(x => x.Type === "Audio");
+      $("audioSelect").innerHTML =
+        '<option value="-1">自动</option>' + audios.map(x =>
+          `<option value="${x.Index}">${esc(streamLabel(x))}</option>`
+        ).join("");
+      $("audioSelect").value =
+        String(def.audio != null && def.audio >= 0 ? def.audio : -1);
+      const subs = streams.filter(x => x.Type === "Subtitle");
+      $("subtitleSelect").innerHTML =
+        '<option value="-1">自动</option>' +
+        '<option value="-2">无字幕</option>' + subs.map(x =>
+          `<option value="${x.Index}">${esc(streamLabel(x))}</option>`
+        ).join("");
+      $("subtitleSelect").value =
+        String(def.subtitle != null && def.subtitle >= 0
+               ? def.subtitle : -1);
+    };
+    versionSel.addEventListener("change", fillStreams);
+    fillStreams();
+  }
+  const choice = () => ({
+    source: $("versionSelect") ? $("versionSelect").value : null,
+    audio: $("audioSelect") ? Number($("audioSelect").value) : null,
+    subtitle: $("subtitleSelect")
+      ? Number($("subtitleSelect").value) : null,
+  });
+  if ($("playBtn")) $("playBtn").addEventListener("click", () => {
+    const c = choice();
+    play(item.Id, c.source, undefined, c.audio, c.subtitle);
+  });
+  if ($("playFromStartBtn"))
+    $("playFromStartBtn").addEventListener("click", () => {
+      const c = choice();
+      play(item.Id, c.source, 0, c.audio, c.subtitle);
+    });
+  // Series detail and episode detail both carry season/episode lists.
+  const seriesId = isSeries ? item.Id : item.SeriesId;
+  if (seriesId)
+    renderSeasons(seriesId, isSeries ? null : item.Id,
+                  isSeries ? null : item.SeasonId);
   window.scrollTo(0, 0);
 }
 
-async function renderSeasons(seriesId) {
+async function renderSeasons(seriesId, currentEpisodeId, currentSeasonId) {
   const area = $("seriesArea");
+  const seq = renderSeq;
   try {
     const {items} = await api("seasons?id=" + encodeURIComponent(seriesId));
+    if (seq !== renderSeq) return;
     if (!items.length) { area.innerHTML = '<p class="muted">没有季信息</p>'; return; }
+    let activeSeason = items.findIndex(s => s.Id === currentSeasonId);
+    if (activeSeason < 0) activeSeason = 0;
     area.innerHTML = `<div class="row-title">选集</div>
       <div class="tabs" id="seasonTabs">${items.map((s, i) =>
-        `<button data-id="${esc(s.Id)}" class="${i === 0 ? "active" : ""}">
+        `<button data-id="${esc(s.Id)}" class="${
+          i === activeSeason ? "active" : ""}">
            ${esc(s.Name || ("第 " + (s.IndexNumber ?? i + 1) + " 季"))}</button>`
       ).join("")}</div><div class="episodes" id="episodeList"></div>`;
+    let loadSeq = 0;
     const load = async seasonId => {
+      const mySeq = ++loadSeq;
       const {items: eps} = await api("episodes?series_id=" +
         encodeURIComponent(seriesId) + "&season_id=" +
         encodeURIComponent(seasonId));
+      if (seq !== renderSeq || mySeq !== loadSeq) return;
       $("episodeList").innerHTML = eps.map(ep => {
         const url = imgUrl(ep, "Primary", 300) || imgUrl(ep, "Thumb", 300);
         const ud = ep.UserData || {};
         const watched = ud.Played ? " · 已看" : "";
         const resume = ud.PlaybackPositionTicks
           ? " · 看到 " + Math.floor(ud.PlaybackPositionTicks / 600000000) + " 分钟" : "";
-        return `<div class="episode" data-id="${esc(ep.Id)}">
+        const current = ep.Id === currentEpisodeId;
+        return `<div class="episode" data-id="${esc(ep.Id)}"
+          ${current ? 'style="border-color:var(--accent)"' : ""}>
           ${url ? `<img loading="lazy" src="${esc(url)}" alt="">` : ""}
           <div style="flex:1"><div>${esc(ep.IndexNumber != null ? ep.IndexNumber + ". " : "")}${
-            esc(ep.Name || "")}</div>
-          <div class="sub">${esc(subText(ep))}${watched}${resume}</div></div>
-          <button class="ep-detail" data-id="${esc(ep.Id)}">详情/版本</button></div>`;
+            esc(ep.Name || "")}${current ? "（当前）" : ""}</div>
+          <div class="sub">${esc(subText(ep))}${watched}${resume}</div></div></div>`;
       }).join("") || '<p class="muted">这一季没有集</p>';
       $("episodeList").querySelectorAll(".episode").forEach(el =>
-        el.addEventListener("click", () => play(el.dataset.id)));
-      $("episodeList").querySelectorAll(".ep-detail").forEach(btn =>
-        btn.addEventListener("click", e => {
-          e.stopPropagation();
-          openItem(btn.dataset.id, "Episode", true);
-        }));
+        el.addEventListener("click",
+          () => openItem(el.dataset.id, "Episode")));
     };
     area.querySelectorAll("#seasonTabs button").forEach(btn =>
       btn.addEventListener("click", () => {
@@ -1501,7 +1773,7 @@ async function renderSeasons(seriesId) {
           .forEach(b => b.classList.toggle("active", b === btn));
         load(btn.dataset.id).catch(e => toast(e.message));
       }));
-    await load(items[0].Id);
+    await load(items[activeSeason].Id);
   } catch (e) { toast(e.message); }
 }
 
@@ -1562,6 +1834,8 @@ async function renderList(append = false) {
 }
 
 async function showView(viewId) {
+  currentDetailId = null;
+  navStack = [];
   const seq = ++renderSeq;
   currentView = viewId;
   listParent = viewId; listSearch = null;
@@ -1587,24 +1861,19 @@ function renderState() {
   $("loginPanel").classList.toggle("hidden", !!loggedIn);
   if (loggedIn) $("cancelAddBtn").classList.add("hidden");
   $("browse").classList.toggle("hidden", !loggedIn);
-  for (const id of ["serverSelect", "addServerBtn", "removeServerBtn",
-                    "refreshBtn", "clearCacheBtn", "cacheInfo",
-                    "mountDiskLabel", "searchInput", "searchBtn"])
+  for (const id of ["serverSelect", "settingsBtn",
+                    "searchInput", "searchBtn"])
     $(id).classList.toggle("hidden", !loggedIn);
-  if (state.cache) {
-    const mb = (state.cache.bytes / 1048576).toFixed(1);
-    $("cacheInfo").textContent = `缓存 ${state.cache.files} 个文件 · ${mb} MB`;
-  }
+  if (!loggedIn) $("settingsMenu").classList.add("hidden");
   const sel = $("serverSelect");
   sel.innerHTML = (state.servers || []).map(s =>
     `<option value="${esc(s.server)}" ${s.server === state.server ? "selected" : ""}>
-       ${esc(s.server_name || s.server)}（${esc(s.username)}）</option>`).join("");
+       ${esc(s.name)}</option>`).join("");
   const saved = $("savedServers");
   if (state.servers && state.servers.length) {
     saved.classList.remove("hidden");
     saved.innerHTML = '<div class="muted">已保存的服务器</div>' +
-      state.servers.map(s => `<div><span>${esc(s.server_name || s.server)}
-        （${esc(s.username)}）</span>
+      state.servers.map(s => `<div><span>${esc(s.name)}</span>
         <button data-server="${esc(s.server)}">切换</button></div>`).join("");
     saved.querySelectorAll("button").forEach(btn =>
       btn.addEventListener("click", () => switchServer(btn.dataset.server)));
@@ -1658,6 +1927,29 @@ $("loginBtn").addEventListener("click", async () => {
 });
 $("serverSelect").addEventListener("change",
   e => switchServer(e.target.value));
+$("settingsBtn").addEventListener("click", e => {
+  e.stopPropagation();
+  $("settingsMenu").classList.toggle("hidden");
+});
+$("settingsMenu").addEventListener("click",
+  () => $("settingsMenu").classList.add("hidden"));
+document.addEventListener("click", e => {
+  if (!$("settingsMenu").contains(e.target))
+    $("settingsMenu").classList.add("hidden");
+});
+$("renameServerBtn").addEventListener("click", async () => {
+  const current = (state.servers || []).find(
+    s => s.server === state.server) || {};
+  const name = prompt("给这个服务器起个名字（留空恢复服务器原名）",
+                      current.custom_name || current.name || "");
+  if (name === null) return;
+  try {
+    state = await api("rename", {method: "POST",
+      body: {server: state.server, name}});
+    renderState();
+    toast("已改名");
+  } catch (e) { toast(e.message); }
+});
 $("addServerBtn").addEventListener("click", () => {
   $("browse").classList.add("hidden");
   $("loginPanel").classList.remove("hidden");
@@ -1678,10 +1970,6 @@ async function doSearch() {
   renderSeq++;
   try { await renderList(); } catch (e) { toast(e.message); }
 }
-$("mountDisk").checked =
-  localStorage.getItem("etlpLocalMountDisk") === "true";
-$("mountDisk").addEventListener("change", e =>
-  localStorage.setItem("etlpLocalMountDisk", e.target.checked));
 async function clearCache(scope, label) {
   try {
     const result = await api("cache_clear",

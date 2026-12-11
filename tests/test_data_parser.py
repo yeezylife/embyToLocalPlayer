@@ -2673,3 +2673,65 @@ class EighthReviewReceivedTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AudioSubtitleChoiceTest(unittest.TestCase):
+    """Detail-page audio/subtitle selection reaches mpv arguments."""
+
+    def test_audio_index_and_explicit_no_subtitle(self):
+        streams = [
+            {'Type': 'Video', 'Index': 0},
+            {'Type': 'Audio', 'Index': 1},
+            {'Type': 'Audio', 'Index': 2},
+            {'Type': 'Subtitle', 'Index': 3, 'Title': '简体中文'},
+        ]
+        data = run_received(
+            [received_source('src1', '/m/Show - 720p.mkv',
+                             streams=streams)],
+            playback_url=(
+                'http://host/emby/Items/item1/PlaybackInfo'
+                '?MediaSourceId=src1&X-Emby-Token=t'
+                '&X-Emby-Device-Id=device&AudioStreamIndex=2'
+                '&SubtitleStreamIndex=-2&StartTimeTicks=0&UserId=user'))
+        # Global stream Index 2 is the second audio track for mpv.
+        self.assertEqual(data['audio_inner_idx'], 2)
+        self.assertTrue(data['sub_none'])
+        self.assertEqual(data['sub_inner_idx'], 0)
+
+
+class StreamChoiceMatchTest(unittest.TestCase):
+    """Playlist episodes carry the detail-page stream choice."""
+
+    def test_match_by_language_and_title(self):
+        from utils import data_parser
+        choice = data_parser._stream_descriptor(
+            {'Language': 'jpn', 'Title': 'Japanese',
+             'DisplayTitle': 'Japanese - AAC'})
+        streams = [
+            {'Type': 'Audio', 'Index': 1, 'Language': 'eng',
+             'Title': 'English'},
+            {'Type': 'Audio', 'Index': 2, 'Language': 'jpn',
+             'Title': 'Japanese'},
+        ]
+        matched = data_parser._match_stream_choice(streams, choice)
+        self.assertEqual(matched['Index'], 2)
+
+    def test_ambiguous_language_only_does_not_guess(self):
+        from utils import data_parser
+        choice = {'language': 'chi', 'title': '', 'displaytitle': ''}
+        streams = [
+            {'Type': 'Subtitle', 'Index': 2, 'Language': 'chi',
+             'Title': '简体'},
+            {'Type': 'Subtitle', 'Index': 3, 'Language': 'chi',
+             'Title': '繁体'},
+        ]
+        self.assertIsNone(
+            data_parser._match_stream_choice(streams, choice))
+
+    def test_no_subtitle_blocks_borrowed_subtitle(self):
+        # sub_extract_priority borrows a subtitle from another
+        # version; explicit no-subtitle must win over it.
+        import inspect
+        from utils import data_parser
+        source = inspect.getsource(data_parser.parse_received_data_emby)
+        self.assertIn('not sub_none and not sub_delivery_url', source)

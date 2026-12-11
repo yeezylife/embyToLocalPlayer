@@ -719,6 +719,51 @@ def _join_server_url(scheme, netloc, url):
         absolute, safe=":/?#[]@!$&'()*+,;=~%{}-._")
 
 
+def _stream_descriptor(stream):
+    """Identity of a chosen stream for matching in later episodes."""
+    if not isinstance(stream, dict):
+        return None
+    return {key: _str_or_empty(stream.get(key)).strip().lower()
+            for key in ('Language', 'Title', 'DisplayTitle')}
+
+
+def _match_stream_choice(streams, choice):
+    """Best stream matching a chosen descriptor, or None.
+
+    Language+title first, then language+display title, then a
+    unique language, then title alone.  Ambiguous language-only
+    matches return None so the caller's default rules decide
+    instead of guessing between e.g. two Chinese subtitles.
+    """
+    if not choice:
+        return None
+    pool = [s for s in streams if isinstance(s, dict)]
+
+    def field(stream, key):
+        return _str_or_empty(stream.get(key)).strip().lower()
+
+    for keys in (('Language', 'Title'), ('Language', 'DisplayTitle')):
+        if all(choice.get(key) for key in keys):
+            matched = [s for s in pool
+                       if all(field(s, key) == choice[key]
+                              for key in keys)]
+            if matched:
+                return matched[0]
+    if choice.get('Language'):
+        matched = [s for s in pool
+                   if field(s, 'Language') == choice['Language']]
+        if len(matched) == 1:
+            return matched[0]
+        if matched:
+            return None
+    if choice.get('Title'):
+        matched = [s for s in pool
+                   if field(s, 'Title') == choice['Title']]
+        if matched:
+            return matched[0]
+    return None
+
+
 def parse_received_data_emby(received_data):
     # Every top-level field degrades to its empty form when the
     # userscript/server sends a malformed type (a list mainEpInfo, a
@@ -793,6 +838,10 @@ def parse_received_data_emby(received_data):
     device_id = query.get('X-Emby-Device-Id', '') if is_emby \
         else jellyfin_auth.get('deviceid', '')
     sub_index = _safe_int(query.get('SubtitleStreamIndex'), default=-1)
+    # -2 is the local page's explicit "no subtitle" choice; -1 stays
+    # "unspecified" (subtitle_priority rules may still pick one).
+    sub_none = sub_index == -2
+    audio_index = _safe_int(query.get('AudioStreamIndex'), default=-1)
     logger_setup(api_key=api_key, netloc=netloc)
 
     data = received_data.get('playbackData')
@@ -983,6 +1032,20 @@ def parse_received_data_emby(received_data):
         media_streams = []
     # mpv 可传递首集内封字幕选中序号，其他播放器由播放器自身规则决定。
     sub_index, sub_inner_idx, sub_dict = subtitle_checker(media_streams, sub_index, mount_disk_mode, log=True)
+    # Same for the chosen audio track: mpv --aid counts audio tracks
+    # only, while AudioStreamIndex is the global stream Index.
+    audio_inner_idx = 0
+    audio_choice = None
+    if audio_index >= 0:
+        audio_streams = [s for s in media_streams
+                         if isinstance(s, dict) and s.get('Type') == 'Audio']
+        for position, stream in enumerate(audio_streams, 1):
+            if _safe_int(stream.get('Index'), default=-1) == audio_index:
+                audio_inner_idx = position
+                audio_choice = _stream_descriptor(stream)
+                break
+    subtitle_choice = (_stream_descriptor(sub_dict)
+                       if sub_dict and not sub_none else None)
     # The dashed-GUID segment only makes sense for a 32-hex item id;
     # anything else would splice a malformed id into the URL raw.
     sub_jellyfin_str = '' if is_emby or not re.fullmatch(
@@ -1003,7 +1066,7 @@ def parse_received_data_emby(received_data):
     else:
         sub_delivery_url = None
 
-    if not sub_delivery_url and configs.raw.get('dev', 'sub_extract_priority', fallback='') and main_ep_info:
+    if not sub_none and not sub_delivery_url and configs.raw.get('dev', 'sub_extract_priority', fallback='') and main_ep_info:
         main_sources = main_ep_info.get('MediaSources')
         if isinstance(sub_all_match := sub_via_other_media_version(
                 [source for source in main_sources
@@ -1075,6 +1138,10 @@ def parse_received_data_emby(received_data):
         source_path=source_path,
         is_http_direct_strm=is_http_direct_strm,
         sub_inner_idx=sub_inner_idx,
+        sub_none=sub_none,
+        audio_inner_idx=audio_inner_idx,
+        audio_choice=audio_choice,
+        subtitle_choice=subtitle_choice,
         size=size,
     )
     return result
@@ -1549,6 +1616,34 @@ def list_episodes(data: dict):
             media_streams, need_check_inner_sub,
             mount_disk_mode and not is_remote)
 
+        # Carry the detail-page choice into later episodes: explicit
+        # no-subtitle stays off, a chosen subtitle/audio track is
+        # matched by language/title in this episode's streams.
+        ep_sub_none = bool(data.get('sub_none'))
+        if ep_sub_none:
+            sub_inner_idx, sub_dict = 0, {}
+        elif data.get('subtitle_choice'):
+            matched = _match_stream_choice(
+                [st for st in media_streams
+                 if isinstance(st, dict) and st.get('Type') == 'Subtitle'],
+                data['subtitle_choice'])
+            if matched is not None:
+                sub_dict = matched
+                inner = [st for st in media_streams
+                         if isinstance(st, dict)
+                         and st.get('Type') == 'Subtitle'
+                         and not _as_bool(st.get('IsExternal'))]
+                sub_inner_idx = (inner.index(matched) + 1
+                                 if matched in inner else 0)
+        ep_audio_inner_idx = 0
+        if data.get('audio_choice'):
+            audios = [st for st in media_streams
+                      if isinstance(st, dict)
+                      and st.get('Type') == 'Audio']
+            matched = _match_stream_choice(audios, data['audio_choice'])
+            if matched is not None:
+                ep_audio_inner_idx = audios.index(matched) + 1
+
         sub_file = None
         if sub_dict and sub_inner_idx == 0 and item_id:
             # Extension validated like any container: a subtitle
@@ -1596,6 +1691,8 @@ def list_episodes(data: dict):
             intro_end=end_data.get(lookup_key),
             order=order,
             sub_inner_idx=sub_inner_idx,
+            sub_none=ep_sub_none,
+            audio_inner_idx=ep_audio_inner_idx,
         ))
         return result
 

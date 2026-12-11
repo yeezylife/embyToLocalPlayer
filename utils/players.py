@@ -323,7 +323,11 @@ def mpv_player_start(cmd, start_sec=None, sub_file=None, media_title=None, get_s
     else:
         pipe_name = pipe_name if os.name == 'nt' else cmd_pipe
     osd_title = '${path}' if mount_disk_mode else media_title
-    if sub_inner_idx:= data.get('sub_inner_idx'):
+    if audio_inner_idx := data.get('audio_inner_idx'):
+        cmd.append(f'--aid={audio_inner_idx}')
+    if data.get('sub_none'):
+        cmd.append('--sid=no')
+    elif sub_inner_idx:= data.get('sub_inner_idx'):
         cmd.append(f'--sid={sub_inner_idx}')
     if sub_file:
         if not is_iina and not is_mpvnet:
@@ -982,7 +986,11 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
                 options['sub-file'] = sub_file
             if chap_path:
                 options['chapters-file'] = chap_path
-            if sub_inner_idx := ep.get('sub_inner_idx'):
+            if audio_inner_idx := ep.get('audio_inner_idx'):
+                options['aid'] = str(audio_inner_idx)
+            if ep.get('sub_none'):
+                options['sid'] = 'no'
+            elif sub_inner_idx := ep.get('sub_inner_idx'):
                 options['sid'] = str(sub_inner_idx)
         else:
             # 字符串 options 里每个值都加引号并转义反斜杠/引号：
@@ -1007,7 +1015,11 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
             chap_cmd = f',chapters-file={_q(chap_path)}' if chap_path else ''
             options = (f'force-media-title={_q(media_title)}'
                        f',osd-playing-msg={_q(media_title)},start=0{sub_cmd}{chap_cmd}')
-            if sub_inner_idx := ep.get('sub_inner_idx'):
+            if audio_inner_idx := ep.get('audio_inner_idx'):
+                options += f',aid={audio_inner_idx}'
+            if ep.get('sub_none'):
+                options += ',sid=no'
+            elif sub_inner_idx := ep.get('sub_inner_idx'):
                 options += f',sid={sub_inner_idx}'
 
         if insert:

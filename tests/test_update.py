@@ -320,6 +320,23 @@ class UnpackUpdateTest(unittest.TestCase):
         self.assertEqual(self._tree(), before)
 
 
+class LauncherExeTest(UnpackUpdateTest):
+    def test_exe_in_archive_extracted_any_case(self):
+        self._install('embyToLocalPlayer_config.ini', b'[old]\n')
+        entries = _source_entries(**{
+            ROOT + 'EmbyToLocalPlayer.EXE': b'new exe'})
+        self._write_zip(entries)
+        update.unpack_update(self.zip_path, self.cwd, is_nt=True)
+        self.assertEqual(self._read('EmbyToLocalPlayer.EXE'), b'new exe')
+
+    def test_local_exe_kept_when_archive_has_none(self):
+        self._install('embyToLocalPlayer_config.ini', b'[old]\n')
+        self._install('embyToLocalPlayer.exe', b'my exe')
+        self._write_zip(_source_entries())
+        update.unpack_update(self.zip_path, self.cwd, is_nt=True)
+        self.assertEqual(self._read('embyToLocalPlayer.exe'), b'my exe')
+
+
 class MainTest(unittest.TestCase):
     def test_main_downloads_unpacks_and_cleans_without_diff(self):
         with tempfile.TemporaryDirectory() as tmp:
