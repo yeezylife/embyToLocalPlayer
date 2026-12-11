@@ -3212,24 +3212,30 @@ class EighthReviewNetTest(_NetToolsServerBase):
         # The wrapper itself must accept the two-arg form on any
         # Python version, forwarding max_headers when the real
         # helper requires it (3.15) and not when it does not (3.12).
-        self.assertEqual(
-            read_headers_315(io.BytesIO(b'A: b\r\n\r\n'), 100),
-            [b'A: b\r\n', b'\r\n'])
+        # The real helper's return differs by version (through 3.14
+        # it includes the terminating blank line, from 3.15 it does
+        # not), so only pin the header line itself.
+        wrapped = read_headers_315(io.BytesIO(b'A: b\r\n\r\n'), 100)
+        self.assertEqual(wrapped[0], b'A: b\r\n')
+        self.assertIn(len(wrapped), (1, 2))
 
         # The local replacement keeps the stdlib caps, pinned at the
-        # exact boundaries so an off-by-one cannot pass unnoticed:
-        # 99 header lines + blank line = 100 entries is allowed,
-        # one more header line is not; a 65536-byte line including
-        # CRLF is allowed, 65537 is not.
+        # exact boundaries so an off-by-one cannot pass unnoticed.
+        # Count semantics follow 3.15 on every version: the blank
+        # terminator is neither returned nor counted, so exactly
+        # 100 headers are allowed and 101 are not.  A 65536-byte
+        # line including CRLF is allowed, 65537 is not.
         self.assertEqual(
             net_tools._read_raw_headers(io.BytesIO(b'A: b\r\n\r\n')),
-            [b'A: b\r\n', b'\r\n'])
+            [b'A: b\r\n'])
+        self.assertEqual(
+            net_tools._read_raw_headers(io.BytesIO(b'\r\n')), [])
         self.assertEqual(
             len(net_tools._read_raw_headers(
-                io.BytesIO(b'A: b\r\n' * 99 + b'\r\n'))), 100)
+                io.BytesIO(b'A: b\r\n' * 100 + b'\r\n'))), 100)
         with self.assertRaises(http.client.HTTPException):
             net_tools._read_raw_headers(
-                io.BytesIO(b'A: b\r\n' * 100 + b'\r\n'))
+                io.BytesIO(b'A: b\r\n' * 101 + b'\r\n'))
         self.assertEqual(
             net_tools._read_raw_headers(
                 io.BytesIO(b'x' * 65534 + b'\r\n\r\n'))[0],

@@ -569,18 +569,25 @@ _illegal_header_value_re = re.compile(rb'\n(?![ \t])|\r(?![ \t\n])')
 
 
 def _read_raw_headers(fp):
-    """http.client._read_headers equivalent: raw lines up to blank."""
+    """http.client._read_headers equivalent: raw header lines.
+
+    Matches the 3.15 semantics on every Python version: the
+    terminating blank line is neither returned nor counted toward
+    the header cap, so exactly _TUNNEL_MAX_HEADERS headers are
+    allowed.  (Through 3.14 the stdlib counted the blank line,
+    allowing only 99.)
+    """
     headers = []
     while True:
         line = fp.readline(_TUNNEL_MAX_HEADER_LINE + 1)
         if len(line) > _TUNNEL_MAX_HEADER_LINE:
             raise http.client.LineTooLong('header line')
+        if line in (b'\r\n', b'\n', b''):
+            break
         headers.append(line)
         if len(headers) > _TUNNEL_MAX_HEADERS:
             raise http.client.HTTPException(
                 f'got more than {_TUNNEL_MAX_HEADERS} headers')
-        if line in (b'\r\n', b'\n', b''):
-            break
     return headers
 
 
