@@ -1,0 +1,1708 @@
+"""Local browsing page: pick media without ever opening the Emby web UI.
+
+The browser only talks to 127.0.0.1.  Every request to the Emby server
+(login, library browsing, search, poster images, PlaybackInfo) is made
+by this Python process with the project's own User-Agent / client
+identity, so the server never sees a browser user-agent, client hints
+or an "Emby Web" session from this flow.  Playback itself is handed to
+the existing parse_received_data_emby/start_play pipeline by
+synthesizing the same payload the userscript would have sent, except
+the device id is this client's own persistent one.
+
+Sessions for every saved server (address, username, password, access
+token) are kept in local_browser_session.json next to the config
+file, so an expired token re-logs in with the saved credentials
+without bothering the user.
+
+To keep requests to the server to a minimum, everything cacheable is
+disk-cached under cache/ in the install directory: cache/images/
+(poster images, 30 days by default) and cache/api/ (browsing JSON --
+libraries, lists, search, item details, seasons, episodes -- kept
+long-term, 180 days by default for metadata; list-like responses
+30 days, continue-watching 7 days and invalidated on play).  Only
+what must be fresh is never cached: login, PlaybackInfo, and the
+item fetch at play time (resume position).  Expired entries are
+still served when the server is unreachable.  The session file and
+cache/ are unknown local-only files as far as the self-updater is
+concerned, so updates preserve them.  The password/token never leave this process: the
+page only ever sees server names and usernames.
+"""
+
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import socket
+import threading
+import time
+import urllib.error
+import urllib.parse
+import uuid
+
+from utils.configs import configs, MyLogger
+from utils.net_tools import requests_urllib
+from utils.tools import show_version_info
+
+logger = MyLogger()
+
+VERSION = show_version_info()
+USER_AGENT = f'embyToLocalPlayer/{VERSION}'
+SESSION_FILENAME = 'local_browser_session.json'
+CACHE_DIRNAME = 'cache'
+LEGACY_CACHE_DIRNAME = 'local_browser_cache'
+DEFAULT_IMAGE_CACHE_DAYS = 30
+DEFAULT_API_CACHE_DAYS = 180
+_LIST_CACHE_DAYS = 30     # items/latest/search/next-up listings
+_RESUME_CACHE_DAYS = 7    # continue-watching; also dropped on play
+_IMAGE_EXTENSIONS = {'image/jpeg': '.jpg', 'image/png': '.png',
+                     'image/webp': '.webp', 'image/gif': '.gif',
+                     'image/avif': '.avif', 'image/bmp': '.bmp'}
+_EXTENSION_TYPES = {ext: ctype for ctype, ext in _IMAGE_EXTENSIONS.items()}
+_RELOGIN_COOLDOWN_SEC = 60
+_CACHE_VERSION = 1  # bump when cached request shapes change
+DEFAULT_CACHE_MAX_MB = 1024
+
+_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,63}$')
+_TAG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+_IMAGE_TYPES = ('Primary', 'Backdrop', 'Thumb', 'Logo', 'Banner', 'Art')
+_MAX_IMAGE_BYTES = 16 * 1024 * 1024
+_ITEM_FIELDS = ('PrimaryImageAspectRatio,BasicSyncInfo,MediaSourceCount,'
+                'ProductionYear,CommunityRating,OfficialRating,RunTimeTicks')
+_DETAIL_FIELDS = ('Overview,Genres,People,Studios,ProviderIds,Path,'
+                  'MediaSources,Chapters,Taglines,ProductionYear,'
+                  'CommunityRating,OfficialRating,RunTimeTicks,PremiereDate')
+_EPISODE_FIELDS = 'MediaSources,Path,ProviderIds,Overview,RunTimeTicks'
+_SORTS = {
+    'added': ('DateCreated', 'Descending'),
+    'name': ('SortName', 'Ascending'),
+    'year': ('PremiereDate,SortName', 'Descending'),
+    'rating': ('CommunityRating,SortName', 'Descending'),
+    'played': ('DatePlayed', 'Descending'),
+}
+
+
+class LocalBrowserError(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def _device_name():
+    hostname = socket.gethostname() or ''
+    return f'{hostname[:1]}***{hostname[-1:]}' if hostname else 'unknow'
+
+
+def normalize_server_url(text):
+    """Canonical ``scheme://host[:port][/base]`` or raise ValueError.
+
+    Accepts what users paste: bare host, host:8096, a full web UI URL
+    (``.../web/index.html#!/home``), trailing slashes.  A trailing
+    ``/emby`` base is stripped because API paths add it back.
+    """
+    if not isinstance(text, str):
+        raise ValueError('server address must be text')
+    text = text.strip()
+    if not text or any(c in text for c in ' \t\r\n'):
+        raise ValueError('server address is empty or contains spaces')
+    if '://' not in text:
+        host_part = text.split('/', 1)[0]
+        hostname = host_part.rsplit('@', 1)[-1]
+        port = hostname.rsplit(':', 1)[-1] if ':' in hostname else ''
+        bare = hostname.split(':')[0].strip('[]').lower()
+        is_local = (bare in ('localhost',) or bare.endswith('.local')
+                    or _is_ip(bare))
+        # 8096 is Emby's HTTP port, 8920 its HTTPS port.
+        if port == '8920':
+            scheme = 'https'
+        elif is_local or port == '8096':
+            scheme = 'http'
+        else:
+            scheme = 'https'
+        text = f'{scheme}://{text}'
+    parts = urllib.parse.urlsplit(text)
+    if parts.scheme not in ('http', 'https') or not parts.hostname:
+        raise ValueError('server address must be http(s)://host[:port]')
+    if parts.username or parts.password:
+        raise ValueError('server address must not contain credentials')
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError('server port is invalid') from None
+    host = parts.hostname
+    netloc = f'[{host}]' if ':' in host else host
+    if port:
+        netloc = f'{netloc}:{port}'
+    path = urllib.parse.unquote(parts.path or '').rstrip('/')
+    path = re.sub(r'/web(/index\.html)?$', '', path, flags=re.I)
+    if path.lower().endswith('/emby'):
+        path = path[:-len('/emby')].rstrip('/')
+    if '..' in path.split('/'):
+        raise ValueError('server path is invalid')
+    return f'{parts.scheme}://{netloc}{path}'
+
+
+def _is_ip(text):
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        return False
+
+
+class SessionStore:
+    """Persisted login sessions, keyed by normalized server URL."""
+
+    def __init__(self, path=None):
+        self.path = path or os.path.join(configs.cwd, SESSION_FILENAME)
+        self._lock = threading.Lock()
+        self._data = self._load()
+
+    def _load(self):
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        servers = data.get('servers')
+        data['servers'] = ({url: entry for url, entry in servers.items()
+                            if isinstance(entry, dict)}
+                           if isinstance(servers, dict) else {})
+        if not _ID_RE.match(str(data.get('device_id') or '')):
+            data['device_id'] = uuid.uuid4().hex
+        if data.get('active') not in data['servers']:
+            data['active'] = next(iter(data['servers']), None)
+        return data
+
+    def _save_locked(self):
+        tmp = f'{self.path}.tmp'
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        # 0600 from creation: the file holds passwords/tokens, no
+        # world-readable window between write and chmod.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(self._data, f)
+        os.replace(tmp, self.path)
+
+    @property
+    def device_id(self):
+        return self._data['device_id']
+
+    def active(self):
+        with self._lock:
+            server = self._data.get('active')
+            entry = self._data['servers'].get(server) if server else None
+            if not isinstance(entry, dict):
+                return (None, None)
+            return server, dict(entry)
+
+    def public_state(self):
+        with self._lock:
+            servers = [{'server': url,
+                        'username': entry.get('display_name')
+                        or entry.get('username', ''),
+                        'server_name': entry.get('server_name', '')}
+                       for url, entry in self._data['servers'].items()
+                       if isinstance(entry, dict)]
+            active = self._data.get('active')
+            entry = self._data['servers'].get(active)
+            if not isinstance(entry, dict):
+                entry = {}
+            # Saved credentials count as logged in: a missing/expired
+            # token re-logs in automatically on first use.
+            can_login = bool(entry.get('token') or (
+                entry.get('username') and 'password' in entry))
+            return {'logged_in': bool(active and can_login),
+                    'server': active,
+                    'username': entry.get('display_name')
+                    or entry.get('username', ''),
+                    'server_name': entry.get('server_name', ''),
+                    'servers': servers}
+
+    def put(self, server, entry, activate=True):
+        with self._lock:
+            self._data['servers'][server] = entry
+            if activate:
+                self._data['active'] = server
+            self._save_locked()
+
+    def entry(self, server):
+        with self._lock:
+            entry = self._data['servers'].get(server)
+            return dict(entry) if isinstance(entry, dict) else None
+
+    def switch(self, server):
+        with self._lock:
+            if server not in self._data['servers']:
+                raise LocalBrowserError('该服务器尚未登录', 404)
+            self._data['active'] = server
+            self._save_locked()
+
+    def remove(self, server=None):
+        with self._lock:
+            server = server or self._data.get('active')
+            self._data['servers'].pop(server, None)
+            if self._data.get('active') == server:
+                self._data['active'] = next(iter(self._data['servers']), None)
+            self._save_locked()
+
+
+class EmbyClient:
+    """All server traffic for the local page, own identity only."""
+
+    def __init__(self, store, transport=None, cache_root=None,
+                 image_cache_days=None, api_cache_days=None):
+        self.store = store
+        self.transport = transport or requests_urllib
+        self._image_cache_days = image_cache_days
+        self._api_cache_days = api_cache_days
+        self.cache_root = cache_root or os.path.join(
+            configs.cwd, CACHE_DIRNAME)
+        self.image_cache_dir = os.path.join(self.cache_root, 'images')
+        self.api_cache_dir = os.path.join(self.cache_root, 'api')
+        # Backwards-compatible alias (older name for the image dir).
+        self.cache_dir = self.image_cache_dir
+        self._relogin_lock = threading.Lock()
+        self._last_relogin = {}
+        self._prune_started = False
+        self._migrate_legacy_image_cache()
+
+    # Cache settings are read from config on each use (the handler
+    # reloads the ini per API call), so editing them needs no restart.
+    @property
+    def image_cache_days(self):
+        return max(0, self._config_days(
+            self._image_cache_days, 'local_browser_image_cache_days',
+            DEFAULT_IMAGE_CACHE_DAYS))
+
+    @image_cache_days.setter
+    def image_cache_days(self, value):
+        self._image_cache_days = value
+
+    @property
+    def api_cache_days(self):
+        return max(0, self._config_days(
+            self._api_cache_days, 'local_browser_api_cache_days',
+            DEFAULT_API_CACHE_DAYS))
+
+    @api_cache_days.setter
+    def api_cache_days(self, value):
+        self._api_cache_days = value
+
+    @property
+    def cache_days(self):
+        return self.image_cache_days
+
+    @cache_days.setter
+    def cache_days(self, value):
+        self._image_cache_days = value
+
+    @property
+    def cache_max_bytes(self):
+        mb = self._config_days(None, 'local_browser_cache_max_mb',
+                               DEFAULT_CACHE_MAX_MB)
+        return max(0, mb) * 1024 * 1024
+
+    @staticmethod
+    def _config_days(value, option, fallback):
+        if value is not None:
+            return value
+        try:
+            return configs.raw.getint('dev', option, fallback=fallback)
+        except Exception:
+            return fallback
+
+    def _migrate_legacy_image_cache(self):
+        """Move cache from the short-lived local_browser_cache/ layout."""
+        legacy = os.path.join(configs.cwd, LEGACY_CACHE_DIRNAME, 'images')
+        if os.path.abspath(legacy) == os.path.abspath(self.image_cache_dir):
+            return
+        try:
+            names = os.listdir(legacy)
+        except OSError:
+            return
+        if not names:
+            return
+        try:
+            os.makedirs(self.image_cache_dir, exist_ok=True)
+            for name in names:
+                target = os.path.join(self.image_cache_dir, name)
+                if not os.path.exists(target):
+                    os.replace(os.path.join(legacy, name), target)
+            os.rmdir(legacy)
+            os.rmdir(os.path.dirname(legacy))
+            logger.info('local browser image cache moved to cache/images')
+        except OSError:
+            pass
+
+    def _headers(self, token=None):
+        auth = (f'MediaBrowser Client="embyToLocalPlayer", '
+                f'Device="{_device_name()}", '
+                f'DeviceId="{self.store.device_id}", Version="{VERSION}"')
+        if token:
+            auth += f', Token="{token}"'
+        headers = {'User-Agent': USER_AGENT,
+                   'X-Emby-Authorization': auth,
+                   'Authorization': auth,
+                   'Accept': 'application/json'}
+        if token:
+            headers['X-Emby-Token'] = token
+        return headers
+
+    def _request(self, server, path, *, token=None, params=None, body=None,
+                 timeout=15):
+        url = f'{server}/emby/{path}'
+        try:
+            return self.transport(url, params=params, _json=body,
+                                  headers=self._headers(token),
+                                  get_json=True, timeout=timeout, retry=2)
+        except urllib.error.HTTPError as e:
+            code = e.code
+            e.close()
+            if code in (401, 403):
+                raise LocalBrowserError(
+                    '登录已失效或账号无权访问，请重新登录', 401) from None
+            raise LocalBrowserError(f'服务器返回 HTTP {code}', 502) from None
+        except Exception as e:
+            raise LocalBrowserError(
+                f'连不上服务器：{type(e).__name__}', 502) from None
+
+    def _session(self):
+        server, entry = self.store.active()
+        if not server or not entry:
+            raise LocalBrowserError('尚未登录', 401)
+        return server, entry
+
+    def _get(self, path, params=None, timeout=15):
+        server, entry = self._session()
+        if not entry.get('token'):
+            entry = self._relogin(server, entry)
+        try:
+            return self._request(server, path, token=entry['token'],
+                                 params=params, timeout=timeout)
+        except LocalBrowserError as e:
+            if e.status != 401:
+                raise
+            entry = self._relogin(server, entry)
+            return self._request(server, path, token=entry['token'],
+                                 params=params, timeout=timeout)
+
+    def _relogin(self, server, stale_entry):
+        """Token expired: log in again with the saved credentials.
+
+        Serialized so a page full of parallel requests triggers one
+        login, and cooled down so a persistent 403 (permission, not
+        expiry) does not turn into a login loop.
+        """
+        with self._relogin_lock:
+            current = self.store.entry(server)
+            if current and current.get('token') \
+                    and current['token'] != stale_entry.get('token'):
+                return current  # another thread already refreshed it
+            entry = current or stale_entry
+            if not entry.get('username') or 'password' not in entry:
+                raise LocalBrowserError(
+                    '登录已失效，请重新登录', 401)
+            last = self._last_relogin.get(server, 0)
+            if time.time() - last < _RELOGIN_COOLDOWN_SEC:
+                raise LocalBrowserError(
+                    '登录已失效或账号无权访问，请重新登录', 401)
+            try:
+                fresh = self._authenticate(server, entry['username'],
+                                           entry['password'])
+            except LocalBrowserError as e:
+                if e.status == 401:
+                    # Wrong saved password: cool down.  A network
+                    # failure (502) must not block the next retry.
+                    self._last_relogin[server] = time.time()
+                raise
+            self._last_relogin[server] = time.time()
+            fresh.update({key: entry[key] for key in
+                          ('server_name', 'server_version', 'server_id')
+                          if entry.get(key)})
+            self.store.put(server, fresh, activate=False)
+            logger.info(f'local browser re-login ok: {server}')
+            return fresh
+
+    # -- login ---------------------------------------------------------
+    def _authenticate(self, server, username, password):
+        try:
+            result = self.transport(
+                f'{server}/emby/Users/AuthenticateByName',
+                _json={'Username': username, 'Pw': password or ''},
+                headers=self._headers(), get_json=True, timeout=15, retry=1)
+        except urllib.error.HTTPError as e:
+            code = e.code
+            e.close()
+            if code in (401, 403):
+                raise LocalBrowserError('用户名或密码不对', 401) from None
+            raise LocalBrowserError(f'登录失败，服务器返回 HTTP {code}',
+                                    502) from None
+        except Exception as e:
+            raise LocalBrowserError(
+                f'连不上服务器：{type(e).__name__}', 502) from None
+        user = result.get('User') if isinstance(result, dict) else None
+        token = result.get('AccessToken') if isinstance(result, dict) else None
+        if not token or not isinstance(user, dict) or not user.get('Id'):
+            raise LocalBrowserError('登录响应不完整', 502)
+        return {'token': token,
+                'user_id': user['Id'],
+                'username': username,
+                'display_name': user.get('Name') or username,
+                'password': password or ''}
+
+    def login(self, server_text, username, password):
+        try:
+            server = normalize_server_url(server_text)
+        except ValueError as e:
+            raise LocalBrowserError(f'服务器地址不对：{e}') from None
+        username = (username or '').strip()
+        if not username:
+            raise LocalBrowserError('请填写用户名')
+        info = self._request(server, 'System/Info/Public', timeout=10)
+        if not isinstance(info, dict) or not info.get('Id'):
+            raise LocalBrowserError('这不像一个 Emby 服务器', 502)
+        entry = self._authenticate(server, username, password)
+        entry.update({'server_name': info.get('ServerName') or '',
+                      'server_version': info.get('Version') or '',
+                      'server_id': info.get('Id') or ''})
+        old = self.store.entry(server)
+        if old and old.get('user_id') != entry['user_id']:
+            self._clear_for_entry(server, old, 'all')
+        self.store.put(server, entry)
+        logger.info(f'local browser login ok: {server}')
+        return self.store.public_state()
+
+    # -- API JSON cache (cache/api/) -----------------------------------
+    # Everything the page browses is cached long-term so repeat visits
+    # make no server requests at all.  Tiers: metadata (libraries,
+    # item details, seasons, episodes) for api_cache_days, listings
+    # (items/latest/search/next-up) up to 30 days, continue-watching
+    # up to 7 days and dropped whenever playback starts.  Login and
+    # PlaybackInfo are never cached.
+    @staticmethod
+    def _server_prefix(server, entry):
+        return hashlib.sha256(
+            f"{server}|{entry.get('user_id', '')}".encode()
+        ).hexdigest()[:16]
+
+    def _api_cache_file(self, server, entry, kind, path, params):
+        canonical = json.dumps(params or {}, sort_keys=True, default=str)
+        key = hashlib.sha256(f'{path}?{canonical}'.encode()).hexdigest()
+        name = (f'{self._server_prefix(server, entry)}_{kind}'
+                f'_v{_CACHE_VERSION}_{key}.json')
+        return os.path.join(self.api_cache_dir, name)
+
+    def _tier_ttl(self, tier):
+        if not self.api_cache_days:
+            return 0
+        caps = {'meta': self.api_cache_days,
+                'list': _LIST_CACHE_DAYS,
+                'resume': _RESUME_CACHE_DAYS}
+        return min(caps[tier], self.api_cache_days) * 86400
+
+    def _cached_get(self, kind, tier, path, params=None, timeout=15):
+        server, entry = self._session()
+        ttl = self._tier_ttl(tier)
+        if not ttl:
+            return self._get(path, params=params, timeout=timeout)
+        self._prune_cache_once()
+        cache_file = self._api_cache_file(server, entry, kind, path, params)
+        stale = None
+        try:
+            with open(cache_file, encoding='utf-8') as f:
+                record = json.load(f)
+            if isinstance(record, dict) and 'data' in record:
+                age = time.time() - float(record.get('fetched_at', 0))
+                if 0 <= age < ttl:
+                    return record['data']
+                stale = record['data']
+        except Exception:
+            pass
+        try:
+            data = self._get(path, params=params, timeout=timeout)
+        except LocalBrowserError as e:
+            if stale is not None and e.status == 502:
+                logger.info(f'local browser serving stale cache: {kind}')
+                return stale
+            raise
+        tmp = f'{cache_file}.{os.getpid()}.{threading.get_ident()}.tmp'
+        try:
+            os.makedirs(self.api_cache_dir, exist_ok=True)
+            with open(tmp, 'w', encoding='utf-8') as f:
+                # ASCII-escaped: server data may contain lone
+                # surrogates that UTF-8 encoding would reject.
+                json.dump({'fetched_at': time.time(), 'data': data}, f)
+            os.replace(tmp, cache_file)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return data
+
+    def _delete_cache_files(self, directory, predicate):
+        removed = 0
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            return 0
+        for entry in entries:
+            if not predicate(entry.name):
+                continue
+            try:
+                os.unlink(entry.path)
+                removed += 1
+            except OSError:
+                pass
+        return removed
+
+    def invalidate_after_play(self):
+        """Playback changes continue-watching/next-up: drop those two
+        kinds for the active server so the next home visit refetches
+        just them; everything else stays cached."""
+        server, entry = self._session()
+        prefix = self._server_prefix(server, entry) + '_'
+        return self._delete_cache_files(
+            self.api_cache_dir,
+            lambda name: name.startswith(
+                (prefix + 'resume_', prefix + 'nextup_')))
+
+    def _clear_for_entry(self, server, entry, scope):
+        prefix = self._server_prefix(server, entry) + '_'
+        removed = self._delete_cache_files(
+            self.api_cache_dir, lambda name: name.startswith(prefix))
+        if scope == 'all':
+            removed += self._delete_cache_files(
+                self.image_cache_dir, lambda name: name.startswith(prefix))
+        return removed
+
+    def clear_cache(self, scope='api', server=None):
+        """Clear one server's cache: 'api' (browsing JSON, the
+        refresh button) or 'all' (plus images).  Defaults to the
+        active server; logout passes its own so its browsing history
+        does not outlive the login."""
+        if server is None:
+            server, entry = self._session()
+        else:
+            entry = self.store.entry(server) or {}
+        removed = self._clear_for_entry(server, entry, scope)
+        logger.info(f'local browser cache cleared ({scope}): {removed} files')
+        return {'ok': True, 'removed': removed}
+
+    def cache_stats(self):
+        try:
+            server, entry = self._session()
+        except LocalBrowserError:
+            return {'files': 0, 'bytes': 0}
+        prefix = self._server_prefix(server, entry) + '_'
+        files = total = 0
+        for directory in (self.api_cache_dir, self.image_cache_dir):
+            try:
+                entries = list(os.scandir(directory))
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.name.startswith(prefix):
+                    continue
+                try:
+                    total += entry.stat().st_size
+                    files += 1
+                except OSError:
+                    pass
+        return {'files': files, 'bytes': total}
+
+    # -- browsing ------------------------------------------------------
+    def views(self):
+        server, entry = self._session()
+        data = self._cached_get('views', 'meta',
+                                f"Users/{entry['user_id']}/Views")
+        return {'items': _items(data)}
+
+    def resume(self, limit=24):
+        server, entry = self._session()
+        data = self._cached_get('resume', 'resume',
+                                f"Users/{entry['user_id']}/Items/Resume", params={
+            'Limit': _clamp_int(limit, 1, 100, 24),
+            'Fields': _ITEM_FIELDS, 'MediaTypes': 'Video',
+            'EnableImageTypes': 'Primary,Backdrop,Thumb'})
+        return {'items': _items(data)}
+
+    def latest(self, parent_id=None, limit=24):
+        server, entry = self._session()
+        params = {'Limit': _clamp_int(limit, 1, 100, 24),
+                  'Fields': _ITEM_FIELDS,
+                  'EnableImageTypes': 'Primary,Backdrop,Thumb'}
+        if parent_id:
+            params['ParentId'] = _valid_id(parent_id)
+        data = self._cached_get('latest', 'list',
+                                f"Users/{entry['user_id']}/Items/Latest",
+                                params=params)
+        return {'items': data if isinstance(data, list) else _items(data)}
+
+    def items(self, parent_id=None, search=None, start=0, limit=60,
+              sort='added', types=None):
+        server, entry = self._session()
+        sort_by, sort_order = _SORTS.get(sort, _SORTS['added'])
+        params = {
+            'Recursive': 'true',
+            'StartIndex': _clamp_int(start, 0, 100000, 0),
+            'Limit': _clamp_int(limit, 1, 200, 60),
+            'Fields': _ITEM_FIELDS,
+            'SortBy': sort_by, 'SortOrder': sort_order,
+            'EnableImageTypes': 'Primary,Backdrop,Thumb',
+            'IncludeItemTypes': types or 'Movie,Series,Video',
+        }
+        if parent_id:
+            params['ParentId'] = _valid_id(parent_id)
+        if search:
+            params['SearchTerm'] = str(search)[:200].encode(
+                'utf-8', 'replace').decode('utf-8')
+            params['IncludeItemTypes'] = types or 'Movie,Series,Episode,Video'
+        kind = 'search' if search else 'items'
+        data = self._cached_get(kind, 'list',
+                                f"Users/{entry['user_id']}/Items",
+                                params=params)
+        return {'items': _items(data),
+                'total': data.get('TotalRecordCount') if isinstance(data, dict)
+                else None}
+
+    def item(self, item_id):
+        server, entry = self._session()
+        data = self._cached_get(
+            'item', 'meta',
+            f"Users/{entry['user_id']}/Items/{_valid_id(item_id)}",
+            params={'Fields': _DETAIL_FIELDS})
+        return {'item': data}
+
+    def seasons(self, series_id):
+        server, entry = self._session()
+        data = self._cached_get('seasons', 'meta',
+                                f'Shows/{_valid_id(series_id)}/Seasons', params={
+            'UserId': entry['user_id'], 'Fields': _ITEM_FIELDS})
+        return {'items': _items(data)}
+
+    def episodes(self, series_id, season_id=None):
+        server, entry = self._session()
+        params = {'UserId': entry['user_id'], 'Fields': _EPISODE_FIELDS}
+        if season_id:
+            params['SeasonId'] = _valid_id(season_id)
+        data = self._cached_get('episodes', 'meta',
+                                f'Shows/{_valid_id(series_id)}/Episodes',
+                                params=params)
+        return {'items': _items(data)}
+
+    def next_up(self, series_id):
+        server, entry = self._session()
+        data = self._cached_get('nextup', 'list', 'Shows/NextUp', params={
+            'UserId': entry['user_id'], 'SeriesId': _valid_id(series_id),
+            'Fields': _EPISODE_FIELDS, 'Limit': 1})
+        return {'items': _items(data)}
+
+    # -- images (proxied + disk-cached; browser never contacts server)
+    def _cache_path(self, server, entry, item_id, image_type, tag, width,
+                    content_type=None):
+        key = (self._server_prefix(server, entry)
+               + f'_img_v{_CACHE_VERSION}_' + hashlib.sha256(
+                   '|'.join([item_id, image_type, tag or '', str(width)]
+                            ).encode()).hexdigest())
+        ext = _IMAGE_EXTENSIONS.get(content_type or '', '')
+        return os.path.join(self.image_cache_dir, key + ext), key
+
+    def _cache_read(self, server, entry, item_id, image_type, tag, width):
+        if not self.image_cache_days:
+            return None
+        _, key = self._cache_path(server, entry, item_id, image_type,
+                                  tag, width)
+        ttl = self.image_cache_days * 86400
+        for ext, content_type in _EXTENSION_TYPES.items():
+            path = os.path.join(self.image_cache_dir, key + ext)
+            try:
+                if time.time() - os.path.getmtime(path) > ttl:
+                    continue
+                with open(path, 'rb') as f:
+                    payload = f.read(_MAX_IMAGE_BYTES + 1)
+            except OSError:
+                continue
+            if payload and len(payload) <= _MAX_IMAGE_BYTES:
+                return payload, content_type
+        return None
+
+    def _cache_write(self, server, entry, item_id, image_type, tag, width,
+                     payload, content_type):
+        if not self.image_cache_days or content_type not in _IMAGE_EXTENSIONS:
+            return
+        path, _ = self._cache_path(server, entry, item_id, image_type,
+                                   tag, width, content_type)
+        tmp = f'{path}.{os.getpid()}.{threading.get_ident()}.tmp'
+        try:
+            os.makedirs(self.image_cache_dir, exist_ok=True)
+            with open(tmp, 'wb') as f:
+                f.write(payload)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    def _prune_cache(self):
+        now = time.time()
+        survivors = []
+        total = 0
+        for directory, days in (
+                (self.image_cache_dir, self.image_cache_days),
+                (self.api_cache_dir, self.api_cache_days)):
+            try:
+                entries = list(os.scandir(directory))
+            except OSError:
+                continue
+            for entry in entries:
+                try:
+                    stat = entry.stat()
+                except OSError:
+                    continue
+                if days and now - stat.st_mtime > days * 86400:
+                    try:
+                        os.unlink(entry.path)
+                    except OSError:
+                        pass
+                    continue
+                survivors.append((stat.st_mtime, stat.st_size, entry.path))
+                total += stat.st_size
+        cap = self.cache_max_bytes
+        if cap and total > cap:
+            for _mtime, size, path in sorted(survivors):
+                if total <= cap:
+                    break
+                try:
+                    os.unlink(path)
+                    total -= size
+                except OSError:
+                    pass
+
+    def _prune_cache_once(self):
+        if self._prune_started:
+            return
+        self._prune_started = True
+        threading.Thread(target=self._prune_cache, daemon=True).start()
+
+    def _fetch_image(self, server, entry, item_id, image_type, params):
+        url = f'{server}/emby/Items/{item_id}/Images/{image_type}'
+        try:
+            response = self.transport(
+                url, params=params, headers=self._headers(entry.get('token')),
+                res_only=True, timeout=15, retry=2)
+        except urllib.error.HTTPError as e:
+            code = e.code
+            e.close()
+            if code in (401, 403):
+                entry = self._relogin(server, entry)
+                return self._fetch_image_once(server, entry, url, params)
+            raise LocalBrowserError('图片不存在', 404 if code == 404 else 502) \
+                from None
+        except Exception as e:
+            raise LocalBrowserError(
+                f'图片拉取失败：{type(e).__name__}', 502) from None
+        return self._read_image_response(response)
+
+    def _fetch_image_once(self, server, entry, url, params):
+        try:
+            response = self.transport(
+                url, params=params, headers=self._headers(entry.get('token')),
+                res_only=True, timeout=15, retry=2)
+        except urllib.error.HTTPError as e:
+            code = e.code
+            e.close()
+            raise LocalBrowserError('图片不存在', 404 if code == 404 else 502) \
+                from None
+        except Exception as e:
+            raise LocalBrowserError(
+                f'图片拉取失败：{type(e).__name__}', 502) from None
+        return self._read_image_response(response)
+
+    @staticmethod
+    def _read_image_response(response):
+        try:
+            content_type = (response.headers.get('Content-Type')
+                            or 'image/jpeg').split(';')[0].strip().lower()
+            if content_type not in _IMAGE_EXTENSIONS:
+                # Raster formats only: an SVG served from this origin
+                # could script against the local API when navigated to.
+                raise LocalBrowserError('服务器返回的不是图片', 502)
+            payload = response.read(_MAX_IMAGE_BYTES + 1)
+        finally:
+            response.close()
+        if len(payload) > _MAX_IMAGE_BYTES:
+            raise LocalBrowserError('图片过大', 502)
+        return payload, content_type
+
+    def image(self, item_id, image_type='Primary', tag=None, width=400):
+        server, entry = self._session()
+        item_id = _valid_id(item_id)
+        if image_type not in _IMAGE_TYPES:
+            raise LocalBrowserError('图片类型不对')
+        # Bucket widths so the same poster at 300/400/500px is one
+        # fetch and one cache file, not three.
+        width = 400 if _clamp_int(width, 50, 1600, 400) <= 500 else 800
+        if tag and not _TAG_RE.match(str(tag)):
+            raise LocalBrowserError('图片 tag 不对')
+        self._prune_cache_once()
+        cached = self._cache_read(server, entry, item_id, image_type,
+                                  tag, width)
+        if cached:
+            return cached
+        params = {'maxWidth': width, 'quality': 90}
+        if tag:
+            params['tag'] = tag
+        payload, content_type = self._fetch_image(
+            server, entry, item_id, image_type, params)
+        self._cache_write(server, entry, item_id, image_type, tag, width,
+                          payload, content_type)
+        return payload, content_type
+
+    # -- playback ------------------------------------------------------
+    def build_play_payload(self, item_id, media_source_id=None,
+                           start_ticks=None, mount_disk=False):
+        """Synthesize the userscript payload, all fetched by Python."""
+        server, entry = self._session()
+        item_id = _valid_id(item_id)
+        main_ep_info = self._get(
+            f"Users/{entry['user_id']}/Items/{item_id}",
+            params={'Fields': _DETAIL_FIELDS})
+        if not isinstance(main_ep_info, dict) or not main_ep_info.get('Id'):
+            raise LocalBrowserError('条目不存在', 404)
+        if start_ticks is None:
+            user_data = main_ep_info.get('UserData') or {}
+            start_ticks = user_data.get('PlaybackPositionTicks') or 0
+        start_ticks = _clamp_int(start_ticks, 0, 10 ** 15, 0)
+        params = {'UserId': entry['user_id'],
+                  'StartTimeTicks': start_ticks, 'IsPlayback': 'true'}
+        if media_source_id:
+            params['MediaSourceId'] = _valid_id(media_source_id)
+        playback_data = self._get(f'Items/{item_id}/PlaybackInfo',
+                                  params=params, timeout=20)
+        if not isinstance(playback_data, dict) \
+                or not playback_data.get('MediaSources'):
+            raise LocalBrowserError('服务器没有返回可播放的媒体源', 502)
+        episodes_info = []
+        series_id = main_ep_info.get('SeriesId')
+        season_id = main_ep_info.get('SeasonId')
+        if series_id and season_id:
+            try:
+                episodes_info = self.episodes(series_id, season_id)['items']
+            except LocalBrowserError:
+                episodes_info = []
+        entry = self.store.entry(server) or entry
+        query = {'X-Emby-Device-Id': self.store.device_id,
+                 'StartTimeTicks': start_ticks,
+                 'X-Emby-Token': entry.get('token', ''),
+                 'UserId': entry['user_id'], 'IsPlayback': 'true'}
+        if media_source_id:
+            query['MediaSourceId'] = media_source_id
+        playback_url = (f'{server}/emby/Items/{item_id}/PlaybackInfo?'
+                        + urllib.parse.urlencode(query))
+        return {
+            'ApiClient': {'_serverAddress': server,
+                          '_serverVersion': entry.get('server_version', '')},
+            'playbackData': playback_data,
+            'playbackUrl': playback_url,
+            'request': {'headers': {}},
+            'mountDiskEnable': 'true' if mount_disk else 'false',
+            'extraData': {
+                'mainEpInfo': main_ep_info,
+                'episodesInfo': episodes_info,
+                'playlistInfo': [],
+                'gmInfo': {'script': {'version': VERSION},
+                           'scriptHandler': 'localBrowser',
+                           'version': VERSION},
+                'userAgent': USER_AGENT,
+            },
+        }
+
+
+def _items(data):
+    if isinstance(data, dict) and isinstance(data.get('Items'), list):
+        return data['Items']
+    return []
+
+
+def _valid_id(value):
+    text = str(value or '')
+    if not _ID_RE.match(text):
+        raise LocalBrowserError('条目 id 不对')
+    return text
+
+
+def _clamp_int(value, low, high, fallback):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return fallback
+    return max(low, min(high, number))
+
+
+# ----------------------------------------------------------------------
+# Request guard: the page holds a logged-in token, so only a browser on
+# this machine may use it, and cross-site pages must not drive it.
+# ----------------------------------------------------------------------
+
+def _hostname_of(authority):
+    text = (authority or '').strip().lower()
+    if text.startswith('['):
+        end = text.find(']')
+        return text[1:end] if end > 0 else ''
+    return text.rsplit(':', 1)[0] if text.count(':') == 1 else text
+
+
+def _is_loopback_host(hostname):
+    if hostname == 'localhost' or hostname.endswith('.localhost'):
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def is_local_request(client_ip, host_header, origin_header=None,
+                     referer_header=None, sec_fetch_site=None):
+    """Loopback client + loopback Host (anti DNS-rebinding).
+
+    Origin/Referer, when the browser sends them, must also be
+    loopback, and a cross-site fetch (Sec-Fetch-Site) is refused:
+    another site the user visits must not drive this page or use it
+    as an image proxy.  Same-origin navigation sends 'none' or
+    'same-origin'.
+    """
+    try:
+        if not ipaddress.ip_address(client_ip or '').is_loopback:
+            return False
+    except ValueError:
+        return False
+    if not _is_loopback_host(_hostname_of(host_header)):
+        return False
+    for header in (origin_header, referer_header):
+        if header:
+            host = urllib.parse.urlsplit(header).hostname or ''
+            if not _is_loopback_host(host.lower()):
+                return False
+    if sec_fetch_site and sec_fetch_site.strip().lower() \
+            not in ('same-origin', 'none'):
+        return False
+    return True
+
+
+_store = None
+_client = None
+_singleton_lock = threading.Lock()
+_config_mtimes = {}
+
+
+def _reload_config_if_changed():
+    """Pick up ini edits (cache days/cap) without a restart, without
+    configs.update()'s proxy re-detection on every API call."""
+    try:
+        paths = [path for path in configs.path if os.path.exists(path)]
+        mtimes = {path: os.path.getmtime(path) for path in paths}
+    except Exception:
+        return
+    if mtimes == _config_mtimes:
+        return
+    _config_mtimes.update(mtimes)
+    try:
+        from configparser import ConfigParser
+        raw = ConfigParser()
+        raw.read(paths, encoding='utf-8-sig')
+        if raw.sections():
+            configs.raw = raw
+    except Exception:
+        pass
+
+
+def _default_client():
+    global _store, _client
+    with _singleton_lock:
+        if _client is None:
+            _store = SessionStore()
+            _client = EmbyClient(_store)
+        return _client
+
+
+def _send(handler, status, payload, content_type, extra_headers=()):
+    handler.send_response(status)
+    handler.send_header('Content-Type', content_type)
+    handler.send_header('Content-Length', str(len(payload)))
+    if not any(name.lower() == 'cache-control'
+               for name, _ in extra_headers):
+        handler.send_header('Cache-Control', 'no-store')
+    handler.send_header('X-Content-Type-Options', 'nosniff')
+    for name, value in extra_headers:
+        handler.send_header(name, value)
+    handler.end_headers()
+    try:
+        handler.wfile.write(payload)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
+
+def _send_json(handler, status, data):
+    # ASCII-escaped JSON: lone surrogates in server data must not
+    # crash the response encoding.
+    _send(handler, status, json.dumps(data).encode('ascii'),
+          'application/json; charset=utf-8')
+
+
+def _state_with_cache(client, state=None):
+    state = state if state is not None else client.store.public_state()
+    return {**state, 'cache': client.cache_stats()}
+
+
+def handle_local_request(handler, method, play_callback, client=None):
+    """Serve /local* ; returns True when the path was ours."""
+    parsed = urllib.parse.urlsplit(handler.path)
+    path = parsed.path.rstrip('/') or '/'
+    if path != '/local' and not path.startswith('/local/'):
+        return False
+    client = client or _default_client()
+    query = dict(urllib.parse.parse_qsl(parsed.query))
+    try:
+        if not is_local_request(handler.client_address[0],
+                                handler.headers.get('Host'),
+                                handler.headers.get('Origin'),
+                                handler.headers.get('Referer'),
+                                handler.headers.get('Sec-Fetch-Site')):
+            raise LocalBrowserError('本地选片页只允许本机访问', 403)
+        if path == '/local':
+            if method != 'GET':
+                raise LocalBrowserError('method not allowed', 405)
+            _send(handler, 200, PAGE_HTML.encode(),
+                  'text/html; charset=utf-8',
+                  [('Content-Security-Policy',
+                    "default-src 'none'; script-src 'unsafe-inline'; "
+                    "style-src 'unsafe-inline'; img-src 'self'; "
+                    "connect-src 'self'; base-uri 'none'; "
+                    "form-action 'none'")])
+            return True
+        if path == '/local/img':
+            if method != 'GET':
+                raise LocalBrowserError('method not allowed', 405)
+            payload, content_type = client.image(
+                query.get('item'), query.get('type', 'Primary'),
+                query.get('tag'), query.get('w', 400))
+            _send(handler, 200, payload, content_type,
+                  [('Cache-Control', 'private, max-age=86400')])
+            return True
+        if not path.startswith('/local/api/'):
+            raise LocalBrowserError('not found', 404)
+        _reload_config_if_changed()  # cache settings, no restart
+        # A custom header forces a CORS preflight cross-origin, which
+        # this server never answers for /local: other sites the user
+        # visits cannot call the API or trigger playback.
+        if handler.headers.get('X-Etlp-Local') != '1':
+            raise LocalBrowserError('missing local header', 403)
+        action = path[len('/local/api/'):]
+        if method == 'GET':
+            routes = {
+                'state': lambda: _state_with_cache(client),
+                'views': client.views,
+                'resume': lambda: client.resume(query.get('limit', 24)),
+                'latest': lambda: client.latest(query.get('parent_id'),
+                                                query.get('limit', 24)),
+                'items': lambda: client.items(
+                    parent_id=query.get('parent_id'),
+                    search=query.get('search'),
+                    start=query.get('start', 0),
+                    limit=query.get('limit', 60),
+                    sort=query.get('sort', 'added')),
+                'item': lambda: client.item(query.get('id')),
+                'seasons': lambda: client.seasons(query.get('id')),
+                'episodes': lambda: client.episodes(
+                    query.get('series_id'), query.get('season_id')),
+                'nextup': lambda: client.next_up(query.get('series_id')),
+            }
+            if action not in routes:
+                raise LocalBrowserError('not found', 404)
+            _send_json(handler, 200, routes[action]())
+            return True
+        if method == 'POST':
+            length = _clamp_int(handler.headers.get('Content-Length'),
+                                0, 65536, 0)
+            raw = handler.rfile.read(length) if length else b'{}'
+            try:
+                body = json.loads(raw.decode('utf-8'))
+            except Exception:
+                raise LocalBrowserError('请求不是 JSON') from None
+            if not isinstance(body, dict):
+                raise LocalBrowserError('请求格式不对')
+            if action == 'login':
+                result = _state_with_cache(client, client.login(
+                    body.get('server'), body.get('username'),
+                    body.get('password')))
+            elif action == 'logout':
+                server = body.get('server') or client.store.active()[0]
+                if server:
+                    client.clear_cache('all', server=server)
+                client.store.remove(server)
+                result = _state_with_cache(client)
+            elif action == 'cache_clear':
+                result = client.clear_cache(
+                    'all' if body.get('scope') == 'all' else 'api')
+            elif action == 'switch':
+                client.store.switch(body.get('server'))
+                result = _state_with_cache(client)
+            elif action == 'play':
+                payload = client.build_play_payload(
+                    body.get('item_id'),
+                    media_source_id=body.get('media_source_id'),
+                    start_ticks=body.get('start_ticks'),
+                    mount_disk=bool(body.get('mount_disk')))
+                client.invalidate_after_play()
+                try:
+                    play_callback(payload)
+                except LocalBrowserError:
+                    raise
+                except Exception as e:
+                    logger.error(
+                        f'local browser play failed: {type(e).__name__}: {e}')
+                    raise LocalBrowserError(
+                        '播放启动失败，看本地日志', 500) from None
+                result = {'ok': True}
+            else:
+                raise LocalBrowserError('not found', 404)
+            _send_json(handler, 200, result)
+            return True
+        raise LocalBrowserError('method not allowed', 405)
+    except LocalBrowserError as e:
+        _send_json(handler, e.status, {'error': str(e)})
+        return True
+    except Exception as e:  # never leak a stack to the page
+        logger.error(f'local browser error: {type(e).__name__}: {e}')
+        _send_json(handler, 500, {'error': '本地服务内部错误，看日志'})
+        return True
+
+
+PAGE_HTML = r'''
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>embyToLocalPlayer 本地选片</title>
+<style>
+  :root { color-scheme: dark; --bg:#14161a; --panel:#1d2026; --line:#2c3038;
+          --text:#e8eaed; --muted:#9aa0a6; --accent:#52b54b; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font-family: system-ui, "Microsoft YaHei", sans-serif; }
+  header { display:flex; flex-wrap:wrap; gap:8px; align-items:center;
+           padding:10px 16px; background:var(--panel);
+           border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  header .title { font-weight:600; margin-right:8px; }
+  select, input, button { background:#262a31; color:var(--text);
+    border:1px solid var(--line); border-radius:6px; padding:6px 10px;
+    font-size:14px; }
+  button { cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  main { padding:16px; max-width:1400px; margin:0 auto; }
+  .row-title { font-size:17px; font-weight:600; margin:22px 0 10px; }
+  .grid { display:grid; gap:14px;
+          grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); }
+  .card { cursor:pointer; }
+  .card .poster { position:relative; aspect-ratio:2/3; background:#262a31;
+    border-radius:8px; overflow:hidden; }
+  .card img { width:100%; height:100%; object-fit:cover; display:block; }
+  .card .noimg { display:flex; align-items:center; justify-content:center;
+    height:100%; color:var(--muted); padding:8px; text-align:center; }
+  .card .name { margin-top:6px; font-size:14px; line-height:1.35;
+    display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
+    overflow:hidden; }
+  .card .sub { color:var(--muted); font-size:12px; margin-top:2px; }
+  .progress { position:absolute; left:0; right:0; bottom:0; height:4px;
+    background:rgba(255,255,255,.25); }
+  .progress > div { height:100%; background:var(--accent); }
+  .tabs { display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 6px; }
+  .tabs button.active { background:var(--accent); color:#fff;
+    border-color:var(--accent); }
+  .panel { max-width:420px; margin:40px auto; background:var(--panel);
+    border:1px solid var(--line); border-radius:10px; padding:20px; }
+  .panel h2 { margin:0 0 14px; font-size:18px; }
+  .panel label { display:block; margin:12px 0 4px; color:var(--muted);
+    font-size:13px; }
+  .panel input { width:100%; }
+  .panel button { width:100%; margin-top:18px; padding:9px; }
+  .saved { margin-top:18px; border-top:1px solid var(--line); padding-top:12px; }
+  .saved div { display:flex; justify-content:space-between; align-items:center;
+    padding:6px 0; font-size:14px; }
+  .detail { display:flex; gap:20px; flex-wrap:wrap; }
+  .detail .poster { width:220px; aspect-ratio:2/3; border-radius:10px;
+    overflow:hidden; background:#262a31; flex:none; }
+  .detail .poster img { width:100%; height:100%; object-fit:cover; }
+  .detail .info { flex:1; min-width:280px; }
+  .detail h2 { margin:0 0 8px; }
+  .detail .meta { color:var(--muted); margin-bottom:12px; }
+  .detail .overview { line-height:1.7; white-space:pre-wrap; }
+  .actions { display:flex; gap:10px; flex-wrap:wrap; margin:16px 0;
+    align-items:center; }
+  .episodes { display:flex; flex-direction:column; gap:6px; margin-top:10px; }
+  .episode { display:flex; gap:12px; align-items:center; padding:8px 10px;
+    background:var(--panel); border:1px solid var(--line); border-radius:8px;
+    cursor:pointer; }
+  .episode:hover { border-color:var(--accent); }
+  .episode img { width:120px; aspect-ratio:16/9; object-fit:cover;
+    border-radius:6px; background:#262a31; flex:none; }
+  .episode .sub { color:var(--muted); font-size:12px; margin-top:2px; }
+  .muted { color:var(--muted); }
+  #toast { position:fixed; left:50%; bottom:28px; transform:translateX(-50%);
+    background:#33373f; color:#fff; padding:10px 18px; border-radius:8px;
+    display:none; z-index:20; max-width:90vw; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <span class="title">本地选片</span>
+  <select id="serverSelect" class="hidden"></select>
+  <button id="addServerBtn" class="hidden">添加服务器</button>
+  <button id="removeServerBtn" class="hidden">删除当前服务器</button>
+  <button id="refreshBtn" class="hidden" title="清掉浏览数据缓存，重新从服务器拉取（图片缓存保留）">刷新数据</button>
+  <button id="clearCacheBtn" class="hidden" title="清掉当前服务器的全部缓存，包括图片">清除缓存</button>
+  <span id="cacheInfo" class="muted hidden" style="font-size:12px"></span>
+  <span style="flex:1"></span>
+  <label id="mountDiskLabel" class="hidden" style="font-size:14px">
+    <input type="checkbox" id="mountDisk"> 读盘模式</label>
+  <input id="searchInput" class="hidden" placeholder="搜索片名" size="22">
+  <button id="searchBtn" class="hidden">搜索</button>
+</header>
+<main>
+  <section id="loginPanel" class="panel hidden">
+    <h2>登录 Emby 服务器</h2>
+    <label>服务器地址</label>
+    <input id="loginServer" placeholder="https://example.com:8096">
+    <label>用户名</label>
+    <input id="loginUser" autocomplete="username">
+    <label>密码</label>
+    <input id="loginPass" type="password" autocomplete="current-password">
+    <p id="httpWarn" class="hidden" style="color:#e0a030;font-size:13px">
+      注意：这是 http 地址，密码会明文传输到服务器（局域网内通常可接受）。</p>
+    <button id="loginBtn" class="primary">登录</button>
+    <button id="cancelAddBtn" class="hidden">取消，返回选片</button>
+    <div id="savedServers" class="saved hidden"></div>
+    <p class="muted" style="font-size:12px;line-height:1.6">
+      浏览器只连接本机页面；登录、浏览、图片和播放请求都由
+      embyToLocalPlayer 本地程序发出，服务器看不到浏览器。
+      用户名、密码和 token 保存在本机，token 过期会自动重新登录。
+      浏览数据和图片会缓存在安装目录的 cache 文件夹里，重复打开
+      不再请求服务器；服务器有新内容时点右上角“刷新数据”。</p>
+  </section>
+  <section id="browse" class="hidden">
+    <div class="tabs" id="viewTabs"></div>
+    <div id="content"></div>
+  </section>
+</main>
+<div id="toast"></div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let state = null;
+let currentView = null;      // null = 首页, otherwise library id
+let listStart = 0, listTotal = 0, listParent = null, listSearch = null;
+let listSort = "added";
+let renderSeq = 0;           // drops out-of-order async renders
+let lastPlayAt = 0, lastPlayId = null;
+
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => t.style.display = "none", 3200);
+}
+
+async function api(path, options = {}) {
+  const res = await fetch("/local/api/" + path, {
+    method: options.method || "GET",
+    headers: {"X-Etlp-Local": "1", "Content-Type": "application/json"},
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || ("请求失败 HTTP " + res.status));
+    err.status = res.status;
+    if (res.status === 401 && !path.startsWith("login")) {
+      $("browse").classList.add("hidden");
+      $("loginPanel").classList.remove("hidden");
+    }
+    throw err;
+  }
+  return data;
+}
+
+function imgUrl(item, type = "Primary", w = 400) {
+  let tag = item.ImageTags && item.ImageTags[type];
+  if (!tag && type === "Thumb") tag = item.ThumbImageTag;
+  if (!tag && type === "Backdrop")
+    tag = item.BackdropImageTags && item.BackdropImageTags[0];
+  if (!tag) return null;
+  return "/local/img?item=" + encodeURIComponent(item.Id) +
+         "&type=" + type + "&tag=" + encodeURIComponent(tag) + "&w=" + w;
+}
+
+function subText(item) {
+  const parts = [];
+  if (item.Type === "Episode") {
+    if (item.SeriesName) parts.push(item.SeriesName);
+    if (item.ParentIndexNumber != null && item.IndexNumber != null)
+      parts.push("S" + item.ParentIndexNumber + "E" + item.IndexNumber);
+  }
+  if (item.ProductionYear) parts.push(item.ProductionYear);
+  const rating = Number(item.CommunityRating);
+  if (Number.isFinite(rating) && rating > 0)
+    parts.push("★ " + rating.toFixed(1));
+  return parts.join(" · ");
+}
+
+function cardHtml(item) {
+  const url = imgUrl(item) || imgUrl(item, "Thumb");
+  const ud = item.UserData || {};
+  let progress = "";
+  if (ud.PlaybackPositionTicks && item.RunTimeTicks) {
+    const pct = Math.min(100, ud.PlaybackPositionTicks / item.RunTimeTicks * 100);
+    progress = `<div class="progress"><div style="width:${pct}%"></div></div>`;
+  }
+  return `<div class="card" data-id="${esc(item.Id)}" data-type="${esc(item.Type)}">
+    <div class="poster">${url
+      ? `<img loading="lazy" src="${esc(url)}" alt="">`
+      : `<div class="noimg">${esc(item.Name || "")}</div>`}${progress}</div>
+    <div class="name">${esc(item.Name || "")}</div>
+    <div class="sub">${esc(subText(item))}</div></div>`;
+}
+
+function bindCards(root) {
+  root.querySelectorAll(".card").forEach(el =>
+    el.addEventListener("click", () => openItem(el.dataset.id, el.dataset.type)));
+}
+
+async function play(itemId, mediaSourceId, startTicks) {
+  const now = Date.now();
+  if (itemId === lastPlayId && now - lastPlayAt < 3000) return;
+  lastPlayId = itemId; lastPlayAt = now;
+  toast("正在启动 mpv…");
+  try {
+    await api("play", {method: "POST", body: {
+      item_id: itemId,
+      media_source_id: mediaSourceId || null,
+      start_ticks: startTicks === undefined ? null : startTicks,
+      mount_disk: $("mountDisk").checked,
+    }});
+    toast("已交给 mpv 播放");
+  } catch (e) { toast(e.message); }
+}
+
+async function openItem(id, type, forceDetail = false) {
+  if (!forceDetail && (type === "Episode" || type === "Video")) {
+    play(id); return;
+  }
+  const seq = ++renderSeq;
+  try {
+    const {item} = await api("item?id=" + encodeURIComponent(id));
+    if (seq !== renderSeq) return;
+    renderDetail(item);
+  } catch (e) { toast(e.message); }
+}
+
+function renderDetail(item) {
+  const url = imgUrl(item, "Primary", 500);
+  const sources = item.MediaSources || [];
+  const ud = item.UserData || {};
+  const resumeMin = ud.PlaybackPositionTicks
+    ? Math.floor(ud.PlaybackPositionTicks / 600000000) : 0;
+  const versionSelect = sources.length > 1
+    ? `<select id="versionSelect">${sources.map(s =>
+        `<option value="${esc(s.Id)}">${esc(s.Name || s.Path || s.Id)}</option>`
+      ).join("")}</select>` : "";
+  const playButtons = item.Type === "Series" ? "" :
+    `<button class="primary" id="playBtn">${resumeMin
+        ? "继续播放（" + resumeMin + " 分钟处）" : "播放"}</button>
+     ${resumeMin ? '<button id="playFromStartBtn">从头播放</button>' : ""}`;
+  $("content").innerHTML = `
+    <button id="backBtn">← 返回</button>
+    <div class="detail" style="margin-top:14px">
+      <div class="poster">${url ? `<img src="${esc(url)}" alt="">` : ""}</div>
+      <div class="info">
+        <h2>${esc(item.Name || "")}</h2>
+        <div class="meta">${esc(subText(item))}${
+          item.Genres && item.Genres.length
+            ? " · " + esc(item.Genres.join(" / ")) : ""}</div>
+        <div class="actions">${playButtons}${versionSelect}</div>
+        <div class="overview">${esc(item.Overview || "")}</div>
+      </div>
+    </div>
+    <div id="seriesArea"></div>`;
+  $("backBtn").addEventListener("click", () => {
+    if (listSearch) { renderSeq++; renderList().catch(e => toast(e.message)); }
+    else showView(currentView);
+  });
+  const selectedSource = () => {
+    const sel = $("versionSelect");
+    return sel ? sel.value : null;
+  };
+  if ($("playBtn")) $("playBtn").addEventListener("click",
+    () => play(item.Id, selectedSource()));
+  if ($("playFromStartBtn")) $("playFromStartBtn").addEventListener("click",
+    () => play(item.Id, selectedSource(), 0));
+  if (item.Type === "Series") renderSeasons(item.Id);
+  window.scrollTo(0, 0);
+}
+
+async function renderSeasons(seriesId) {
+  const area = $("seriesArea");
+  try {
+    const {items} = await api("seasons?id=" + encodeURIComponent(seriesId));
+    if (!items.length) { area.innerHTML = '<p class="muted">没有季信息</p>'; return; }
+    area.innerHTML = `<div class="row-title">选集</div>
+      <div class="tabs" id="seasonTabs">${items.map((s, i) =>
+        `<button data-id="${esc(s.Id)}" class="${i === 0 ? "active" : ""}">
+           ${esc(s.Name || ("第 " + (s.IndexNumber ?? i + 1) + " 季"))}</button>`
+      ).join("")}</div><div class="episodes" id="episodeList"></div>`;
+    const load = async seasonId => {
+      const {items: eps} = await api("episodes?series_id=" +
+        encodeURIComponent(seriesId) + "&season_id=" +
+        encodeURIComponent(seasonId));
+      $("episodeList").innerHTML = eps.map(ep => {
+        const url = imgUrl(ep, "Primary", 300) || imgUrl(ep, "Thumb", 300);
+        const ud = ep.UserData || {};
+        const watched = ud.Played ? " · 已看" : "";
+        const resume = ud.PlaybackPositionTicks
+          ? " · 看到 " + Math.floor(ud.PlaybackPositionTicks / 600000000) + " 分钟" : "";
+        return `<div class="episode" data-id="${esc(ep.Id)}">
+          ${url ? `<img loading="lazy" src="${esc(url)}" alt="">` : ""}
+          <div style="flex:1"><div>${esc(ep.IndexNumber != null ? ep.IndexNumber + ". " : "")}${
+            esc(ep.Name || "")}</div>
+          <div class="sub">${esc(subText(ep))}${watched}${resume}</div></div>
+          <button class="ep-detail" data-id="${esc(ep.Id)}">详情/版本</button></div>`;
+      }).join("") || '<p class="muted">这一季没有集</p>';
+      $("episodeList").querySelectorAll(".episode").forEach(el =>
+        el.addEventListener("click", () => play(el.dataset.id)));
+      $("episodeList").querySelectorAll(".ep-detail").forEach(btn =>
+        btn.addEventListener("click", e => {
+          e.stopPropagation();
+          openItem(btn.dataset.id, "Episode", true);
+        }));
+    };
+    area.querySelectorAll("#seasonTabs button").forEach(btn =>
+      btn.addEventListener("click", () => {
+        area.querySelectorAll("#seasonTabs button")
+          .forEach(b => b.classList.toggle("active", b === btn));
+        load(btn.dataset.id).catch(e => toast(e.message));
+      }));
+    await load(items[0].Id);
+  } catch (e) { toast(e.message); }
+}
+
+async function renderHome(seq) {
+  $("content").innerHTML = '<p class="muted">加载中…</p>';
+  const [resume, latest] = await Promise.all([
+    api("resume?limit=24").catch(() => ({items: []})),
+    api("latest?limit=24").catch(() => ({items: []})),
+  ]);
+  let html = "";
+  if (resume.items.length)
+    html += `<div class="row-title">继续观看</div><div class="grid">${
+      resume.items.map(cardHtml).join("")}</div>`;
+  if (latest.items.length)
+    html += `<div class="row-title">最新添加</div><div class="grid">${
+      latest.items.map(cardHtml).join("")}</div>`;
+  if (seq !== undefined && seq !== renderSeq) return;
+  $("content").innerHTML = html || '<p class="muted">暂无内容</p>';
+  bindCards($("content"));
+}
+
+async function renderList(append = false) {
+  const seq = renderSeq;
+  if (!append) { listStart = 0; $("content").innerHTML = `
+    <div class="actions"><label class="muted">排序</label>
+      <select id="sortSelect">
+        <option value="added">最近添加</option>
+        <option value="name">名称</option>
+        <option value="year">年份</option>
+        <option value="rating">评分</option>
+        <option value="played">最近观看</option>
+      </select></div>
+    <div class="grid" id="listGrid"></div>
+    <div class="actions"><button id="moreBtn" class="hidden">加载更多</button></div>`;
+    $("sortSelect").value = listSort;
+    $("sortSelect").addEventListener("change", e => {
+      listSort = e.target.value;
+      renderList().catch(err => toast(err.message));
+    });
+  }
+  const sort = listSort;
+  const params = new URLSearchParams({start: listStart, limit: 60, sort});
+  if (listParent) params.set("parent_id", listParent);
+  if (listSearch) params.set("search", listSearch);
+  const data = await api("items?" + params.toString());
+  if (seq !== renderSeq) return;
+  listTotal = data.total ?? (listStart + data.items.length);
+  const grid = $("listGrid");
+  const before = grid.children.length;
+  grid.insertAdjacentHTML("beforeend", data.items.map(cardHtml).join(""));
+  bindCards(grid);
+  listStart += data.items.length;
+  const more = $("moreBtn");
+  more.classList.toggle("hidden", listStart >= listTotal || !data.items.length);
+  more.onclick = () => renderList(true).catch(e => toast(e.message));
+  if (!append && !data.items.length)
+    grid.innerHTML = '<p class="muted">没有找到内容</p>';
+}
+
+async function showView(viewId) {
+  const seq = ++renderSeq;
+  currentView = viewId;
+  listParent = viewId; listSearch = null;
+  document.querySelectorAll("#viewTabs button").forEach(b =>
+    b.classList.toggle("active", (b.dataset.id || null) === viewId));
+  try {
+    if (viewId === null) await renderHome(seq);
+    else await renderList();
+  } catch (e) { toast(e.message); }
+}
+
+async function refreshTabs() {
+  const {items} = await api("views");
+  $("viewTabs").innerHTML =
+    `<button data-id="" class="active">首页</button>` + items.map(v =>
+      `<button data-id="${esc(v.Id)}">${esc(v.Name || "")}</button>`).join("");
+  $("viewTabs").querySelectorAll("button").forEach(btn =>
+    btn.addEventListener("click", () => showView(btn.dataset.id || null)));
+}
+
+function renderState() {
+  const loggedIn = state && state.logged_in;
+  $("loginPanel").classList.toggle("hidden", !!loggedIn);
+  if (loggedIn) $("cancelAddBtn").classList.add("hidden");
+  $("browse").classList.toggle("hidden", !loggedIn);
+  for (const id of ["serverSelect", "addServerBtn", "removeServerBtn",
+                    "refreshBtn", "clearCacheBtn", "cacheInfo",
+                    "mountDiskLabel", "searchInput", "searchBtn"])
+    $(id).classList.toggle("hidden", !loggedIn);
+  if (state.cache) {
+    const mb = (state.cache.bytes / 1048576).toFixed(1);
+    $("cacheInfo").textContent = `缓存 ${state.cache.files} 个文件 · ${mb} MB`;
+  }
+  const sel = $("serverSelect");
+  sel.innerHTML = (state.servers || []).map(s =>
+    `<option value="${esc(s.server)}" ${s.server === state.server ? "selected" : ""}>
+       ${esc(s.server_name || s.server)}（${esc(s.username)}）</option>`).join("");
+  const saved = $("savedServers");
+  if (state.servers && state.servers.length) {
+    saved.classList.remove("hidden");
+    saved.innerHTML = '<div class="muted">已保存的服务器</div>' +
+      state.servers.map(s => `<div><span>${esc(s.server_name || s.server)}
+        （${esc(s.username)}）</span>
+        <button data-server="${esc(s.server)}">切换</button></div>`).join("");
+    saved.querySelectorAll("button").forEach(btn =>
+      btn.addEventListener("click", () => switchServer(btn.dataset.server)));
+  } else saved.classList.add("hidden");
+}
+
+async function switchServer(server) {
+  try {
+    state = await api("switch", {method: "POST", body: {server}});
+    renderState();
+    await refreshTabs();
+    await showView(null);
+  } catch (e) { toast(e.message); }
+}
+
+async function init() {
+  try {
+    state = await api("state");
+    renderState();
+    if (state.logged_in) { await refreshTabs(); await showView(null); }
+  } catch (e) { toast(e.message); }
+}
+
+for (const id of ["loginServer", "loginUser", "loginPass"])
+  $(id).addEventListener("keydown", e => {
+    if (e.key === "Enter") $("loginBtn").click();
+  });
+$("loginServer").addEventListener("input", e => {
+  const v = e.target.value.trim().toLowerCase();
+  const isHttp = v.startsWith("http://") &&
+    !v.startsWith("http://127.0.0.1") && !v.startsWith("http://localhost");
+  $("httpWarn").classList.toggle("hidden", !isHttp);
+});
+$("cancelAddBtn").addEventListener("click", async () => {
+  renderState();
+  await showView(currentView);
+});
+$("loginBtn").addEventListener("click", async () => {
+  try {
+    state = await api("login", {method: "POST", body: {
+      server: $("loginServer").value,
+      username: $("loginUser").value,
+      password: $("loginPass").value,
+    }});
+    $("loginPass").value = "";
+    renderState();
+    await refreshTabs();
+    await showView(null);
+    toast("登录成功");
+  } catch (e) { toast(e.message); }
+});
+$("serverSelect").addEventListener("change",
+  e => switchServer(e.target.value));
+$("addServerBtn").addEventListener("click", () => {
+  $("browse").classList.add("hidden");
+  $("loginPanel").classList.remove("hidden");
+  $("cancelAddBtn").classList.remove("hidden");
+});
+$("removeServerBtn").addEventListener("click", async () => {
+  if (!confirm("删除当前服务器的保存登录信息？")) return;
+  try {
+    state = await api("logout", {method: "POST", body: {server: state.server}});
+    renderState();
+    if (state.logged_in) { await refreshTabs(); await showView(null); }
+  } catch (e) { toast(e.message); }
+});
+async function doSearch() {
+  const term = $("searchInput").value.trim();
+  if (!term) { showView(currentView); return; }
+  listParent = null; listSearch = term;
+  renderSeq++;
+  try { await renderList(); } catch (e) { toast(e.message); }
+}
+$("mountDisk").checked =
+  localStorage.getItem("etlpLocalMountDisk") === "true";
+$("mountDisk").addEventListener("change", e =>
+  localStorage.setItem("etlpLocalMountDisk", e.target.checked));
+async function clearCache(scope, label) {
+  try {
+    const result = await api("cache_clear",
+      {method: "POST", body: {scope}});
+    toast(`${label}完成，清掉 ${result.removed} 个缓存文件`);
+    state = await api("state");
+    renderState();
+    await refreshTabs();
+    await showView(currentView);
+  } catch (e) { toast(e.message); }
+}
+$("refreshBtn").addEventListener("click", () => clearCache("api", "刷新"));
+$("clearCacheBtn").addEventListener("click", () => {
+  if (confirm("清掉当前服务器的全部缓存（包括图片）？"))
+    clearCache("all", "清除缓存");
+});
+$("searchBtn").addEventListener("click", doSearch);
+$("searchInput").addEventListener("keydown",
+  e => { if (e.key === "Enter") doSearch(); });
+init();
+</script>
+</body>
+</html>
+'''

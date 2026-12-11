@@ -23,7 +23,9 @@ if "%PYTHON_VERSION:~0,6%" == "Python" (
     echo 4: path translate helper
     echo 5: copy script path to clipboard
     echo 6: update to latest version
-    choice /N /C:123456 /M "press a number"%1
+    echo 7: open local selection page (run 1 or 2 first)
+    choice /N /C:1234567 /M "press a number"%1
+    IF ERRORLEVEL ==7 GOTO SEVEN
     IF ERRORLEVEL ==6 GOTO SIX
     IF ERRORLEVEL ==5 GOTO FIVE
     IF ERRORLEVEL ==4 GOTO FOUR
@@ -35,6 +37,12 @@ if "%PYTHON_VERSION:~0,6%" == "Python" (
     echo ERROR: python not found, reinstall it and add to path!
     GOTO END
 )
+
+
+:SEVEN
+echo you have pressed seven
+%pythonPath% -c "import configparser,webbrowser; c=configparser.ConfigParser(); c.read(r'%~dp0embyToLocalPlayer_config.ini',encoding='utf-8'); webbrowser.open('http://127.0.0.1:%%d/local' %% c.getint('dev','listen_port',fallback=58000))"
+GOTO END
 
 
 :SIX

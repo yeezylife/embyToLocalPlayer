@@ -1,0 +1,622 @@
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from utils import local_browser as lb  # noqa: E402
+from utils import players as players_module  # noqa: E402
+
+
+def http_error(code):
+    return urllib.error.HTTPError('http://x', code, 'err', {}, io.BytesIO(b''))
+
+
+class FakeResponse:
+    def __init__(self, payload=b'\xff\xd8img', content_type='image/jpeg'):
+        self._payload = payload
+        self.headers = {'Content-Type': content_type}
+
+    def read(self, size=-1):
+        return self._payload if size < 0 else self._payload[:size]
+
+    def close(self):
+        pass
+
+
+class FakeTransport:
+    """Records every call; routes by URL substring."""
+
+    def __init__(self):
+        self.calls = []
+        self.token = 'token-1'
+        self.expired_tokens = set()
+        self.password = 'secret-pw'
+        self.image_payload = b'\xff\xd8poster'
+
+    def __call__(self, url, params=None, _json=None, headers=None,
+                 get_json=False, res_only=False, timeout=15, retry=2):
+        self.calls.append({'url': url, 'params': params, 'json': _json,
+                           'headers': headers or {}})
+        if 'System/Info/Public' in url:
+            return {'Id': 'srv1', 'ServerName': 'MyEmby', 'Version': '4.8'}
+        if 'AuthenticateByName' in url:
+            if (_json or {}).get('Pw') != self.password:
+                raise http_error(401)
+            return {'AccessToken': self.token,
+                    'User': {'Id': 'user1', 'Name': 'Alice'}}
+        token = (headers or {}).get('X-Emby-Token')
+        if token in self.expired_tokens:
+            raise http_error(401)
+        if '/Images/' in url:
+            return FakeResponse(self.image_payload)
+        if 'PlaybackInfo' in url:
+            return {'MediaSources': [{'Id': 'ms1', 'Path': '/m/ep1.mkv'}],
+                    'PlaySessionId': 'ps1'}
+        if '/Episodes' in url:
+            return {'Items': [{'Id': 'ep1'}, {'Id': 'ep2'}]}
+        if '/Views' in url:
+            return {'Items': [{'Id': 'lib1', 'Name': 'Movies'}]}
+        if '/Items/' in url:
+            return {'Id': 'ep1', 'SeriesId': 'show1', 'SeasonId': 'season1',
+                    'UserData': {'PlaybackPositionTicks': 600000000}}
+        return {'Items': []}
+
+    def urls(self, needle):
+        return [c for c in self.calls if needle in c['url']]
+
+
+class LocalBrowserTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = lb.SessionStore(
+            path=os.path.join(self.tmp.name, 'session.json'))
+        self.transport = FakeTransport()
+        self.client = lb.EmbyClient(
+            self.store, transport=self.transport,
+            cache_root=os.path.join(self.tmp.name, 'cache'),
+            image_cache_days=30, api_cache_days=180)
+
+    def login(self, server='https://emby.example.com:8096'):
+        return self.client.login(server, 'alice', 'secret-pw')
+
+
+class NormalizeUrlTest(unittest.TestCase):
+    def test_variants(self):
+        cases = {
+            'emby.example.com': 'https://emby.example.com',
+            'emby.example.com:8096': 'http://emby.example.com:8096',
+            '192.168.1.10:8096': 'http://192.168.1.10:8096',
+            'https://h.example.com/web/index.html#!/home':
+                'https://h.example.com',
+            'https://h.example.com/emby/': 'https://h.example.com',
+            'https://h.example.com/base/emby': 'https://h.example.com/base',
+            'http://localhost:8096': 'http://localhost:8096',
+        }
+        for text, expected in cases.items():
+            self.assertEqual(lb.normalize_server_url(text), expected, text)
+
+    def test_rejects_credentials_and_spaces(self):
+        for text in ('https://user:pw@h.example.com', 'h example.com', '',
+                     'ftp://h.example.com'):
+            with self.assertRaises(ValueError, msg=text):
+                lb.normalize_server_url(text)
+
+
+class LoginTest(LocalBrowserTestBase):
+    def test_login_persists_password_and_token_but_never_exposes_them(self):
+        state = self.login()
+        entry = self.store.entry('https://emby.example.com:8096')
+        self.assertEqual(entry['password'], 'secret-pw')
+        self.assertEqual(entry['token'], 'token-1')
+        blob = json.dumps(state)
+        self.assertNotIn('secret-pw', blob)
+        self.assertNotIn('token-1', blob)
+        self.assertTrue(state['logged_in'])
+        self.assertEqual(state['username'], 'Alice')
+
+    def test_own_identity_headers(self):
+        self.login()
+        self.client.views()
+        headers = self.transport.urls('/Views')[0]['headers']
+        self.assertTrue(headers['User-Agent'].startswith('embyToLocalPlayer/'))
+        self.assertIn('Client="embyToLocalPlayer"',
+                      headers['X-Emby-Authorization'])
+        self.assertIn(f'DeviceId="{self.store.device_id}"',
+                      headers['X-Emby-Authorization'])
+
+    def test_multi_server_switch_and_remove(self):
+        self.login()
+        self.login('https://other.example.com')
+        state = self.store.public_state()
+        self.assertEqual(len(state['servers']), 2)
+        self.assertEqual(state['server'], 'https://other.example.com')
+        self.client.store.switch('https://emby.example.com:8096')
+        self.assertEqual(self.store.public_state()['server'],
+                         'https://emby.example.com:8096')
+        self.store.remove('https://emby.example.com:8096')
+        self.assertEqual(self.store.public_state()['server'],
+                         'https://other.example.com')
+        with self.assertRaises(lb.LocalBrowserError):
+            self.store.switch('https://missing.example.com')
+
+    def test_expired_token_relogs_in_with_saved_password(self):
+        self.login()
+        self.transport.expired_tokens = {'token-1'}
+        self.transport.token = 'token-2'
+        result = self.client.views()
+        self.assertEqual(result['items'][0]['Name'], 'Movies')
+        auth_calls = self.transport.urls('AuthenticateByName')
+        self.assertEqual(len(auth_calls), 2)  # initial + re-login
+        self.assertEqual(auth_calls[-1]['json'],
+                         {'Username': 'alice', 'Pw': 'secret-pw'})
+        entry = self.store.entry('https://emby.example.com:8096')
+        self.assertEqual(entry['token'], 'token-2')
+        self.assertEqual(entry['password'], 'secret-pw')
+        self.assertEqual(entry['server_name'], 'MyEmby')
+
+    def test_changed_password_surfaces_login_error(self):
+        self.login()
+        self.transport.expired_tokens = {'token-1'}
+        self.transport.password = 'new-pw'
+        with self.assertRaises(lb.LocalBrowserError) as ctx:
+            self.client.views()
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertIn('用户名或密码不对', str(ctx.exception))
+
+
+class ImageCacheTest(LocalBrowserTestBase):
+    def test_second_fetch_served_from_disk(self):
+        self.login()
+        first, ctype = self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.assertEqual((first, ctype), (b'\xff\xd8poster', 'image/jpeg'))
+        self.transport.image_payload = b'changed'
+        second, _ = self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.assertEqual(second, b'\xff\xd8poster')
+        self.assertEqual(len(self.transport.urls('/Images/')), 1)
+
+    def test_expired_cache_refetched(self):
+        self.login()
+        self.client.image('ep1', 'Primary', 'tag1', 400)
+        for name in os.listdir(self.client.cache_dir):
+            path = os.path.join(self.client.cache_dir, name)
+            old = time.time() - 31 * 86400
+            os.utime(path, (old, old))
+        self.transport.image_payload = b'\xff\xd8new'
+        payload, _ = self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.assertEqual(payload, b'\xff\xd8new')
+        self.assertEqual(len(self.transport.urls('/Images/')), 2)
+
+    def test_cache_disabled_at_zero_days(self):
+        self.login()
+        self.client.image_cache_days = 0
+        self.client.cache_days = 0
+        self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.assertEqual(len(self.transport.urls('/Images/')), 2)
+
+    def test_cache_key_separates_servers(self):
+        self.login()
+        self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.login('https://other.example.com')
+        self.transport.image_payload = b'\xff\xd8other'
+        payload, _ = self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.assertEqual(payload, b'\xff\xd8other')
+
+
+class PlayPayloadTest(LocalBrowserTestBase):
+    def test_payload_uses_own_device_and_user_agent(self):
+        self.login()
+        payload = self.client.build_play_payload('ep1')
+        self.assertIn(f"X-Emby-Device-Id={self.store.device_id}",
+                      payload['playbackUrl'])
+        self.assertIn('X-Emby-Token=token-1', payload['playbackUrl'])
+        self.assertTrue(payload['extraData']['userAgent']
+                        .startswith('embyToLocalPlayer/'))
+        self.assertEqual(len(payload['extraData']['episodesInfo']), 2)
+        # Resume position from the item is carried through.
+        self.assertIn('StartTimeTicks=600000000', payload['playbackUrl'])
+
+
+class LocalRequestGuardTest(unittest.TestCase):
+    def test_loopback_ok(self):
+        self.assertTrue(lb.is_local_request('127.0.0.1', '127.0.0.1:58000'))
+        self.assertTrue(lb.is_local_request(
+            '::1', '[::1]:58000', 'http://127.0.0.1:58000',
+            'http://localhost:58000/local', 'same-origin'))
+
+    def test_rejects_remote_and_rebinding_and_cross_site(self):
+        self.assertFalse(lb.is_local_request('192.168.1.5', '127.0.0.1:58000'))
+        self.assertFalse(lb.is_local_request('127.0.0.1', 'evil.example.com'))
+        self.assertFalse(lb.is_local_request(
+            '127.0.0.1', '127.0.0.1:58000', 'https://evil.example.com'))
+        self.assertFalse(lb.is_local_request(
+            '127.0.0.1', '127.0.0.1:58000', None,
+            'https://evil.example.com/page'))
+        self.assertFalse(lb.is_local_request(
+            '127.0.0.1', '127.0.0.1:58000', None, None, 'cross-site'))
+
+
+class FakeHandler:
+    def __init__(self, path, headers=None, body=b'',
+                 client_ip='127.0.0.1'):
+        self.path = path
+        self.headers = {'Host': '127.0.0.1:58000'}
+        self.headers.update(headers or {})
+        self.client_address = (client_ip, 12345)
+        self.rfile = io.BytesIO(body)
+        self.wfile = io.BytesIO()
+        self.status = None
+        self.sent_headers = {}
+
+    def send_response(self, status):
+        self.status = status
+
+    def send_header(self, name, value):
+        self.sent_headers[name] = value
+
+    def end_headers(self):
+        pass
+
+
+class HandleRequestTest(LocalBrowserTestBase):
+    def handle(self, handler, method='GET'):
+        played = []
+        handled = lb.handle_local_request(
+            handler, method, played.append, client=self.client)
+        return handled, played
+
+    def test_page_served(self):
+        handler = FakeHandler('/local')
+        handled, _ = self.handle(handler)
+        self.assertTrue(handled)
+        self.assertEqual(handler.status, 200)
+        self.assertIn('本地选片', handler.wfile.getvalue().decode())
+
+    def test_api_requires_custom_header(self):
+        handler = FakeHandler('/local/api/state')
+        self.handle(handler)
+        self.assertEqual(handler.status, 403)
+
+    def test_state_and_play(self):
+        self.login()
+        handler = FakeHandler('/local/api/state',
+                              {'X-Etlp-Local': '1'})
+        self.handle(handler)
+        self.assertEqual(handler.status, 200)
+        body = json.dumps({'item_id': 'ep1'}).encode()
+        handler = FakeHandler('/local/api/play',
+                              {'X-Etlp-Local': '1',
+                               'Content-Length': str(len(body))}, body)
+        handled, played = self.handle(handler, 'POST')
+        self.assertTrue(handled)
+        self.assertEqual(handler.status, 200)
+        self.assertEqual(len(played), 1)
+        self.assertIn('playbackData', played[0])
+
+    def test_cross_site_origin_blocked(self):
+        handler = FakeHandler('/local/api/state',
+                              {'X-Etlp-Local': '1',
+                               'Origin': 'https://evil.example.com'})
+        self.handle(handler)
+        self.assertEqual(handler.status, 403)
+
+    def test_other_paths_not_ours(self):
+        handler = FakeHandler('/embyToLocalPlayer')
+        handled, _ = self.handle(handler, 'POST')
+        self.assertFalse(handled)
+
+
+class MpvUserAgentTest(unittest.TestCase):
+    def test_mpv_launched_with_own_user_agent(self):
+        captured = {}
+
+        def fake_popen(cmd, env=None):
+            captured['cmd'] = cmd
+            return mock.Mock(pid=123)
+
+        fake_mpv = mock.Mock()
+        fake_mpv.on_event = lambda _name: (lambda func: func)
+        with mock.patch.object(players_module.subprocess, 'Popen',
+                               fake_popen), \
+                mock.patch.object(players_module, 'activate_window_by_pid'), \
+                mock.patch.object(players_module, 'init_player_instance',
+                                  lambda *a, **k: fake_mpv), \
+                mock.patch.object(players_module.configs.raw, 'get',
+                                  return_value=''), \
+                mock.patch.object(players_module.configs, 'fullscreen',
+                                  False), \
+                mock.patch.object(players_module.configs, 'disable_audio',
+                                  False):
+            players_module.mpv_player_start(
+                ['mpv', 'http://host/ep1'], start_sec=0, sub_file=None,
+                media_title='Ep1',
+                data={'intro_start': None, 'intro_end': None,
+                      'main_ep_info': None})
+        ua = [a for a in captured['cmd'] if a.startswith('--user-agent=')]
+        self.assertEqual(len(ua), 1)
+        self.assertTrue(ua[0].startswith('--user-agent=embyToLocalPlayer/'))
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+class ApiCacheTest(LocalBrowserTestBase):
+    def test_browsing_cached_long_term(self):
+        self.login()
+        self.client.views()
+        self.client.views()
+        self.client.items(parent_id='lib1')
+        self.client.items(parent_id='lib1')
+        self.client.item('ep1')
+        self.client.item('ep1')
+        self.assertEqual(len(self.transport.urls('/Views')), 1)
+        self.assertEqual(len(self.transport.urls('/Items?')), 0)
+        item_calls = [c for c in self.transport.calls
+                      if c['url'].endswith('/Items')]
+        self.assertEqual(len(item_calls), 1)
+        detail_calls = [c for c in self.transport.calls
+                        if c['url'].endswith('/Items/ep1')]
+        self.assertEqual(len(detail_calls), 1)
+        # Cache lives under cache/api and cache/images.
+        self.assertTrue(os.listdir(self.client.api_cache_dir))
+
+    def test_expired_api_cache_refetched_and_stale_served_offline(self):
+        self.login()
+        self.client.views()
+        for name in os.listdir(self.client.api_cache_dir):
+            path = os.path.join(self.client.api_cache_dir, name)
+            record = json.load(open(path))
+            record['fetched_at'] -= 181 * 86400
+            json.dump(record, open(path, 'w'))
+        self.client.views()
+        self.assertEqual(len(self.transport.urls('/Views')), 2)
+        # Expire again, then make the server unreachable: stale wins.
+        for name in os.listdir(self.client.api_cache_dir):
+            path = os.path.join(self.client.api_cache_dir, name)
+            record = json.load(open(path))
+            record['fetched_at'] -= 181 * 86400
+            json.dump(record, open(path, 'w'))
+
+        def boom(*a, **k):
+            raise ConnectionError('down')
+        self.client.transport = boom
+        result = self.client.views()
+        self.assertEqual(result['items'][0]['Name'], 'Movies')
+
+    def test_play_invalidates_resume_but_not_metadata(self):
+        self.login()
+        self.client.resume()
+        self.client.views()
+        self.client.invalidate_after_play()
+        self.client.resume()
+        self.client.views()
+        self.assertEqual(len(self.transport.urls('/Items/Resume')), 2)
+        self.assertEqual(len(self.transport.urls('/Views')), 1)
+
+    def test_clear_cache_scopes_and_stats(self):
+        self.login()
+        self.client.views()
+        self.client.image('ep1', 'Primary', 'tag1', 400)
+        stats = self.client.cache_stats()
+        self.assertEqual(stats['files'], 2)
+        self.assertGreater(stats['bytes'], 0)
+        removed = self.client.clear_cache('api')['removed']
+        self.assertEqual(removed, 1)
+        self.assertEqual(self.client.cache_stats()['files'], 1)
+        removed = self.client.clear_cache('all')['removed']
+        self.assertEqual(removed, 1)
+        self.assertEqual(self.client.cache_stats()['files'], 0)
+
+    def test_api_cache_disabled_at_zero_days(self):
+        self.login()
+        self.client.api_cache_days = 0
+        self.client.views()
+        self.client.views()
+        self.assertEqual(len(self.transport.urls('/Views')), 2)
+
+    def test_default_ttls(self):
+        self.assertEqual(lb.DEFAULT_IMAGE_CACHE_DAYS, 30)
+        self.assertEqual(lb.DEFAULT_API_CACHE_DAYS, 180)
+
+
+class ReviewFixTest(LocalBrowserTestBase):
+    def test_8920_bare_host_is_https(self):
+        self.assertEqual(lb.normalize_server_url('emby.example.com:8920'),
+                         'https://emby.example.com:8920')
+        self.assertEqual(lb.normalize_server_url('emby.example.com:8096'),
+                         'http://emby.example.com:8096')
+
+    def test_lone_surrogate_in_server_data(self):
+        self.login()
+        self.transport.calls.clear()
+        original = self.transport.__call__
+
+        def surrogated(url, **kwargs):
+            if '/Views' in url:
+                return {'Items': [{'Id': '1', 'Name': 'bad\ud800name'}]}
+            return original(url, **kwargs)
+        self.client.transport = surrogated
+        result = self.client.views()  # cache write must not crash
+        self.assertIn('bad', result['items'][0]['Name'])
+        handler = FakeHandler('/local/api/views', {'X-Etlp-Local': '1'})
+        lb.handle_local_request(handler, 'GET', lambda p: None,
+                                client=self.client)
+        self.assertEqual(handler.status, 200)  # _send_json must not crash
+
+    def test_missing_token_relogs_in_with_saved_password(self):
+        self.login()
+        entry = self.store.entry('https://emby.example.com:8096')
+        entry.pop('token')
+        self.store.put('https://emby.example.com:8096', entry)
+        self.assertTrue(self.store.public_state()['logged_in'])
+        result = self.client.views()
+        self.assertEqual(result['items'][0]['Name'], 'Movies')
+        self.assertEqual(
+            self.store.entry('https://emby.example.com:8096')['token'],
+            'token-1')
+
+    def test_relogin_network_failure_does_not_cool_down(self):
+        self.login()
+        self.transport.expired_tokens = {'token-1'}
+        self.transport.token = 'token-2'
+        original = self.transport.__call__
+        state = {'down': True}
+
+        def flaky(url, **kwargs):
+            if 'AuthenticateByName' in url and state['down']:
+                raise ConnectionError('down')
+            return original(url, **kwargs)
+        self.client.transport = flaky
+        self.client.api_cache_days = 0
+        with self.assertRaises(lb.LocalBrowserError):
+            self.client.views()
+        state['down'] = False
+        # Immediate retry works: no cooldown from the network failure.
+        self.assertEqual(self.client.views()['items'][0]['Name'], 'Movies')
+
+    def test_corrupt_session_entry_degrades(self):
+        path = os.path.join(self.tmp.name, 'corrupt.json')
+        with open(path, 'w') as f:
+            json.dump({'device_id': 'a' * 32, 'active': 'https://x',
+                       'servers': {'https://x': 'oops',
+                                   'https://y': {'token': 't'}}}, f)
+        store = lb.SessionStore(path=path)
+        # Corrupt entry dropped; active falls to the intact server.
+        self.assertEqual(store.active(), ('https://y', {'token': 't'}))
+        self.assertEqual(len(store.public_state()['servers']), 1)
+
+    def test_future_dated_cache_not_served_as_fresh(self):
+        self.login()
+        self.client.views()
+        for name in os.listdir(self.client.api_cache_dir):
+            path = os.path.join(self.client.api_cache_dir, name)
+            with open(path) as f:
+                record = json.load(f)
+            record['fetched_at'] += 365 * 86400
+            with open(path, 'w') as f:
+                json.dump(record, f)
+        self.client.views()
+        self.assertEqual(len(self.transport.urls('/Views')), 2)
+
+    def test_cache_filenames_carry_version(self):
+        self.login()
+        self.client.views()
+        self.client.image('ep1', 'Primary', 'tag1', 400)
+        api_names = os.listdir(self.client.api_cache_dir)
+        img_names = os.listdir(self.client.image_cache_dir)
+        self.assertTrue(all(f'_v{lb._CACHE_VERSION}_' in n
+                            for n in api_names + img_names))
+
+    def test_svg_rejected(self):
+        self.login()
+
+        class SvgResponse(FakeResponse):
+            def __init__(self):
+                super().__init__(b'<svg onload=alert(1)>', 'image/svg+xml')
+        original = self.transport.__call__
+
+        def svg(url, **kwargs):
+            if '/Images/' in url:
+                return SvgResponse()
+            return original(url, **kwargs)
+        self.client.transport = svg
+        with self.assertRaises(lb.LocalBrowserError):
+            self.client.image('ep1', 'Primary', 'tag1', 400)
+
+    def test_logout_clears_that_servers_cache(self):
+        self.login()
+        self.client.views()
+        self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.assertEqual(self.client.cache_stats()['files'], 2)
+        body = json.dumps(
+            {'server': 'https://emby.example.com:8096'}).encode()
+        handler = FakeHandler('/local/api/logout',
+                              {'X-Etlp-Local': '1',
+                               'Content-Length': str(len(body))}, body)
+        lb.handle_local_request(handler, 'POST', lambda p: None,
+                                client=self.client)
+        self.assertEqual(handler.status, 200)
+        remaining = sum(len(files) for _, _, files in
+                        os.walk(self.client.cache_root))
+        self.assertEqual(remaining, 0)
+        # State after logout still carries cache stats.
+        self.assertIn('cache', json.loads(handler.wfile.getvalue()))
+
+    def test_switch_state_carries_cache_stats(self):
+        self.login()
+        self.login('https://other.example.com')
+        body = json.dumps(
+            {'server': 'https://emby.example.com:8096'}).encode()
+        handler = FakeHandler('/local/api/switch',
+                              {'X-Etlp-Local': '1',
+                               'Content-Length': str(len(body))}, body)
+        lb.handle_local_request(handler, 'POST', lambda p: None,
+                                client=self.client)
+        self.assertIn('cache', json.loads(handler.wfile.getvalue()))
+
+    def test_image_width_buckets_share_one_fetch(self):
+        self.login()
+        self.client.image('ep1', 'Primary', 'tag1', 300)
+        self.client.image('ep1', 'Primary', 'tag1', 500)
+        self.assertEqual(len(self.transport.urls('/Images/')), 1)
+
+    def test_cache_size_cap_prunes_oldest(self):
+        self.login()
+        for i in range(5):
+            self.client.image(f'ep{i}', 'Primary', 'tag1', 400)
+        # Each fake poster is 8 bytes; cap at a fraction of 1 MB via
+        # direct byte cap override through config property stub.
+        with mock.patch.object(
+                lb.EmbyClient, 'cache_max_bytes',
+                new_callable=mock.PropertyMock, return_value=20):
+            self.client._prune_cache()
+        self.assertLessEqual(self.client.cache_stats()['bytes'], 20)
+
+    def test_session_file_permissions(self):
+        if os.name != 'posix':
+            self.skipTest('posix only')
+        self.login()
+        mode = os.stat(self.store.path).st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+
+class HttpServerReviewFixTest(unittest.TestCase):
+    def _handler(self, path):
+        from utils.http_server import UserScriptRequestHandler
+        handler = UserScriptRequestHandler.__new__(
+            UserScriptRequestHandler)
+        handler.path = path
+        handler.headers = {'Origin': 'https://evil.example.com',
+                           'Access-Control-Request-Headers': 'x-etlp-local'}
+        handler.sent = {}
+        handler.send_response = lambda status: handler.sent.update(
+            status=status)
+        handler.send_header = lambda k, v: handler.sent.update({k: v})
+        handler.end_headers = lambda: None
+        return handler
+
+    def test_options_no_cors_for_local(self):
+        handler = self._handler('/local/api/play')
+        handler.do_OPTIONS()
+        self.assertNotIn('Access-Control-Allow-Origin', handler.sent)
+
+    def test_options_cors_kept_for_userscript(self):
+        handler = self._handler('/embyToLocalPlayer')
+        handler.do_OPTIONS()
+        self.assertEqual(handler.sent['Access-Control-Allow-Origin'], '*')
+
+    def test_local_play_reports_player_running(self):
+        from utils import http_server
+        with mock.patch.object(http_server, 'player_is_running', True):
+            with self.assertRaises(lb.LocalBrowserError) as ctx:
+                http_server._local_play({})
+        self.assertEqual(ctx.exception.status, 409)

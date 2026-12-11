@@ -51,6 +51,18 @@ def run_server():
     logger.info(f'trying listen at {port} ...')
     httpd = ThreadingHTTPServer(server_address, UserScriptRequestHandler)
     logger.info('serving at http://%s:%d' % server_address)
+    if ip not in ('127.0.0.1', 'localhost', '::1'):
+        # listen_on_localhost=false binds the LAN address only; the
+        # local selection page is loopback-only by design, so serve
+        # loopback as well or it could never be reached.
+        try:
+            loopback = ThreadingHTTPServer(('127.0.0.1', int(port)),
+                                           UserScriptRequestHandler)
+            threading.Thread(target=loopback.serve_forever,
+                             daemon=True).start()
+        except OSError as e:
+            logger.error(f'loopback listen failed: {e}')
+    logger.info(f'local selection page: http://127.0.0.1:{port}/local')
     httpd.serve_forever()
 
 
@@ -77,11 +89,22 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.send_response(204)
-        self._send_cors_headers()
+        if not self.path.startswith('/local'):
+            # The local selection page must never be CORS-approved:
+            # other sites the user visits get no preflight pass.
+            self._send_cors_headers()
         self.send_header('Content-Length', '0')
         self.end_headers()
 
+    def _handle_local(self, method):
+        if not self.path.startswith('/local'):
+            return False
+        from utils.local_browser import handle_local_request
+        return handle_local_request(self, method, _local_play)
+
     def do_POST(self):
+        if self._handle_local('POST'):
+            return
         length = int(self.headers.get('content-length'))
         data = json.loads(self.rfile.read(length))
         configs.update()
@@ -157,6 +180,8 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
             self._post_resopne({'msg': f'{self.path} not allow'})
 
     def do_GET(self):
+        if self._handle_local('GET'):
+            return
         if self.path in ['/', '/favicon.ico']:
             self.send_response(200)
             self.end_headers()
@@ -292,6 +317,19 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
             end = int(end) if end else file_size - 1
             return start, end
         return 0, file_size - 1
+
+
+def _local_play(payload):
+    """Local selection page click: same pipeline as the userscript,
+    but straight to the player (no download-confirm GUI)."""
+    if player_is_running:
+        from utils.local_browser import LocalBrowserError
+        raise LocalBrowserError('播放器正在运行，先关闭当前播放再点播', 409)
+    configs.update()
+    data = parse_received_data_emby(payload)
+    logger.info(f"local page play: server={data['server']}/"
+                f"{data.get('server_version')} {data['mount_disk_mode']=}")
+    threading.Thread(target=start_play, args=(data,), daemon=True).start()
 
 
 def start_play(data):
