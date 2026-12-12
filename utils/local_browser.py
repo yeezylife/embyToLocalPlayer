@@ -1965,6 +1965,7 @@ let listStart = 0, listTotal = 0, listParent = null, listSearch = null;
 let listSort = "added";
 let renderSeq = 0;           // drops out-of-order async renders
 let currentDetailId = null;
+let currentPage = "home";  // home|list|detail|favorites|aggregate|panel
 function pushHistory(navState) {
   // Tag with the current server: after switching/removing/editing a
   // server, Back must not replay another server's item ids.
@@ -2197,14 +2198,13 @@ function hideUnfavoritedCard(card) {
   }
 }
 function showBrowse() {
-  for (const id of ["loginPanel", "editPanel", "sortPanel",
-                    "aggregatePanel"])
-    $(id).classList.add("hidden");
+  hidePanels();
   $("browse").classList.remove("hidden");
   currentDetailId = null;
 }
 async function renderFavorites() {
   showBrowse();
+  currentPage = "favorites";
   const seq = ++renderSeq;
   $("content").innerHTML =
     `<div class="row-title">我的收藏</div><p class="muted">正在加载…</p>`;
@@ -2222,6 +2222,7 @@ async function renderFavorites() {
 }
 async function renderAggregateFavorites() {
   showBrowse();
+  currentPage = "aggregate-favorites";
   const seq = ++renderSeq;
   $("content").innerHTML =
     `<div class="row-title">聚合收藏</div><p class="muted">正在加载…</p>`;
@@ -2350,6 +2351,7 @@ function renderDetail(item, defaults = {}) {
     </div>
     <div id="seriesArea"></div>`;
   currentDetailId = item.Id;
+  currentPage = "detail";
   $("backBtn").addEventListener("click", () => history.back());
   if (!isSeries && sources.length) {
     const versionSel = $("versionSelect");
@@ -2517,6 +2519,7 @@ async function renderHome(seq) {
 }
 
 async function renderList(append = false) {
+  currentPage = "list";
   const seq = renderSeq;
   if (!append) { listStart = 0; $("content").innerHTML = `
     <div class="actions"><label class="muted">排序</label>
@@ -2560,6 +2563,7 @@ async function showView(viewId, pushNav = true) {
     ? {kind: "list", view: viewId} : {kind: "home"});
   const seq = ++renderSeq;
   currentView = viewId;
+  currentPage = viewId === null ? "home" : "list";
   listParent = viewId; listSearch = null;
   document.querySelectorAll("#viewTabs button").forEach(b =>
     b.classList.toggle("active", (b.dataset.id || null) === viewId));
@@ -2571,12 +2575,19 @@ async function showView(viewId, pushNav = true) {
 
 async function goHome() {
   // 返回首页 always lands on the active server's home, however
-  // many settings panels were stacked to get here.
+  // many settings panels were stacked to get here.  Replace the
+  // panel's history state so Back does not reopen it.
+  hidePanels();
+  renderState();
+  try { history.replaceState(
+    {kind: "home", server: state ? state.server : null}, ""); }
+  catch (e) { /* file:// */ }
+  await showView(null, false);
+}
+function hidePanels() {
   for (const id of ["loginPanel", "editPanel", "sortPanel",
                     "aggregatePanel"])
     $(id).classList.add("hidden");
-  renderState();
-  await showView(null);
 }
 
 async function refreshTabs() {
@@ -2741,10 +2752,8 @@ function showEditPanel() {
   $("editServer").value = state.server || "";
   $("editUser").value = state.username || "";
   $("editPass").value = "";
+  hidePanels();
   $("browse").classList.add("hidden");
-  $("loginPanel").classList.add("hidden");
-  $("sortPanel").classList.add("hidden");
-    $("aggregatePanel").classList.add("hidden");
   $("editPanel").classList.remove("hidden");
 }
 $("editServerBtn").addEventListener("click", () => {
@@ -2771,12 +2780,10 @@ $("editSaveBtn").addEventListener("click", async () => {
   } catch (e) { toast(e.message); }
 });
 function showAddPanel() {
-  $("browse").classList.add("hidden");
-  $("editPanel").classList.add("hidden");
-  $("sortPanel").classList.add("hidden");
-    $("aggregatePanel").classList.add("hidden");
-  $("loginPanel").classList.remove("hidden");
   $("cancelAddBtn").classList.remove("hidden");
+  hidePanels();
+  $("browse").classList.add("hidden");
+  $("loginPanel").classList.remove("hidden");
 }
 let sortOrder = [];
 function renderSortList() {
@@ -2821,9 +2828,8 @@ function renderSortList() {
 function showSortPanel() {
   sortOrder = (state.servers || []).map(s => s.server);
   renderSortList();
+  hidePanels();
   $("browse").classList.add("hidden");
-  $("loginPanel").classList.add("hidden");
-  $("editPanel").classList.add("hidden");
   $("sortPanel").classList.remove("hidden");
 }
 $("sortServersBtn").addEventListener("click", () => {
@@ -2854,10 +2860,8 @@ function showAggregatePanel() {
       <span class="agg-name">${esc(sv.name)}<br>
         <span class="muted" style="font-size:12px">${esc(sv.server)}</span>
       </span></label>`).join("");
+  hidePanels();
   $("browse").classList.add("hidden");
-  $("loginPanel").classList.add("hidden");
-  $("editPanel").classList.add("hidden");
-  $("sortPanel").classList.add("hidden");
   $("aggregatePanel").classList.remove("hidden");
 }
 $("aggregateSelectBtn").addEventListener("click", () => {
@@ -2886,6 +2890,7 @@ async function renderAggregate(term) {
   $("loginPanel").classList.add("hidden");
   $("browse").classList.remove("hidden");
   currentDetailId = null;
+  currentPage = "aggregate";
   const seq = ++renderSeq;
   $("content").innerHTML =
     `<div class="row-title">聚合搜索：${esc(term)}</div>
@@ -2978,7 +2983,7 @@ setInterval(async () => {
       resumeVersion = fresh.resume_version;
       // Background refresh landed: redraw home (cache-only reads,
       // no server request) if that is what is on screen.
-      if (currentView === null && currentDetailId === null &&
+      if (currentPage === "home" &&
           !$("browse").classList.contains("hidden")) {
         const y = window.scrollY;
         await showView(null, false);
