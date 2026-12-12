@@ -2305,7 +2305,6 @@ window.addEventListener("popstate", async e => {
   if (nav.kind === "aggregate" && nav.term) {
     // Aggregate results span servers; Back from a detail page on
     // a switched-to server must land here, not on home.
-    $("aggregateInput").value = nav.term;
     renderAggregate(nav.term).catch(err => toast(err.message));
     return;
   }
@@ -2334,7 +2333,6 @@ window.addEventListener("popstate", async e => {
     } else if (nav.kind === "search" && nav.term) {
       currentDetailId = null;
       listParent = null; listSearch = nav.term;
-      $("searchInput").value = nav.term;
       renderSeq++;
       await renderList();
     } else {
@@ -2603,6 +2601,7 @@ async function doAggregateSearch() {
     showAggregatePanel();
     return;
   }
+  $("aggregateInput").value = "";
   pushHistory({kind: "aggregate", term});
   try { await renderAggregate(term); } catch (e) { toast(e.message); }
 }
@@ -2622,6 +2621,7 @@ $("removeServerBtn").addEventListener("click", async () => {
 });
 async function doSearch() {
   const term = $("searchInput").value.trim();
+  $("searchInput").value = "";
   if (!term) { showView(currentView); return; }
   pushHistory({kind: "search", term});
   listParent = null; listSearch = term;
