@@ -878,7 +878,7 @@ class EmbyClient:
         if search:
             params['SearchTerm'] = str(search)[:200].encode(
                 'utf-8', 'replace').decode('utf-8')
-            params['IncludeItemTypes'] = types or 'Movie,Series,Episode,Video'
+            params['IncludeItemTypes'] = types or 'Movie,Series,Video'
         kind = 'search' if search else 'items'
         data = self._cached_get(kind, 'list',
                                 f"Users/{entry['user_id']}/Items",
@@ -910,7 +910,7 @@ class EmbyClient:
                 'EnableImageTypes': 'Primary,Backdrop,Thumb',
                 'SearchTerm': term.encode(
                     'utf-8', 'replace').decode('utf-8'),
-                'IncludeItemTypes': 'Movie,Series,Episode,Video',
+                'IncludeItemTypes': 'Movie,Series,Video',
             }
             try:
                 data = self._cached_get(
@@ -1753,11 +1753,9 @@ PAGE_HTML = r'''
     <input id="aggregateInput" class="hidden" size="16"
       placeholder="聚合搜索"
       title="在勾选的服务器里一起搜索（设置里选服务器）">
-    <button id="aggregateBtn" class="hidden">聚合搜索</button>
   </div>
   <div class="header-search">
     <input id="searchInput" class="hidden" placeholder="搜索片名" size="30">
-    <button id="searchBtn" class="hidden">搜索</button>
   </div>
   <div></div>
 </header>
@@ -2257,11 +2255,13 @@ function renderState() {
     $("aggregatePanel").classList.add("hidden");
   }
   for (const id of ["serverSelect", "settingsBtn", "aggregateInput",
-                    "aggregateBtn", "searchInput", "searchBtn"])
+                    "searchInput"])
     $(id).classList.toggle("hidden", !loggedIn);
   if (!loggedIn) $("settingsMenu").classList.add("hidden");
   $("sortServersBtn").disabled =
     !state.servers || state.servers.length < 2;
+  if (loggedIn && state.name)
+    $("searchInput").placeholder = `在${state.name}内查找`;
   const sel = $("serverSelect");
   sel.innerHTML = (state.servers || []).map(s =>
     `<option value="${esc(s.server)}" ${s.server === state.server ? "selected" : ""}>
@@ -2596,7 +2596,6 @@ async function doAggregateSearch() {
   pushHistory({kind: "aggregate", term});
   try { await renderAggregate(term); } catch (e) { toast(e.message); }
 }
-$("aggregateBtn").addEventListener("click", doAggregateSearch);
 $("aggregateInput").addEventListener("keydown",
   e => { if (e.key === "Enter") doAggregateSearch(); });
 $("addServerBtn").addEventListener("click", () => {
@@ -2635,7 +2634,6 @@ $("clearCacheBtn").addEventListener("click", () => {
   if (confirm("清掉当前服务器的全部缓存（包括图片）？"))
     clearCache("all", "清除缓存");
 });
-$("searchBtn").addEventListener("click", doSearch);
 $("searchInput").addEventListener("keydown",
   e => { if (e.key === "Enter") doSearch(); });
 let resumeVersion = null;

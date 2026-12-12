@@ -1116,3 +1116,16 @@ class AggregateSearchTest(LocalBrowserTestBase):
         with self.assertRaises(lb.LocalBrowserError):
             self.client.image('item-x',
                               server='https://nope.example.com')
+
+
+class SearchTypesTest(LocalBrowserTestBase):
+    def test_search_excludes_episodes(self):
+        self.login()
+        self.client.items(search='found')
+        self.client.aggregate_search('found')
+        searches = [c for c in self.transport.calls
+                    if (c['params'] or {}).get('SearchTerm')]
+        self.assertEqual(len(searches), 2)
+        for call in searches:
+            self.assertEqual(call['params']['IncludeItemTypes'],
+                             'Movie,Series,Video')
