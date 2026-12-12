@@ -1795,7 +1795,7 @@ PAGE_HTML = r'''
     <p id="httpWarn" class="hidden" style="color:#e0a030;font-size:13px">
       注意：这是 http 地址，密码会明文传输到服务器（局域网内通常可接受）。</p>
     <button id="loginBtn" class="primary">登录</button>
-    <button id="cancelAddBtn" class="hidden">取消，返回选片</button>
+    <button id="cancelAddBtn" class="hidden">返回首页</button>
     <div id="savedServers" class="saved hidden"></div>
     <p class="muted" style="font-size:12px;line-height:1.6">
       浏览器只连接本机页面；登录、浏览、图片和播放请求都由
@@ -1815,7 +1815,7 @@ PAGE_HTML = r'''
     <label>密码（留空表示不修改）</label>
     <input id="editPass" type="password" autocomplete="current-password">
     <button id="editSaveBtn" class="primary">保存</button>
-    <button id="editCancelBtn">取消，返回选片</button>
+    <button id="editCancelBtn">返回首页</button>
   </section>
   <section id="sortPanel" class="panel hidden">
     <h2>服务器排序</h2>
@@ -1823,7 +1823,7 @@ PAGE_HTML = r'''
       保存后服务器下拉框按这个顺序显示。</p>
     <div id="sortList"></div>
     <button id="sortSaveBtn" class="primary">保存</button>
-    <button id="sortCancelBtn">取消，返回选片</button>
+    <button id="sortCancelBtn">返回首页</button>
   </section>
   <section id="aggregatePanel" class="panel hidden">
     <h2>聚合搜索选择</h2>
@@ -1831,7 +1831,7 @@ PAGE_HTML = r'''
       页眉的聚合搜索框会同时搜这些服务器。</p>
     <div id="aggregateList"></div>
     <button id="aggregateSaveBtn" class="primary">保存</button>
-    <button id="aggregateCancelBtn">取消，返回选片</button>
+    <button id="aggregateCancelBtn">返回首页</button>
   </section>
   <section id="browse" class="hidden">
     <div class="tabs" id="viewTabs"></div>
@@ -1855,6 +1855,13 @@ function pushHistory(navState) {
   // server, Back must not replay another server's item ids.
   navState.server = state ? state.server : null;
   try { history.pushState(navState, ""); } catch (e) { /* file:// */ }
+}
+function pushPanelHistory(kind) {
+  // A home state under every settings panel: Back from a panel
+  // always lands on the active server's home, never on the
+  // previous panel or page.
+  pushHistory({kind: "home"});
+  pushHistory({kind});
 }
 let lastPlayAt = 0, lastPlayId = null;
 
@@ -2257,6 +2264,16 @@ async function showView(viewId, pushNav = true) {
   } catch (e) { toast(e.message); }
 }
 
+async function goHome() {
+  // 返回首页 always lands on the active server's home, however
+  // many settings panels were stacked to get here.
+  for (const id of ["loginPanel", "editPanel", "sortPanel",
+                    "aggregatePanel"])
+    $(id).classList.add("hidden");
+  renderState();
+  await showView(null);
+}
+
 async function refreshTabs() {
   const {items} = await api("views");
   $("viewTabs").innerHTML =
@@ -2332,6 +2349,7 @@ window.addEventListener("popstate", async e => {
   if (nav.kind === "edit") { showEditPanel(); return; }
   if (nav.kind === "sort") { showSortPanel(); return; }
   if (nav.kind === "add") { showAddPanel(); return; }
+  if (nav.kind === "aggregate-select") { showAggregatePanel(); return; }
   $("editPanel").classList.add("hidden");
   $("sortPanel").classList.add("hidden");
     $("aggregatePanel").classList.add("hidden");
@@ -2373,10 +2391,7 @@ $("loginServer").addEventListener("input", e => {
     !v.startsWith("http://127.0.0.1") && !v.startsWith("http://localhost");
   $("httpWarn").classList.toggle("hidden", !isHttp);
 });
-$("cancelAddBtn").addEventListener("click", async () => {
-  if (history.state && history.state.kind === "add") history.back();
-  else { renderState(); await showView(currentView, false); }
-});
+$("cancelAddBtn").addEventListener("click", goHome);
 $("loginBtn").addEventListener("click", async () => {
   try {
     state = await api("login", {method: "POST", body: {
@@ -2419,13 +2434,10 @@ function showEditPanel() {
   $("editPanel").classList.remove("hidden");
 }
 $("editServerBtn").addEventListener("click", () => {
-  pushHistory({kind: "edit"});
+  pushPanelHistory("edit");
   showEditPanel();
 });
-$("editCancelBtn").addEventListener("click", () => {
-  if (history.state && history.state.kind === "edit") history.back();
-  else { $("editPanel").classList.add("hidden"); renderState(); }
-});
+$("editCancelBtn").addEventListener("click", goHome);
 $("editSaveBtn").addEventListener("click", async () => {
   try {
     state = await api("edit", {method: "POST", body: {
@@ -2501,26 +2513,16 @@ function showSortPanel() {
   $("sortPanel").classList.remove("hidden");
 }
 $("sortServersBtn").addEventListener("click", () => {
-  pushHistory({kind: "sort"});
+  pushPanelHistory("sort");
   showSortPanel();
 });
-$("sortCancelBtn").addEventListener("click", () => {
-  if (history.state && history.state.kind === "sort") history.back();
-  else { $("sortPanel").classList.add("hidden");
-    $("aggregatePanel").classList.add("hidden"); renderState(); }
-});
+$("sortCancelBtn").addEventListener("click", goHome);
 $("sortSaveBtn").addEventListener("click", async () => {
   try {
     state = await api("reorder", {method: "POST",
                                  body: {order: sortOrder}});
-    renderState();  // refresh the dropdown order behind the panel
     toast("已保存");
-    if (history.state && history.state.kind === "sort") history.back();
-    else {
-      $("sortPanel").classList.add("hidden");
-    $("aggregatePanel").classList.add("hidden");
-      await showView(currentView, false);
-    }
+    await goHome();
   } catch (e) {
     try {
       state = await api("state");
@@ -2545,14 +2547,10 @@ function showAggregatePanel() {
   $("aggregatePanel").classList.remove("hidden");
 }
 $("aggregateSelectBtn").addEventListener("click", () => {
-  pushHistory({kind: "aggregate-select"});
+  pushPanelHistory("aggregate-select");
   showAggregatePanel();
 });
-$("aggregateCancelBtn").addEventListener("click", () => {
-  if (history.state && history.state.kind === "aggregate-select")
-    history.back();
-  else { $("aggregatePanel").classList.add("hidden"); renderState(); }
-});
+$("aggregateCancelBtn").addEventListener("click", goHome);
 $("aggregateSaveBtn").addEventListener("click", async () => {
   const picked = [...$("aggregateList")
     .querySelectorAll("input[type=checkbox]:checked")]
@@ -2564,12 +2562,7 @@ $("aggregateSaveBtn").addEventListener("click", async () => {
     toast(picked.length
       ? `已保存，聚合搜索将搜 ${picked.length} 台服务器`
       : "已保存，未勾选任何服务器");
-    if (history.state && history.state.kind === "aggregate-select")
-      history.back();
-    else {
-      $("aggregatePanel").classList.add("hidden");
-      await showView(currentView, false);
-    }
+    await goHome();
   } catch (e) { toast(e.message); }
 });
 async function renderAggregate(term) {
@@ -2609,7 +2602,7 @@ async function doAggregateSearch() {
   if (!term) return;
   if (!(state.aggregate_servers || []).length) {
     toast("还没有勾选参与聚合搜索的服务器，在设置里选");
-    pushHistory({kind: "aggregate-select"});
+    pushPanelHistory("aggregate-select");
     showAggregatePanel();
     return;
   }
@@ -2620,7 +2613,7 @@ async function doAggregateSearch() {
 $("aggregateInput").addEventListener("keydown",
   e => { if (e.key === "Enter") doAggregateSearch(); });
 $("addServerBtn").addEventListener("click", () => {
-  pushHistory({kind: "add"});
+  pushPanelHistory("add");
   showAddPanel();
 });
 $("removeServerBtn").addEventListener("click", async () => {
