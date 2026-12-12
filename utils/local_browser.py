@@ -1284,24 +1284,24 @@ class EmbyClient:
         if series_id and season_id:
             try:
                 episodes_info = self.episodes(series_id, season_id)['items']
-                # PlaybackInfo was fetched fresh; if none of its
-                # source ids appear in the cached episode list,
-                # the cache predates a replaced file or a new
-                # episode.  Refresh once and write it back, so
-                # the playlist pipeline can use the list (and
-                # later plays hit the cache) instead of fetching
-                # the season on every play.
-                fresh_ids = {
-                    str(source.get('Id')).lower()
-                    for source in playback_data.get('MediaSources')
-                    or [] if isinstance(source, dict)
-                    and source.get('Id')}
+                # PlaybackInfo was fetched fresh.  Only the
+                # version that will actually play matters: the
+                # detail-page choice, else the version_prefer
+                # winner over the fresh sources.  If that source
+                # id is absent from the cached episode list, the
+                # cache predates a replaced file or a new
+                # episode: refresh once and write it back, so
+                # later plays hit the cache instead of fetching
+                # the season on every play.  A newly added
+                # unrelated version does not invalidate it.
+                chosen = media_source_id or _playback_defaults(
+                    playback_data).get('preferred_source_id')
                 cached_ids = {
                     str(source.get('Id')).lower()
                     for ep in episodes_info if isinstance(ep, dict)
                     for source in ep.get('MediaSources') or []
                     if isinstance(source, dict) and source.get('Id')}
-                if fresh_ids and not fresh_ids & cached_ids:
+                if chosen and str(chosen).lower() not in cached_ids:
                     episodes_info = self.episodes(
                         series_id, season_id, force=True)['items']
             except LocalBrowserError:

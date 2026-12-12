@@ -1240,3 +1240,44 @@ class EpisodesCacheRefreshTest(LocalBrowserTestBase):
         # Second play hits the written-back cache: no new fetch.
         self.client.build_play_payload('ep1')
         self.assertEqual(len(calls), 2)
+
+
+class EpisodesMultiVersionRefreshTest(LocalBrowserTestBase):
+    def test_one_changed_source_of_many_refreshes(self):
+        self.login()
+        stale = {'Items': [{'Id': 'ep1', 'MediaSources': [
+            {'Id': 'ms1', 'Path': '/m/ep1-1080.mkv'},
+            {'Id': 'ms2-old', 'Path': '/m/ep1-720.mkv'}]}]}
+        fresh = {'Items': [{'Id': 'ep1', 'MediaSources': [
+            {'Id': 'ms1', 'Path': '/m/ep1-1080.mkv'},
+            {'Id': 'ms2-new', 'Path': '/m/ep1-720.mkv'}]}]}
+        responses = [stale, fresh]
+        calls = []
+
+        def fake_transport(url, **kwargs):
+            if '/Episodes' in url:
+                calls.append(url)
+                return responses[min(len(calls) - 1, 1)]
+            if 'PlaybackInfo' in url:
+                return {'MediaSources': [
+                    {'Id': 'ms1', 'Path': '/m/ep1-1080.mkv'},
+                    {'Id': 'ms2-new', 'Path': '/m/ep1-720.mkv'}],
+                    'PlaySessionId': 'ps1'}
+            return self.transport(url, **kwargs)
+
+        self.client.transport = fake_transport
+        # Default version (ms1) is cached: the changed other
+        # version does not trigger a refresh.
+        self.client.build_play_payload('ep1')
+        self.assertEqual(len(calls), 1)
+        # Explicitly playing the changed version refreshes once
+        # and writes back; repeating it does not refresh again.
+        payload = self.client.build_play_payload(
+            'ep1', media_source_id='ms2-new')
+        ids = [s['Id'] for s in payload['extraData']
+               ['episodesInfo'][0]['MediaSources']]
+        self.assertEqual(ids, ['ms1', 'ms2-new'])
+        self.assertEqual(len(calls), 2)
+        self.client.build_play_payload(
+            'ep1', media_source_id='ms2-new')
+        self.assertEqual(len(calls), 2)
