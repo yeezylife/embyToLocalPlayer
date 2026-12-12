@@ -530,8 +530,17 @@ class EmbyClient:
         prefix = self._server_prefix(server, entry) + '_'
         self._delete_cache_files(
             self.api_cache_dir,
-            lambda name: name.startswith(
-                (prefix + 'favorites_', prefix + 'item_')))
+            lambda name: name.startswith(prefix + 'favorites_'))
+        # Only this item's detail cache, not every item_ file:
+        # its IsFavorite flag is the one that changed.
+        try:
+            os.unlink(self._api_cache_file(
+                server, entry, 'item',
+                f"Users/{entry['user_id']}/Items/"
+                f"{_valid_id(item_id)}",
+                {'Fields': _DETAIL_FIELDS}))
+        except OSError:
+            pass
         logger.info(f'local browser mark '
                     f'{"favorite" if favorite else "unfavorite"}: '
                     f'{item_id}')
@@ -1965,7 +1974,7 @@ let listStart = 0, listTotal = 0, listParent = null, listSearch = null;
 let listSort = "added";
 let renderSeq = 0;           // drops out-of-order async renders
 let currentDetailId = null;
-let currentPage = "home";  // home|list|detail|favorites|aggregate|panel
+let currentPage = "home";  // home|list|detail|favorites|aggregate|aggregate-favorites|panel
 function pushHistory(navState) {
   // Tag with the current server: after switching/removing/editing a
   // server, Back must not replay another server's item ids.
@@ -2575,8 +2584,14 @@ async function showView(viewId, pushNav = true) {
 
 async function goHome() {
   // 返回首页 always lands on the active server's home, however
-  // many settings panels were stacked to get here.  Replace the
-  // panel's history state so Back does not reopen it.
+  // many settings panels were stacked to get here.  Step back
+  // onto the home barrier under the panel when there is one, so
+  // no duplicate home entry piles up; replace otherwise.
+  const kind = history.state && history.state.kind;
+  if (["add", "edit", "sort", "aggregate-select"].includes(kind)) {
+    history.back();
+    return;
+  }
   hidePanels();
   renderState();
   try { history.replaceState(
@@ -2747,6 +2762,7 @@ document.addEventListener("click", e => {
     $("settingsMenu").classList.add("hidden");
 });
 function showEditPanel() {
+  currentPage = "panel";
   $("editName").value = state.custom_name || "";
   $("editName").placeholder = state.name || "";
   $("editServer").value = state.server || "";
@@ -2780,6 +2796,7 @@ $("editSaveBtn").addEventListener("click", async () => {
   } catch (e) { toast(e.message); }
 });
 function showAddPanel() {
+  currentPage = "panel";
   $("cancelAddBtn").classList.remove("hidden");
   hidePanels();
   $("browse").classList.add("hidden");
@@ -2826,6 +2843,7 @@ function renderSortList() {
   });
 }
 function showSortPanel() {
+  currentPage = "panel";
   sortOrder = (state.servers || []).map(s => s.server);
   renderSortList();
   hidePanels();
@@ -2852,6 +2870,7 @@ $("sortSaveBtn").addEventListener("click", async () => {
   }
 });
 function showAggregatePanel() {
+  currentPage = "panel";
   const picked = new Set(state.aggregate_servers || []);
   $("aggregateList").innerHTML = (state.servers || []).map(sv => `
     <label class="agg-row">

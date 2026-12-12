@@ -362,8 +362,11 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 continue
             after_sec = cur_sec - req_sec
             if paused:
+                # Pause was already reported on the transition;
+                # a paused player has no progress to report.
                 time.sleep(interval * 3)
-            elif 0 < after_sec < 20 * speed:
+                continue
+            elif 0 < after_sec < 240 * speed:
                 time.sleep(interval)
                 continue
             if self.emby_thin.realtime_playing_request_sender(
