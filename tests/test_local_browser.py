@@ -192,22 +192,22 @@ class LoginTest(LocalBrowserTestBase):
 class ImageCacheTest(LocalBrowserTestBase):
     def test_second_fetch_served_from_disk(self):
         self.login()
-        first, ctype = self.client.image('ep1', 'Primary', 'tag1', 400)
+        first, ctype = self.client.image('ep1', 'Primary', 'tag1')
         self.assertEqual((first, ctype), (b'\xff\xd8poster', 'image/jpeg'))
         self.transport.image_payload = b'changed'
-        second, _ = self.client.image('ep1', 'Primary', 'tag1', 400)
+        second, _ = self.client.image('ep1', 'Primary', 'tag1')
         self.assertEqual(second, b'\xff\xd8poster')
         self.assertEqual(len(self.transport.urls('/Images/')), 1)
 
     def test_expired_cache_refetched(self):
         self.login()
-        self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.client.image('ep1', 'Primary', 'tag1')
         for name in os.listdir(self.client.cache_dir):
             path = os.path.join(self.client.cache_dir, name)
             old = time.time() - 31 * 86400
             os.utime(path, (old, old))
         self.transport.image_payload = b'\xff\xd8new'
-        payload, _ = self.client.image('ep1', 'Primary', 'tag1', 400)
+        payload, _ = self.client.image('ep1', 'Primary', 'tag1')
         self.assertEqual(payload, b'\xff\xd8new')
         self.assertEqual(len(self.transport.urls('/Images/')), 2)
 
@@ -215,16 +215,16 @@ class ImageCacheTest(LocalBrowserTestBase):
         self.login()
         self.client.image_cache_days = 0
         self.client.cache_days = 0
-        self.client.image('ep1', 'Primary', 'tag1', 400)
-        self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.client.image('ep1', 'Primary', 'tag1')
+        self.client.image('ep1', 'Primary', 'tag1')
         self.assertEqual(len(self.transport.urls('/Images/')), 2)
 
     def test_cache_key_separates_servers(self):
         self.login()
-        self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.client.image('ep1', 'Primary', 'tag1')
         self.login('https://other.example.com')
         self.transport.image_payload = b'\xff\xd8other'
-        payload, _ = self.client.image('ep1', 'Primary', 'tag1', 400)
+        payload, _ = self.client.image('ep1', 'Primary', 'tag1')
         self.assertEqual(payload, b'\xff\xd8other')
 
 
@@ -426,7 +426,7 @@ class ApiCacheTest(LocalBrowserTestBase):
     def test_clear_cache_scopes_and_stats(self):
         self.login()
         self.client.views()
-        self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.client.image('ep1', 'Primary', 'tag1')
         stats = self.client.cache_stats()
         self.assertEqual(stats['files'], 2)
         self.assertGreater(stats['bytes'], 0)
@@ -531,7 +531,7 @@ class ReviewFixTest(LocalBrowserTestBase):
     def test_cache_filenames_carry_version(self):
         self.login()
         self.client.views()
-        self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.client.image('ep1', 'Primary', 'tag1')
         api_names = os.listdir(self.client.api_cache_dir)
         img_names = os.listdir(self.client.image_cache_dir)
         self.assertTrue(all(f'_v{lb._CACHE_VERSION}_' in n
@@ -551,12 +551,12 @@ class ReviewFixTest(LocalBrowserTestBase):
             return original(url, **kwargs)
         self.client.transport = svg
         with self.assertRaises(lb.LocalBrowserError):
-            self.client.image('ep1', 'Primary', 'tag1', 400)
+            self.client.image('ep1', 'Primary', 'tag1')
 
     def test_logout_clears_that_servers_cache(self):
         self.login()
         self.client.views()
-        self.client.image('ep1', 'Primary', 'tag1', 400)
+        self.client.image('ep1', 'Primary', 'tag1')
         self.assertEqual(self.client.cache_stats()['files'], 2)
         body = json.dumps(
             {'server': 'https://emby.example.com:8096'}).encode()
@@ -584,16 +584,16 @@ class ReviewFixTest(LocalBrowserTestBase):
                                 client=self.client)
         self.assertIn('cache', json.loads(handler.wfile.getvalue()))
 
-    def test_image_width_buckets_share_one_fetch(self):
+    def test_image_repeat_shares_one_fetch(self):
         self.login()
-        self.client.image('ep1', 'Primary', 'tag1', 300)
-        self.client.image('ep1', 'Primary', 'tag1', 500)
+        self.client.image('ep1', 'Primary', 'tag1')
+        self.client.image('ep1', 'Primary', 'tag1')
         self.assertEqual(len(self.transport.urls('/Images/')), 1)
 
     def test_cache_size_cap_prunes_oldest(self):
         self.login()
         for i in range(5):
-            self.client.image(f'ep{i}', 'Primary', 'tag1', 400)
+            self.client.image(f'ep{i}', 'Primary', 'tag1')
         # Each fake poster is 8 bytes; cap at a fraction of 1 MB via
         # direct byte cap override through config property stub.
         with mock.patch.object(
@@ -1129,3 +1129,13 @@ class SearchTypesTest(LocalBrowserTestBase):
         for call in searches:
             self.assertEqual(call['params']['IncludeItemTypes'],
                              'Movie,Series,Video')
+
+
+class ImageSizeTest(LocalBrowserTestBase):
+    def test_poster_request_is_display_sized(self):
+        self.login()
+        self.client.image('item1')
+        call = self.transport.urls('/Images/')[0]
+        self.assertEqual(call['params']['maxWidth'], 300)
+        self.assertEqual(call['params']['maxHeight'], 300)
+        self.assertNotIn('quality', call['params'])

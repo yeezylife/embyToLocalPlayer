@@ -976,20 +976,20 @@ class EmbyClient:
         return {'items': _items(data)}
 
     # -- images (proxied + disk-cached; browser never contacts server)
-    def _cache_path(self, server, entry, item_id, image_type, tag, width,
+    def _cache_path(self, server, entry, item_id, image_type, tag,
                     content_type=None):
         key = (self._server_prefix(server, entry)
                + f'_img_v{_CACHE_VERSION}_' + hashlib.sha256(
-                   '|'.join([item_id, image_type, tag or '', str(width)]
+                   '|'.join([item_id, image_type, tag or '']
                             ).encode()).hexdigest())
         ext = _IMAGE_EXTENSIONS.get(content_type or '', '')
         return os.path.join(self.image_cache_dir, key + ext), key
 
-    def _cache_read(self, server, entry, item_id, image_type, tag, width):
+    def _cache_read(self, server, entry, item_id, image_type, tag):
         if not self.image_cache_days:
             return None
         _, key = self._cache_path(server, entry, item_id, image_type,
-                                  tag, width)
+                                  tag)
         ttl = self.image_cache_days * 86400
         for ext, content_type in _EXTENSION_TYPES.items():
             path = os.path.join(self.image_cache_dir, key + ext)
@@ -1004,12 +1004,12 @@ class EmbyClient:
                 return payload, content_type
         return None
 
-    def _cache_write(self, server, entry, item_id, image_type, tag, width,
+    def _cache_write(self, server, entry, item_id, image_type, tag,
                      payload, content_type):
         if not self.image_cache_days or content_type not in _IMAGE_EXTENSIONS:
             return
         path, _ = self._cache_path(server, entry, item_id, image_type,
-                                   tag, width, content_type)
+                                   tag, content_type)
         tmp = f'{path}.{os.getpid()}.{threading.get_ident()}.tmp'
         try:
             os.makedirs(self.image_cache_dir, exist_ok=True)
@@ -1115,7 +1115,7 @@ class EmbyClient:
             raise LocalBrowserError('图片过大', 502)
         return payload, content_type
 
-    def image(self, item_id, image_type='Primary', tag=None, width=400,
+    def image(self, item_id, image_type='Primary', tag=None,
               server=None):
         if server:
             entry = self.store.entry(server)
@@ -1126,22 +1126,23 @@ class EmbyClient:
         item_id = _valid_id(item_id)
         if image_type not in _IMAGE_TYPES:
             raise LocalBrowserError('图片类型不对')
-        # Bucket widths so the same poster at 300/400/500px is one
-        # fetch and one cache file, not three.
-        width = 400 if _clamp_int(width, 50, 1600, 400) <= 500 else 800
+        # Same box Tsukimi requests: maxWidth=300, maxHeight=300,
+        # no quality parameter (server default).  Posters display
+        # at ~160x245 CSS px, so a 300px box (~200x300 for 2:3
+        # art) covers hidpi without hauling full-size images.
         if tag and not _TAG_RE.match(str(tag)):
             raise LocalBrowserError('图片 tag 不对')
         self._prune_cache_once()
         cached = self._cache_read(server, entry, item_id, image_type,
-                                  tag, width)
+                                  tag)
         if cached:
             return cached
-        params = {'maxWidth': width, 'quality': 90}
+        params = {'maxWidth': 300, 'maxHeight': 300}
         if tag:
             params['tag'] = tag
         payload, content_type = self._fetch_image(
             server, entry, item_id, image_type, params)
-        self._cache_write(server, entry, item_id, image_type, tag, width,
+        self._cache_write(server, entry, item_id, image_type, tag,
                           payload, content_type)
         return payload, content_type
 
@@ -1482,8 +1483,7 @@ def handle_local_request(handler, method, play_callback, client=None):
                 raise LocalBrowserError('method not allowed', 405)
             payload, content_type = client.image(
                 query.get('item'), query.get('type', 'Primary'),
-                query.get('tag'), query.get('w', 400),
-                server=query.get('server'))
+                query.get('tag'), server=query.get('server'))
             _send(handler, 200, payload, content_type,
                   [('Cache-Control', 'private, max-age=86400')])
             return True
@@ -1871,14 +1871,14 @@ async function api(path, options = {}) {
   return data;
 }
 
-function imgUrl(item, type = "Primary", w = 400) {
+function imgUrl(item, type = "Primary") {
   let tag = item.ImageTags && item.ImageTags[type];
   if (!tag && type === "Thumb") tag = item.ThumbImageTag;
   if (!tag && type === "Backdrop")
     tag = item.BackdropImageTags && item.BackdropImageTags[0];
   if (!tag) return null;
   let url = "/local/img?item=" + encodeURIComponent(item.Id) +
-         "&type=" + type + "&tag=" + encodeURIComponent(tag) + "&w=" + w;
+         "&type=" + type + "&tag=" + encodeURIComponent(tag);
   if (item._server && (!state || item._server !== state.server))
     url += "&server=" + encodeURIComponent(item._server);
   return url;
@@ -2012,7 +2012,7 @@ function streamLabel(stream) {
 }
 
 function renderDetail(item, defaults = {}) {
-  const url = imgUrl(item, "Primary", 500);
+  const url = imgUrl(item, "Primary");
   const sources = item.MediaSources || [];
   const ud = item.UserData || {};
   const resumeMin = ud.PlaybackPositionTicks
@@ -2147,7 +2147,7 @@ async function renderSeasons(seriesId, currentEpisodeId, currentSeasonId) {
         encodeURIComponent(seasonId));
       if (seq !== renderSeq || mySeq !== loadSeq) return;
       $("episodeList").innerHTML = eps.map(ep => {
-        const url = imgUrl(ep, "Primary", 300) || imgUrl(ep, "Thumb", 300);
+        const url = imgUrl(ep, "Primary") || imgUrl(ep, "Thumb");
         const ud = ep.UserData || {};
         const watched = ud.Played ? " · 已看" : "";
         const resume = ud.PlaybackPositionTicks
