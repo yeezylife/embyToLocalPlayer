@@ -1482,7 +1482,7 @@ def handle_local_request(handler, method, play_callback, client=None):
                   'text/html; charset=utf-8',
                   [('Content-Security-Policy',
                     "default-src 'none'; script-src 'unsafe-inline'; "
-                    "style-src 'unsafe-inline'; img-src 'self'; "
+                    "style-src 'unsafe-inline'; img-src 'self' data:; "
                     "connect-src 'self'; base-uri 'none'; "
                     "form-action 'none'")])
             return True
@@ -1620,6 +1620,7 @@ PAGE_HTML = r'''
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>embyToLocalPlayer</title>
+<link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAACTklEQVR42lWTS29bRwyFP3LmXsl2IQdumtoF0jReuMgiiy666qK/vP+hAdIgQR6FESRpFMmq7tV9zoNdXMlxByAGBOccDg9JqesaAFVFRAwMdQUAliNgiBaYGViebhAzI+eMB/ZAOID73Q3b5TtIPd4r5dGC47Of0OIEIWMHFhFREWEyUPUM3Y53f/5B8+Ev6FfMZWAe1nTLF5ADML094FRETETAwPmC1ce3DNWSuoscnRwzmznaIeHjjtCuEXUcjoiYisjBw8xoqjWSjM/Xn7i52bJebbl+8QaykcbmLnjS7q4DxtB3DDHx+McH2DigYlw9uaQdIyKA2f9I/C2TCDEEqs0XMkqFcDRGtB+JUlDOZlgaMMuA3JLolNhwRcny/UuGZrOv02FaYOJRdah6xt2K0C73cTsQGKKOvq359PdzhmHEFQWiOmUSxYypve2OZvkKy+E2t05Bx+bzNX2zBRRVR546vVcGTAD11OuPxHaNiE5zIyKkGGi2X+i7jhBGUoqkFMlm5DzZJJ5Sb1akfoN9LQFyzrS7LSIO5wvGvieMI3EMxBhJMZBTBPWgJWNf7/8laM4Z5wuOF99x9cvvXDy6omsbcjb6vmXoWkJINNWW+Tffcv7zb2Q5RtRhZnhAcor26MmvlLM5OM+H18+oVv9wdvGYtg1U69c8vLxktvie08UPWBrJMQCIz2aIGWaZPiVOTu9zev+c1G05v3xK/e+Gtr9hcXZBeXSPHIfDRmJmSFVVdyZxWrSxb3FO8eWcnBM5jBRlifoZe83kQPAfol5gsci24vsAAAAASUVORK5CYII=">
 <style>
   :root { color-scheme: dark; --bg:#14161a; --panel:#1d2026; --line:#2c3038;
           --text:#e8eaed; --muted:#9aa0a6; --accent:#52b54b; }
