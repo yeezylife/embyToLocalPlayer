@@ -2307,8 +2307,17 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
 
     def redirect_next_ep_loop(self):
         mpv = self.player_kwargs.get('mpv')
+        # Match the server host, not the stream URL: after
+        # redirect resolution the stream URL points at the CDN,
+        # which never matches the configured server keyword.
         stream_netloc = urllib.parse.urlparse(self.data['stream_url']).netloc
-        if not mpv or not configs.check_str_match(stream_netloc, 'dev', 'redirect_check_host', log=False):
+        if not mpv or not (
+                configs.check_str_match(
+                    self.data.get('netloc') or '', 'dev',
+                    'redirect_check_host', log=False)
+                or configs.check_str_match(
+                    stream_netloc, 'dev', 'redirect_check_host',
+                    log=False)):
             return
         if len(self.playlist_data) == 1:
             return
@@ -2542,10 +2551,10 @@ class PrefetchManager(BaseInit):  # 未兼容播放器多开，暂不处理
                 try:
                     if configs.check_str_match(self.data['netloc'], 'dev', 'stream_prefix', log=False):
                         stream_prefix = configs.ini_str_split('dev', 'stream_prefix')[0].strip('/')
-                        ne_re_url = get_redirect_url(ne_url.replace(stream_prefix, ''), follow_redirect=True)
+                        ne_re_url = get_redirect_url(ne_url.replace(stream_prefix, ''))
                         ne_re_url = f'{stream_prefix}{ne_re_url}'
                     else:
-                        ne_re_url = get_redirect_url(ne_url, follow_redirect=True)
+                        ne_re_url = get_redirect_url(ne_url)
                 except Exception as e:
                     attempt = counted(key, 'resolve')
                     logger.info(f'redirect_next_ep: resolve failed ({e!r}), '
