@@ -1232,6 +1232,7 @@ class EpisodesCacheRefreshTest(LocalBrowserTestBase):
             return self.transport(url, **kwargs)
 
         self.client.transport = fake_transport
+        self.client.episodes('show1', 'season1')  # seed stale cache
         payload = self.client.build_play_payload('ep1')
         self.assertEqual(
             payload['extraData']['episodesInfo'][0]
@@ -1266,6 +1267,7 @@ class EpisodesMultiVersionRefreshTest(LocalBrowserTestBase):
             return self.transport(url, **kwargs)
 
         self.client.transport = fake_transport
+        self.client.episodes('show1', 'season1')  # seed stale cache
         # Default version (ms1) is cached: the changed other
         # version does not trigger a refresh.
         self.client.build_play_payload('ep1')

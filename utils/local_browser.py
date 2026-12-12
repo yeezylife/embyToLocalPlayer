@@ -44,6 +44,7 @@ from utils.configs import (configs, MyLogger, USER_AGENT,
                            auth_headers, wire_device_id)
 from utils.net_tools import requests_urllib
 from utils.tools import show_version_info, version_prefer_emby
+from utils.version_filter import id_key
 
 logger = MyLogger()
 
@@ -1283,6 +1284,21 @@ class EmbyClient:
         season_id = main_ep_info.get('SeasonId')
         if series_id and season_id:
             try:
+                # Was the episode list already cached?  A list
+                # fetched just now must not be force-fetched
+                # again below.
+                params = {'UserId': entry['user_id'],
+                          'Fields': _EPISODE_FIELDS,
+                          'SeasonId': _valid_id(season_id)}
+                cache_file = self._api_cache_file(
+                    server, entry, 'episodes',
+                    f'Shows/{_valid_id(series_id)}/Episodes', params)
+                try:
+                    was_cached = 0 <= time.time() - json.load(
+                        open(cache_file, encoding='utf-8')
+                    ).get('fetched_at', 0) < self._tier_ttl('meta')
+                except Exception:
+                    was_cached = False
                 episodes_info = self.episodes(series_id, season_id)['items']
                 # PlaybackInfo was fetched fresh.  Only the
                 # version that will actually play matters: the
@@ -1294,14 +1310,31 @@ class EmbyClient:
                 # later plays hit the cache instead of fetching
                 # the season on every play.  A newly added
                 # unrelated version does not invalidate it.
-                chosen = media_source_id or _playback_defaults(
-                    playback_data).get('preferred_source_id')
+                fresh_sources = [
+                    source for source in
+                    playback_data.get('MediaSources') or []
+                    if isinstance(source, dict) and source.get('Id')]
+                chosen = media_source_id
+                if chosen and id_key(chosen) not in {
+                        id_key(source['Id'])
+                        for source in fresh_sources}:
+                    # The detail page chose a version the server
+                    # no longer offers; playback falls back to
+                    # the prefer winner, so judge by that.
+                    chosen = None
+                if not chosen:
+                    chosen = _playback_defaults(
+                        playback_data).get('preferred_source_id')
+                item_key = id_key(item_id)
                 cached_ids = {
-                    str(source.get('Id')).lower()
+                    id_key(source.get('Id'))
                     for ep in episodes_info if isinstance(ep, dict)
                     for source in ep.get('MediaSources') or []
-                    if isinstance(source, dict) and source.get('Id')}
-                if chosen and str(chosen).lower() not in cached_ids:
+                    if isinstance(source, dict) and source.get('Id')
+                    and (id_key(ep.get('Id')) == item_key
+                         or id_key(source.get('ItemId')) == item_key)}
+                if was_cached and chosen \
+                        and id_key(chosen) not in cached_ids:
                     episodes_info = self.episodes(
                         series_id, season_id, force=True)['items']
             except LocalBrowserError:
