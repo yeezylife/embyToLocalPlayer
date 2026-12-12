@@ -1314,17 +1314,9 @@ class EmbyClient:
                     source for source in
                     playback_data.get('MediaSources') or []
                     if isinstance(source, dict) and source.get('Id')]
-                chosen = media_source_id
-                if chosen and id_key(chosen) not in {
-                        id_key(source['Id'])
-                        for source in fresh_sources}:
-                    # The detail page chose a version the server
-                    # no longer offers; playback falls back to
-                    # the prefer winner, so judge by that.
-                    chosen = None
-                if not chosen:
-                    chosen = _playback_defaults(
-                        playback_data).get('preferred_source_id')
+                chosen = _resolve_playing_source(
+                    fresh_sources, media_source_id, item_id,
+                    main_ep_info.get('Path'))
                 item_key = id_key(item_id)
                 cached_ids = {
                     id_key(source.get('Id'))
@@ -1422,6 +1414,54 @@ def _source_defaults(source):
                          if _is_true(s.get('IsDefault'))), None)
     return {'audio': _stream_index(audio) if audio else -1,
             'subtitle': _stream_index(subtitle) if subtitle else -1}
+
+
+def _resolve_playing_source(sources, media_source_id, item_id,
+                            main_path):
+    """Mirror data_parser's version resolution so the cache
+    check judges the source that will actually play: exact id,
+    then unique ItemId, then unique path/basename match, then
+    the version_prefer winner."""
+    from utils.data_parser import (_clean_path_value, _path_basename,
+                                   _paths_match,
+                                   _safe_name_component)
+    from utils.version_filter import paths_equal
+
+    def unique(candidates):
+        return candidates[0] if len(candidates) == 1 else None
+
+    chosen = None
+    if media_source_id:
+        chosen = unique([
+            source for source in sources
+            if id_key(source.get('Id')) == id_key(media_source_id)])
+        if chosen is None and len(sources) > 1:
+            chosen = unique([
+                source for source in sources
+                if id_key(item_id) is not None
+                and id_key(source.get('ItemId')) == id_key(item_id)])
+            path = _clean_path_value(main_path)
+            if chosen is None and path:
+                chosen = unique([
+                    source for source in sources
+                    if paths_equal(source.get('Path'), path)]) \
+                    or unique([
+                        source for source in sources
+                        if _paths_match(source.get('Path'), path)])
+            if chosen is None and path:
+                basename = _path_basename(path)
+                chosen = unique([
+                    source for source in sources
+                    if _safe_name_component(source.get('Name'))
+                    and _safe_name_component(source.get('Name'))
+                    in basename])
+    if chosen is None:
+        preferred = _playback_defaults(
+            {'MediaSources': sources}).get('preferred_source_id')
+        chosen = unique([
+            source for source in sources
+            if id_key(source.get('Id')) == id_key(preferred)])
+    return chosen.get('Id') if chosen else None
 
 
 def _playback_defaults(item):
