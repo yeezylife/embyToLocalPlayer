@@ -2113,7 +2113,7 @@ document.addEventListener("contextmenu", e => {
   $("ctxPlayed").textContent =
     card.dataset.played ? "标记为未看" : "标记为已看";
   $("ctxFav").textContent = card.dataset.type === "Episode"
-    ? (card.dataset.fav ? "取消收藏整部剧" : "收藏整部剧")
+    ? (card.dataset.fav ? "取消收藏剧集" : "收藏剧集")
     : (card.dataset.fav ? "取消收藏" : "收藏");
   if (card.dataset.type === "Episode" && card.dataset.series &&
       (!card.dataset.server || card.dataset.server === state.server)) {
@@ -2123,7 +2123,7 @@ document.addEventListener("contextmenu", e => {
           (data.item.UserData || {}).IsFavorite ? "1" : "";
         if (ctxCard === card)
           $("ctxFav").textContent =
-            card.dataset.fav ? "取消收藏整部剧" : "收藏整部剧";
+            card.dataset.fav ? "取消收藏剧集" : "收藏剧集";
       }).catch(() => {});
   }
   const menu = $("ctxMenu");
@@ -2170,9 +2170,32 @@ $("ctxFav").addEventListener("click", async () => {
       item_id: targetId, favorite}});
     ctxCard.dataset.fav = favorite ? "1" : "";
     toast(favorite ? "已收藏" : "已取消收藏");
+    if (!favorite) hideUnfavoritedCard(ctxCard);
   } catch (e) { toast(e.message); }
 });
 
+function hideUnfavoritedCard(card) {
+  // On a favorites page, drop the card locally instead of
+  // refetching the whole list (aggregate especially).
+  const title = document.querySelector("#content .row-title");
+  if (!title || !/^(我的收藏|聚合收藏)/.test(title.textContent))
+    return;
+  const grid = card.closest(".grid");
+  if (!grid) return;
+  card.remove();
+  const left = grid.querySelectorAll(".card").length;
+  const groupTitle = grid.previousElementSibling;
+  if (groupTitle && groupTitle.classList.contains("row-title")) {
+    const span = groupTitle.querySelector("span");
+    if (span) span.textContent = " · " + left + " 个收藏";
+  }
+  if (!left) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "没有收藏";
+    grid.replaceWith(empty);
+  }
+}
 function showBrowse() {
   for (const id of ["loginPanel", "editPanel", "sortPanel",
                     "aggregatePanel"])
@@ -2290,7 +2313,7 @@ function renderDetail(item, defaults = {}) {
   const markBtn = `<button id="markPlayedBtn">${
     ud.Played ? "标记为未看" : "标记为已看"}</button>
     <button id="favDetailBtn">${
-    item.Type === "Episode" ? "收藏整部剧"
+    item.Type === "Episode" ? "收藏剧集"
     : ud.IsFavorite ? "取消收藏" : "收藏"}</button>`;
   const playButtons = isSeries ? markBtn :
     `<button class="primary" id="playBtn">${resumeMin
@@ -2394,7 +2417,7 @@ function renderDetail(item, defaults = {}) {
     const favId = isEpisode ? item.SeriesId : item.Id;
     let favState = !!ud.IsFavorite;
     const favLabel = () => btn.textContent = isEpisode
-      ? (favState ? "取消收藏整部剧" : "收藏整部剧")
+      ? (favState ? "取消收藏剧集" : "收藏剧集")
       : (favState ? "取消收藏" : "收藏");
     if (isEpisode) {
       // Episode UserData says nothing about the series: read the
