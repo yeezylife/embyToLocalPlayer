@@ -1753,42 +1753,68 @@ def list_episodes(data: dict):
             del params['SeasonId']
             logger.info('playlist: season_id not found fallback to series_id, may leak error')
         # 改用 season_id，避免S0命名不规范导致美化标题失败，不知道会不会影响S0混播。
-        # The season fetch is one request through the user's proxy;
-        # when it fails or returns nothing, fall back to the episode
-        # list the caller already fetched (the local page always
-        # sends one with media sources) instead of degrading the
-        # playlist to the single playing episode.
-        try:
-            episodes = emby_thin.list_season_eps(
-                season_id=season_id, params=params)
-        except Exception as e:
-            logger.error(f'playlist season fetch failed: {e!r}')
-            episodes = None
-        fetched = episodes.get('Items') if isinstance(
-            episodes, dict) else None
-        if not fetched:
-            # The caller list is only trusted when it actually
-            # contains the playing episode (item or source id): an
-            # intercepted list from another season/show must not
-            # become the playlist.
-            playing_ids = {id_key(data.get('item_id')),
-                           id_key(data.get('media_source_id'))}
-            playing_ids.discard(None)
-            fallback = [ep for ep in (data.get('episodes_info') or [])
-                        if isinstance(ep, dict)
-                        and ep.get('MediaSources')]
+        # The caller list (the local page always sends one with
+        # media sources, from its cache) is trusted only when it
+        # actually contains the playing episode (item or source
+        # id): an intercepted list from another season/show must
+        # not become the playlist.  When it does contain it, skip
+        # the season fetch entirely -- one less server request per
+        # play.  When it does not (a just-added newest episode the
+        # cache predates), fetch, so the playlist is current.
+        playing_ids = {id_key(data.get('item_id')),
+                       id_key(data.get('media_source_id'))}
+        playing_ids.discard(None)
+        caller_eps = [ep for ep in (data.get('episodes_info') or [])
+                      if isinstance(ep, dict)]
+        # Only a complete list (every episode carries sources,
+        # as the local page sends) may replace the fetch; a
+        # partial intercepted list would truncate the playlist.
+        fallback = caller_eps if caller_eps and all(
+            ep.get('MediaSources') for ep in caller_eps) else []
+        # The playing source id was fetched fresh (PlaybackInfo)
+        # just before playback, so requiring it in the caller
+        # list doubles as a staleness check: if the server
+        # replaced the file and the source id changed, the cached
+        # list no longer matches and we fetch a current one.
+        source_key = id_key(data.get('media_source_id'))
+        if source_key:
+            contains_playing = any(
+                isinstance(source, dict)
+                and id_key(source.get('Id')) == source_key
+                for ep in fallback
+                for source in ep.get('MediaSources') or [])
+        else:
             contains_playing = any(
                 id_key(ep.get('Id')) in playing_ids
                 or any(isinstance(source, dict)
-                       and (id_key(source.get('Id')) in playing_ids
-                            or id_key(source.get('ItemId'))
-                            in playing_ids)
+                       and id_key(source.get('ItemId'))
+                       in playing_ids
                        for source in ep.get('MediaSources') or [])
                 for ep in fallback)
-            if fallback and contains_playing:
-                logger.info('playlist: using caller episode list '
-                            f'({len(fallback)} items)')
+        if fallback and contains_playing:
+            logger.info('playlist: using caller episode list '
+                        f'({len(fallback)} items), season fetch skipped')
+            episodes = {'Items': copy.deepcopy(fallback)}
+        else:
+            try:
+                episodes = emby_thin.list_season_eps(
+                    season_id=season_id, params=params)
+            except Exception as e:
+                logger.error(f'playlist season fetch failed: {e!r}')
+                episodes = None
+            fetched = episodes.get('Items') if isinstance(
+                episodes, dict) else None
+            if not fetched and fallback and any(
+                    id_key(ep.get('Id')) == id_key(data.get('item_id'))
+                    for ep in fallback):
+                # Fetch failed: a possibly stale caller list that
+                # at least holds the playing episode still beats
+                # degrading to a single-episode playlist.
+                logger.info('playlist: season fetch failed, using '
+                            f'caller episode list ({len(fallback)} '
+                            'items)')
                 episodes = {'Items': copy.deepcopy(fallback)}
+
     # dump_json_file(episodes, 'z_playlist_movie.json')
     raw_items = episodes.get('Items') if isinstance(episodes, dict) else []
     if not isinstance(raw_items, (list, tuple)):

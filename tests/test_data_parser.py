@@ -2822,3 +2822,64 @@ class PlaylistFallbackTest(unittest.TestCase):
         episodes, _, _ = run_list_episodes([], data)
         self.assertEqual([ep['item_id'] for ep in episodes],
                          ['e1b', 'e2'])
+
+
+class PlaylistSkipFetchTest(PlaylistFallbackTest):
+    """Caller list containing the playing episode replaces the
+    season fetch; a list predating the newest episode does not."""
+
+    def test_caller_list_with_playing_episode_skips_fetch(self):
+        fetched = {'Items': [
+            item('x1', 1, 1, '/m/Other S01E01.mkv',
+                 [source('src-x1', '/m/Other S01E01.mkv')])]}
+        episodes = self._run(fetched, self._items())
+        self.assertEqual([ep['item_id'] for ep in episodes],
+                         ['e1a', 'e2'])
+
+    def test_caller_list_without_playing_episode_fetches(self):
+        stale = [item('e1a', 1, 1, '/m/Show S01E01 - 1080p.mkv',
+                      [source('src-e1a',
+                              '/m/Show S01E01 - 1080p.mkv')])]
+        data = make_data(item_id='e2', media_source_id='src-e2',
+                         basename='Show S01E02 - 1080p.mkv',
+                         media_title='Show S01E02 - 1080p.mkv',
+                         file_path='/m/Show S01E02 - 1080p.mkv',
+                         episodes_info=stale)
+        fetched = {'Items': self._items()}
+
+        class FakeThin:
+            def __init__(self, _data):
+                pass
+
+            def list_season_eps(self, season_id, params):
+                return fetched
+
+        with mock.patch.object(data_parser, 'EmbyApiThin', FakeThin), \
+                mock.patch.object(data_parser, 'configs', _Configs()), \
+                mock.patch.object(data_parser, 'logger', mock.Mock()):
+            episodes = data_parser.list_episodes(data)
+        self.assertEqual([ep['item_id'] for ep in episodes],
+                         ['e1a', 'e2'])
+
+
+class PlaylistStaleSourceTest(PlaylistFallbackTest):
+    """A changed source id (file replaced server-side) must
+    invalidate the cached caller list and trigger a fetch."""
+
+    def test_stale_source_id_fetches(self):
+        stale = [
+            item('e1a', 1, 1, '/m/Show S01E01 - 1080p.mkv',
+                 [source('src-old', '/m/Show S01E01 - 1080p.mkv')]),
+            item('e2', 1, 2, '/m/Show S01E02 - 1080p.mkv',
+                 [source('src-e2-old',
+                         '/m/Show S01E02 - 1080p.mkv')]),
+        ]
+        fetched = {'Items': self._items()}
+        episodes = self._run(fetched, stale)
+        self.assertEqual([ep['item_id'] for ep in episodes],
+                         ['e1a', 'e2'])
+        # The fetched list won: its source id is in the URL,
+        # the stale cached one is not.
+        urls = ' '.join(ep.get('stream_url') or '' for ep in episodes)
+        self.assertIn('src-e1a', urls)
+        self.assertNotIn('src-old', urls)
