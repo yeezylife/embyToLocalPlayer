@@ -760,15 +760,23 @@ class EmbyClient:
         return removed
 
     def clear_cache(self, scope='api', server=None):
-        """Clear one server's cache: 'api' (browsing JSON, the
-        refresh button) or 'all' (plus images).  Defaults to the
-        active server; logout passes its own so its browsing history
-        does not outlive the login."""
-        if server is None:
+        """'api' (refresh button) clears the active server's
+        browsing JSON only.  'all' (清除缓存) clears every saved
+        server's browsing JSON and images; logout passes its own
+        server to clear just that one."""
+        if scope == 'all' and server is None:
+            # Whole directories, so orphaned files from removed
+            # servers / switched accounts go too.
+            removed = (self._delete_cache_files(
+                           self.api_cache_dir, lambda name: True)
+                       + self._delete_cache_files(
+                           self.image_cache_dir, lambda name: True))
+        elif server is None:
             server, entry = self._session()
+            removed = self._clear_for_entry(server, entry, scope)
         else:
             entry = self.store.entry(server) or {}
-        removed = self._clear_for_entry(server, entry, scope)
+            removed = self._clear_for_entry(server, entry, scope)
         logger.info(f'local browser cache cleared ({scope}): {removed} files')
         return {'ok': True, 'removed': removed}
 
@@ -1758,7 +1766,7 @@ PAGE_HTML = r'''
       <button id="refreshBtn"
         title="清掉浏览数据缓存，重新从服务器拉取（图片缓存保留）">刷新数据</button>
       <button id="clearCacheBtn"
-        title="清掉当前服务器的全部缓存，包括图片">清除缓存</button>
+        title="清掉所有服务器的全部缓存，包括图片">清除缓存</button>
     </div>
     <input id="aggregateInput" class="hidden" size="16"
       placeholder="聚合搜索"
@@ -2641,7 +2649,7 @@ async function clearCache(scope, label) {
 }
 $("refreshBtn").addEventListener("click", () => clearCache("api", "刷新"));
 $("clearCacheBtn").addEventListener("click", () => {
-  if (confirm("清掉当前服务器的全部缓存（包括图片）？"))
+  if (confirm("清掉所有服务器的全部缓存（包括图片）？"))
     clearCache("all", "清除缓存");
 });
 $("searchInput").addEventListener("keydown",

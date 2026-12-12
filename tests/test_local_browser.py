@@ -1139,3 +1139,19 @@ class ImageSizeTest(LocalBrowserTestBase):
         self.assertEqual(call['params']['maxWidth'], 300)
         self.assertEqual(call['params']['maxHeight'], 300)
         self.assertNotIn('quality', call['params'])
+
+
+class ClearAllCacheTest(LocalBrowserTestBase):
+    def test_clear_all_covers_every_server_refresh_only_active(self):
+        self.login('https://one.example.com:8096')
+        self.client.views()
+        self.client.image('ep1', 'Primary', 'tag1')
+        self.login('https://two.example.com:8096')
+        self.client.views()
+        self.client.image('ep1', 'Primary', 'tag1')
+        # Refresh (api) only touches the active server.
+        self.assertEqual(self.client.clear_cache('api')['removed'], 1)
+        # Clear cache (all) removes every server's api + images:
+        # one api + one image, two images.
+        self.assertEqual(self.client.clear_cache('all')['removed'], 3)
+        self.assertEqual(self.client.cache_stats()['files'], 0)
