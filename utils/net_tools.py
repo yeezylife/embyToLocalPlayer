@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Union
 
 from utils.configs import (configs, MyLogger, is_sensitive_header_name,
-                           mask_sensitive_text)
+                           mask_sensitive_text, USER_AGENT)
 
 _ssl_context_cache = (None, None)
 
@@ -1774,7 +1774,7 @@ def requests_urllib(host, *, params=None, _json=None, decode=False, timeout=5.0,
             del request_headers[existing]
         request_headers[name] = value
 
-    _set_header('User-Agent', 'embyToLocalPlayer/1.1')
+    _set_header('User-Agent', USER_AGENT)
     for name, value in (headers or {}).items():
         _set_header(name, value)
     if _json or get_json:

@@ -5,7 +5,7 @@ import re
 import unicodedata
 import urllib.parse
 
-from utils.configs import configs, MyLogger
+from utils.configs import configs, MyLogger, wire_device_id
 from utils.emby_api_thin import EmbyApiThin
 from utils.net_tools import multi_thread_requests, get_redirect_url
 from utils.tools import (show_version_info, main_ep_to_title, main_ep_intro_time, logger_setup, version_prefer_emby,
@@ -836,8 +836,9 @@ def parse_received_data_emby(received_data):
         else jellyfin_auth.get('token', '')
     scheme, netloc = _parse_server_address(
         api_client.get('_serverAddress'), is_emby)
-    device_id = query.get('X-Emby-Device-Id', '') if is_emby \
-        else jellyfin_auth.get('deviceid', '')
+    device_id = wire_device_id(
+        query.get('X-Emby-Device-Id', '') if is_emby
+        else jellyfin_auth.get('deviceid', ''))
     sub_index = _safe_int(query.get('SubtitleStreamIndex'), default=-1)
     # -2 is the local page's explicit "no subtitle" choice; -1 stays
     # "unspecified" (subtitle_priority rules may still pick one).

@@ -131,11 +131,16 @@ class LoginTest(LocalBrowserTestBase):
         self.login()
         self.client.views()
         headers = self.transport.urls('/Views')[0]['headers']
-        self.assertTrue(headers['User-Agent'].startswith('embyToLocalPlayer/'))
-        self.assertIn('Client="embyToLocalPlayer"',
-                      headers['X-Emby-Authorization'])
-        self.assertIn(f'DeviceId="{self.store.device_id}"',
-                      headers['X-Emby-Authorization'])
+        self.assertEqual(headers['User-Agent'],
+                         'Tsukimi/26.11.1 - linux')
+        auth = headers['X-Emby-authorization']
+        self.assertTrue(auth.startswith('Emby Client=Tsukimi,Device='))
+        self.assertIn(',Version=26.11.1,UserId=user1', auth)
+        from utils.configs import wire_device_id
+        self.assertIn(f'DeviceId={wire_device_id(self.store.device_id)}',
+                      auth)
+        self.assertNotIn('Authorization', headers)
+        self.assertEqual(headers['X-Emby-Token'], 'token-1')
 
     def test_multi_server_switch_and_remove(self):
         self.login()
@@ -220,11 +225,13 @@ class PlayPayloadTest(LocalBrowserTestBase):
     def test_payload_uses_own_device_and_user_agent(self):
         self.login()
         payload = self.client.build_play_payload('ep1')
-        self.assertIn(f"X-Emby-Device-Id={self.store.device_id}",
-                      payload['playbackUrl'])
+        from utils.configs import wire_device_id
+        self.assertIn(
+            f"X-Emby-Device-Id={wire_device_id(self.store.device_id)}",
+            payload['playbackUrl'])
         self.assertIn('X-Emby-Token=token-1', payload['playbackUrl'])
-        self.assertTrue(payload['extraData']['userAgent']
-                        .startswith('embyToLocalPlayer/'))
+        self.assertEqual(payload['extraData']['userAgent'],
+                         'Tsukimi/26.11.1 - linux')
         self.assertEqual(len(payload['extraData']['episodesInfo']), 2)
         # Resume position from the item is carried through.
         self.assertIn('StartTimeTicks=600000000', payload['playbackUrl'])
@@ -349,7 +356,7 @@ class MpvUserAgentTest(unittest.TestCase):
                       'main_ep_info': None})
         ua = [a for a in captured['cmd'] if a.startswith('--user-agent=')]
         self.assertEqual(len(ua), 1)
-        self.assertTrue(ua[0].startswith('--user-agent=embyToLocalPlayer/'))
+        self.assertEqual(ua[0], '--user-agent=Tsukimi/26.11.1 - linux')
 
 
 if __name__ == '__main__':
@@ -954,3 +961,93 @@ class MarkPlayedTest(LocalBrowserTestBase):
         self.client.resume()
         self.assertEqual(len(self.transport.urls('/Items/Resume')),
                          before + 1)
+
+
+class ClientIdentityTest(unittest.TestCase):
+    def test_identity_constants_match_tsukimi_format(self):
+        from utils.configs import CLIENT_NAME, CLIENT_VERSION, USER_AGENT
+        self.assertEqual(CLIENT_NAME, 'Tsukimi')
+        self.assertEqual(USER_AGENT,
+                         f'Tsukimi/{CLIENT_VERSION} - linux')
+
+    def test_no_hardcoded_identity_strings_left(self):
+        # Every Emby-facing module must reference the central
+        # constants so a version bump cannot drift between them.
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parent.parent / 'utils'
+        for name in ('local_browser.py', 'emby_api.py',
+                     'emby_api_thin.py', 'players.py',
+                     'downloader.py', 'net_tools.py'):
+            text = (root / name).read_text(encoding='utf-8')
+            self.assertNotIn('Tsukimi/', text, name)
+            self.assertNotIn('Client="embyToLocalPlayer"', text, name)
+            self.assertIn('USER_AGENT', text, name)
+
+
+class WireIdentityTest(unittest.TestCase):
+    def test_wire_device_id_hyphenates_hex_only(self):
+        from utils.configs import wire_device_id
+        self.assertEqual(
+            wire_device_id('0123456789abcdef0123456789abcdef'),
+            '01234567-89ab-cdef-0123-456789abcdef')
+        self.assertEqual(
+            wire_device_id('01234567-89ab-cdef-0123-456789abcdef'),
+            '01234567-89ab-cdef-0123-456789abcdef')
+        self.assertEqual(wire_device_id('browser-id'), 'browser-id')
+        self.assertEqual(wire_device_id(''), '')
+
+    def test_auth_headers_emby_and_jellyfin_formats(self):
+        from utils.configs import auth_headers, device_name
+        emby = auth_headers('a' * 32, user_id='u1', token='t1')
+        self.assertEqual(
+            emby['X-Emby-authorization'],
+            f'Emby Client=Tsukimi,Device={device_name()},'
+            f'DeviceId={"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"},'
+            'Version=26.11.1,UserId=u1')
+        self.assertEqual(emby['X-Emby-Token'], 't1')
+        self.assertNotIn('Authorization', emby)
+        jelly = auth_headers('a' * 32, user_id='u1', token='t1',
+                             is_emby=False)
+        self.assertTrue(jelly['Authorization'].startswith(
+            'MediaBrowser Client=Tsukimi,'))
+        self.assertTrue(jelly['Authorization'].endswith(',Token=t1'))
+        self.assertNotIn('X-Emby-authorization', jelly)
+
+    def test_device_name_is_full_hostname(self):
+        import socket
+        from utils.configs import device_name
+        self.assertEqual(device_name(),
+                         socket.gethostname() or 'Unknown')
+
+    def test_thin_browser_headers_cannot_override_identity(self):
+        from utils.emby_api_thin import EmbyApiThin
+        thin = EmbyApiThin(data={
+            'scheme': 'https', 'netloc': 'host', 'api_key': 'k',
+            'user_id': 'u', 'device_id': 'b' * 32, 'server': 'emby',
+            'headers': {'User-Agent': 'Mozilla/5.0',
+                        'Authorization': 'MediaBrowser Client="Web"',
+                        'X-Custom': 'keep'}})
+        self.assertEqual(thin.headers['User-Agent'],
+                         'Tsukimi/26.11.1 - linux')
+        self.assertNotIn('Authorization', thin.headers)
+        self.assertEqual(thin.headers['X-Custom'], 'keep')
+
+
+class WireIdentityHardeningTest(unittest.TestCase):
+    def test_device_name_strips_non_ascii_and_comma(self):
+        from unittest import mock
+        from utils import configs
+        with mock.patch.object(configs.socket, 'gethostname',
+                               return_value='我的电脑,PC'):
+            self.assertEqual(configs.device_name(), 'PC')
+        with mock.patch.object(configs.socket, 'gethostname',
+                               return_value='我的电脑'):
+            self.assertEqual(configs.device_name(), 'Unknown')
+
+    def test_auth_fields_cannot_break_format(self):
+        from utils.configs import auth_headers
+        headers = auth_headers('a' * 32, user_id='u,Version=0',
+                               token='t\r\nInjected: 1')
+        self.assertNotIn(',Version=0', headers['X-Emby-authorization'])
+        self.assertNotIn('\r', headers['X-Emby-Token'])
+        self.assertNotIn('\n', headers['X-Emby-Token'])

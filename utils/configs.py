@@ -7,10 +7,77 @@ import platform
 import queue
 import re
 import shutil
+import socket
 import sys
 import threading
 import typing
 from configparser import ConfigParser
+
+# Emby-facing client identity, matching Tsukimi's wire format
+# (tsukinaha/tsukimi crates/tsukimi/src/lib.rs:
+#  USER_AGENT = "{CLIENT_ID}/{version} - {os}", CLIENT_ID="Tsukimi").
+# The version is hardcoded and will age; bump it when Tsukimi does.
+CLIENT_NAME = 'Tsukimi'
+CLIENT_VERSION = '26.11.1'
+USER_AGENT = f'{CLIENT_NAME}/{CLIENT_VERSION} - linux'
+
+
+def wire_device_id(value):
+    """DeviceId as Tsukimi sends it: hyphenated UUID.
+
+    A stored 32-char hex id is reformatted; anything else (an
+    already hyphenated UUID, a browser-supplied id) passes through.
+    """
+    text = str(value or '')
+    if len(text) == 32 and all(c in '0123456789abcdefABCDEF'
+                               for c in text):
+        return (f'{text[:8]}-{text[8:12]}-{text[12:16]}-'
+                f'{text[16:20]}-{text[20:]}').lower()
+    return text
+
+
+def device_name():
+    """Full hostname, as Tsukimi (and every Emby client) sends;
+    admins use it to spot account sharing.  'Unknown' fallback
+    matches Tsukimi."""
+    try:
+        name = socket.gethostname() or ''
+    except OSError:
+        name = ''
+    # Header safety only; Tsukimi sends the raw hostname.  A
+    # non-ASCII hostname would crash header encoding (latin-1) on
+    # every request, and a comma would break the unquoted
+    # Device= field parsing, so both are stripped.
+    clean = ''.join(c for c in name
+                    if 32 <= ord(c) < 127 and c != ',').strip()
+    return clean or 'Unknown'
+
+
+def auth_headers(device_id, user_id=None, token=None, is_emby=True):
+    """Authorization headers in Tsukimi's exact wire format.
+
+    Emby:     X-Emby-authorization: Emby Client=Tsukimi,Device=..,
+              DeviceId=..,Version=..[,UserId=..]  + X-Emby-Token
+    Jellyfin: Authorization: MediaBrowser Client=..,...,Token=..
+    """
+    def _field(value):
+        # Server-supplied ids/tokens must not break out of the
+        # unquoted comma-separated format or the header line.
+        return ''.join(c for c in str(value)
+                       if 32 < ord(c) < 127 and c != ',')
+    auth = (f'Client={CLIENT_NAME},Device={device_name()},'
+            f'DeviceId={wire_device_id(device_id)},'
+            f'Version={CLIENT_VERSION}')
+    if user_id:
+        auth += f',UserId={_field(user_id)}'
+    if is_emby:
+        headers = {'X-Emby-authorization': f'Emby {auth}'}
+        if token:
+            headers['X-Emby-Token'] = _field(token)
+        return headers
+    if token:
+        auth += f',Token={_field(token)}'
+    return {'Authorization': f'MediaBrowser {auth}'}
 
 
 def mini_conf():

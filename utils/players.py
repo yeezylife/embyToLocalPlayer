@@ -11,7 +11,7 @@ import time
 import urllib.parse
 from html.parser import HTMLParser
 
-from utils.configs import configs, MyLogger
+from utils.configs import configs, MyLogger, USER_AGENT
 from utils.data_parser import list_episodes
 from utils.net_tools import requests_urllib, save_sub_file
 from utils.python_mpv_jsonipc import MPV, MPVError
@@ -360,9 +360,9 @@ def mpv_player_start(cmd, start_sec=None, sub_file=None, media_title=None, get_s
     if is_darwin:
         cmd.append('--focus-on=open')
     cmd.append(fr'--input-ipc-server={cmd_pipe}')
-    # The server must only ever see this project's own user-agent,
+    # The server must only ever see the Tsukimi user-agent,
     # never mpv's default (and never a browser's: see local page).
-    cmd.append(f'--user-agent=embyToLocalPlayer/{show_version_info()}')
+    cmd.append(f'--user-agent={USER_AGENT}')
     cmd.append('--script-opts-append=autoload-disabled=yes')
     if configs.fullscreen:
         cmd.append('--fullscreen=yes')

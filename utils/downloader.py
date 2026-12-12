@@ -5,7 +5,8 @@ import time
 import typing
 import urllib.parse
 
-from utils.configs import configs, MyLogger, mask_sensitive_text
+from utils.configs import (configs, MyLogger, mask_sensitive_text,
+                           USER_AGENT, wire_device_id)
 from utils.emby_api_thin import EmbyApiThin, LocalTalk
 from utils.net_tools import requests_urllib, tg_notify
 from utils.tools import (load_json_file, dump_json_file, scan_cache_dir, safe_deleter, version_prefer_emby,
@@ -146,7 +147,7 @@ class Downloader:
         if open_mode == 'wb':
             create_sparse_file(self.file, size=self.size)
             open_mode = 'r+b'
-        headers = {'Range': f'bytes={start}-{end}', 'User-Agent': 'embyToLocalPlayer/dl'}
+        headers = {'Range': f'bytes={start}-{end}', 'User-Agent': USER_AGENT}
         try:
             resp = requests_urllib(urllib.parse.quote(self.url, safe=":/?=&"), headers=headers,
                                    http_proxy=configs.dl_proxy, res_only=True, timeout=10)
@@ -517,7 +518,7 @@ def _prefetch_resume_tv(emby_thin: EmbyApiThin, startswith, fetch_type=''):
                     # stream_url = f'{host}/videos/{ep["Id"]}/stream{container}' \
                     #              f'?MediaSourceId={source_info["Id"]}&Static=true&api_key={api_key}'
                     stream_url = f'{host}/emby/videos/{item_id}/stream{container}' \
-                                 f'?DeviceId=embyToLocalPlayer&MediaSourceId={source_id}&Static=true' \
+                                 f'?DeviceId={wire_device_id(emby_thin.device_id)}&MediaSourceId={source_id}&Static=true' \
                                  f'&PlaySessionId={play_session_id}&api_key={emby_thin.api_key}'
                     strm_direct = configs.check_str_match(host, 'dev', 'strm_direct_host', log=False)
                     is_http_direct_strm = is_strm and strm_direct and is_http_source

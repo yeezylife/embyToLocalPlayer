@@ -40,14 +40,14 @@ import urllib.error
 import urllib.parse
 import uuid
 
-from utils.configs import configs, MyLogger
+from utils.configs import (configs, MyLogger, USER_AGENT,
+                           auth_headers, wire_device_id)
 from utils.net_tools import requests_urllib
 from utils.tools import show_version_info, version_prefer_emby
 
 logger = MyLogger()
 
-VERSION = show_version_info()
-USER_AGENT = f'embyToLocalPlayer/{VERSION}'
+VERSION = show_version_info()  # internal only; wire identity above
 SESSION_FILENAME = 'local_browser_session.json'
 CACHE_DIRNAME = 'cache'
 LEGACY_CACHE_DIRNAME = 'local_browser_cache'
@@ -89,9 +89,6 @@ class LocalBrowserError(Exception):
         self.status = status
 
 
-def _device_name():
-    hostname = socket.gethostname() or ''
-    return f'{hostname[:1]}***{hostname[-1:]}' if hostname else 'unknow'
 
 
 def normalize_server_url(text):
@@ -391,27 +388,21 @@ class EmbyClient:
         except OSError:
             pass
 
-    def _headers(self, token=None):
-        auth = (f'MediaBrowser Client="embyToLocalPlayer", '
-                f'Device="{_device_name()}", '
-                f'DeviceId="{self.store.device_id}", Version="{VERSION}"')
-        if token:
-            auth += f', Token="{token}"'
+    def _headers(self, token=None, user_id=None):
         headers = {'User-Agent': USER_AGENT,
-                   'X-Emby-Authorization': auth,
-                   'Authorization': auth,
                    'Accept': 'application/json'}
-        if token:
-            headers['X-Emby-Token'] = token
+        headers.update(auth_headers(
+            self.store.device_id, user_id=user_id if token else None,
+            token=token, is_emby=True))
         return headers
 
     def _request(self, server, path, *, token=None, params=None, body=None,
-                 timeout=15, method=None, get_json=True):
+                 timeout=15, method=None, get_json=True, user_id=None):
         url = f'{server}/emby/{path}'
         extra = {'method': method} if method else {}
         try:
             return self.transport(url, params=params, _json=body,
-                                  headers=self._headers(token),
+                                  headers=self._headers(token, user_id=user_id),
                                   get_json=get_json, timeout=timeout,
                                   retry=2, **extra)
         except urllib.error.HTTPError as e:
@@ -437,13 +428,15 @@ class EmbyClient:
             entry = self._relogin(server, entry)
         try:
             return self._request(server, path, token=entry['token'],
-                                 params=params, timeout=timeout)
+                                 params=params, timeout=timeout,
+                                 user_id=entry.get('user_id'))
         except LocalBrowserError as e:
             if e.status != 401:
                 raise
             entry = self._relogin(server, entry)
             return self._request(server, path, token=entry['token'],
-                                 params=params, timeout=timeout)
+                                 params=params, timeout=timeout,
+                                 user_id=entry.get('user_id'))
 
     def _send(self, path, method, timeout=15):
         """Authenticated write with the same re-login retry as _get."""
@@ -453,14 +446,16 @@ class EmbyClient:
         try:
             return self._request(server, path, token=entry['token'],
                                  timeout=timeout, method=method,
-                                 get_json=False)
+                                 get_json=False,
+                                 user_id=entry.get('user_id'))
         except LocalBrowserError as e:
             if e.status != 401:
                 raise
             entry = self._relogin(server, entry)
             return self._request(server, path, token=entry['token'],
                                  timeout=timeout, method=method,
-                                 get_json=False)
+                                 get_json=False,
+                                 user_id=entry.get('user_id'))
 
     def mark_played(self, item_id, played):
         """Emby 标记为已看/未看: POST/DELETE PlayedItems."""
@@ -974,7 +969,8 @@ class EmbyClient:
         url = f'{server}/emby/Items/{item_id}/Images/{image_type}'
         try:
             response = self.transport(
-                url, params=params, headers=self._headers(entry.get('token')),
+                url, params=params, headers=self._headers(entry.get('token'),
+                                      user_id=entry.get('user_id')),
                 res_only=True, timeout=15, retry=2)
         except urllib.error.HTTPError as e:
             code = e.code
@@ -992,7 +988,8 @@ class EmbyClient:
     def _fetch_image_once(self, server, entry, url, params):
         try:
             response = self.transport(
-                url, params=params, headers=self._headers(entry.get('token')),
+                url, params=params, headers=self._headers(entry.get('token'),
+                                      user_id=entry.get('user_id')),
                 res_only=True, timeout=15, retry=2)
         except urllib.error.HTTPError as e:
             code = e.code
@@ -1087,7 +1084,7 @@ class EmbyClient:
             except LocalBrowserError:
                 episodes_info = []
         entry = self.store.entry(server) or entry
-        query = {'X-Emby-Device-Id': self.store.device_id,
+        query = {'X-Emby-Device-Id': wire_device_id(self.store.device_id),
                  'StartTimeTicks': start_ticks,
                  'X-Emby-Token': entry.get('token', ''),
                  'UserId': entry['user_id'], 'IsPlayback': 'true'}

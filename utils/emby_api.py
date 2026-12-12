@@ -3,6 +3,8 @@ import typing
 
 import requests
 
+from utils.configs import USER_AGENT, auth_headers
+
 
 class EmbyApi:
     hostname = socket.gethostname()
@@ -34,15 +36,11 @@ class EmbyApi:
             if server := data.get('server'):
                 self.is_emby = (server == 'emby')
 
-        device_name = f'{self.hostname[:1]}***{self.hostname[-1:]}' if self.hostname else 'unknow'
-        auth_str = (f'MediaBrowser Client="embyToLocalPlayer",Token="{self.api_key}",Device="{device_name}"'
-                    f',DeviceId="{self.device_id}"')
-        self.req.headers.update({f'User-Agent': f'embyToLocalPlayer/{self.version}',
-                                 'X-Emby-Authorization': auth_str,
-                                 'X-Emby-Token': self.api_key,
-                                 'Authorization': auth_str,
-                                 'Accept': 'application/json',
-                                 })
+        self.req.headers.update({'User-Agent': USER_AGENT,
+                                 'Accept': 'application/json'})
+        self.req.headers.update(auth_headers(
+            self.device_id, user_id=self.user_id,
+            token=self.api_key, is_emby=self.is_emby))
         self._default_fields = ','.join([
             'PremiereDate',
             'ProviderIds',

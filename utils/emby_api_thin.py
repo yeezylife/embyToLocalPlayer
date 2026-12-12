@@ -1,7 +1,7 @@
 import socket
 import time
 
-from utils.configs import MyLogger, configs
+from utils.configs import MyLogger, configs, USER_AGENT, auth_headers
 
 logger = MyLogger()
 
@@ -31,16 +31,17 @@ class EmbyApiThin:
                 self.is_emby = (server == 'emby')
             data_headers = data['headers']  # 应该是 jellyfin
 
-        device_name = f'{self.hostname[:1]}***{self.hostname[-1:]}' if self.hostname else 'unknow'
-        auth_str = (f'MediaBrowser Client="embyToLocalPlayer",Token="{self.api_key}",Device="{device_name}"'
-                    f',DeviceId="{self.device_id}"')
-        self.headers = {
-            f'User-Agent': f'embyToLocalPlayer/{self.version}',
-            'X-Emby-Authorization': auth_str,
-            'X-Emby-Token': self.api_key,
-            'Authorization': auth_str,
-        }
-        self.headers.update(data_headers)
+        self.headers = {'User-Agent': USER_AGENT}
+        self.headers.update(auth_headers(
+            self.device_id, user_id=self.user_id,
+            token=self.api_key, is_emby=self.is_emby))
+        # Browser-supplied headers must not override the client
+        # identity (that would reintroduce the browser's UA/auth).
+        identity = {'user-agent', 'authorization',
+                    'x-emby-authorization', 'x-emby-token'}
+        self.headers.update({
+            key: value for key, value in data_headers.items()
+            if isinstance(key, str) and key.lower() not in identity})
 
 
     def get(self, path, params=None, get_json=True, user=False, timeout=5):
