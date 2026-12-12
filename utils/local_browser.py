@@ -1056,14 +1056,14 @@ class EmbyClient:
             'UserId': entry['user_id'], 'Fields': _ITEM_FIELDS})
         return {'items': _items(data)}
 
-    def episodes(self, series_id, season_id=None):
+    def episodes(self, series_id, season_id=None, force=False):
         server, entry = self._session()
         params = {'UserId': entry['user_id'], 'Fields': _EPISODE_FIELDS}
         if season_id:
             params['SeasonId'] = _valid_id(season_id)
         data = self._cached_get('episodes', 'meta',
                                 f'Shows/{_valid_id(series_id)}/Episodes',
-                                params=params)
+                                params=params, force=force)
         return {'items': _items(data)}
 
     def next_up(self, series_id):
@@ -1284,6 +1284,26 @@ class EmbyClient:
         if series_id and season_id:
             try:
                 episodes_info = self.episodes(series_id, season_id)['items']
+                # PlaybackInfo was fetched fresh; if none of its
+                # source ids appear in the cached episode list,
+                # the cache predates a replaced file or a new
+                # episode.  Refresh once and write it back, so
+                # the playlist pipeline can use the list (and
+                # later plays hit the cache) instead of fetching
+                # the season on every play.
+                fresh_ids = {
+                    str(source.get('Id')).lower()
+                    for source in playback_data.get('MediaSources')
+                    or [] if isinstance(source, dict)
+                    and source.get('Id')}
+                cached_ids = {
+                    str(source.get('Id')).lower()
+                    for ep in episodes_info if isinstance(ep, dict)
+                    for source in ep.get('MediaSources') or []
+                    if isinstance(source, dict) and source.get('Id')}
+                if fresh_ids and not fresh_ids & cached_ids:
+                    episodes_info = self.episodes(
+                        series_id, season_id, force=True)['items']
             except LocalBrowserError:
                 episodes_info = []
         entry = self.store.entry(server) or entry
@@ -2588,12 +2608,15 @@ async function goHome() {
   // onto the home barrier under the panel when there is one, so
   // no duplicate home entry piles up; replace otherwise.
   const kind = history.state && history.state.kind;
+  // Refresh header state (server order after sorting, names
+  // after editing) before stepping back: the popstate home
+  // branch does not call renderState.
+  renderState();
   if (["add", "edit", "sort", "aggregate-select"].includes(kind)) {
     history.back();
     return;
   }
   hidePanels();
-  renderState();
   try { history.replaceState(
     {kind: "home", server: state ? state.server : null}, ""); }
   catch (e) { /* file:// */ }

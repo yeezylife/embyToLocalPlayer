@@ -1185,3 +1185,58 @@ class FavoritesTest(LocalBrowserTestBase):
         self.assertEqual(len(result['groups']), 2)
         for group in result['groups']:
             self.assertNotIn('error', group)
+
+
+class MarkFavoriteCacheScopeTest(LocalBrowserTestBase):
+    def test_only_target_detail_cache_dropped(self):
+        self.login()
+        self.client.item('item1')
+        self.client.item('item2')
+        self.client.favorites()
+        before = len(self.transport.calls)
+        self.client.mark_favorite('item1', True)
+        self.client.item('item2')   # cache hit: no request
+        self.client.item('item1')   # dropped: refetched
+        self.client.favorites()     # dropped: refetched
+        new_calls = self.transport.calls[before:]
+        urls = [c['url'] for c in new_calls]
+        self.assertFalse(any('item2' in u for u in urls))
+        self.assertTrue(any('item1' in u and 'FavoriteItems' not in u
+                            for u in urls))
+
+
+class GoHomeRenderStateTest(unittest.TestCase):
+    def test_render_state_runs_before_panel_back_step(self):
+        page = lb.PAGE_HTML
+        go_home = page[page.index('async function goHome()'):]
+        go_home = go_home[:go_home.index('\n}\n')]
+        self.assertLess(go_home.index('renderState()'),
+                        go_home.index('history.back()'))
+
+
+class EpisodesCacheRefreshTest(LocalBrowserTestBase):
+    def test_stale_episode_cache_refreshed_once_and_written_back(self):
+        self.login()
+        # Seed cache with an episode list whose source id is old.
+        stale = {'Items': [{'Id': 'ep1', 'MediaSources': [
+            {'Id': 'ms-old', 'Path': '/m/ep1.mkv'}]}]}
+        fresh = {'Items': [{'Id': 'ep1', 'MediaSources': [
+            {'Id': 'ms1', 'Path': '/m/ep1.mkv'}]}]}
+        responses = [stale, fresh]
+        calls = []
+
+        def fake_transport(url, **kwargs):
+            if '/Episodes' in url:
+                calls.append(url)
+                return responses[min(len(calls) - 1, 1)]
+            return self.transport(url, **kwargs)
+
+        self.client.transport = fake_transport
+        payload = self.client.build_play_payload('ep1')
+        self.assertEqual(
+            payload['extraData']['episodesInfo'][0]
+            ['MediaSources'][0]['Id'], 'ms1')
+        self.assertEqual(len(calls), 2)  # seed fetch + refresh
+        # Second play hits the written-back cache: no new fetch.
+        self.client.build_play_payload('ep1')
+        self.assertEqual(len(calls), 2)

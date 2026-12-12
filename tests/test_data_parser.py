@@ -2883,3 +2883,39 @@ class PlaylistStaleSourceTest(PlaylistFallbackTest):
         urls = ' '.join(ep.get('stream_url') or '' for ep in episodes)
         self.assertIn('src-e1a', urls)
         self.assertNotIn('src-old', urls)
+
+
+class PlaylistFetchFailureFallbackTest(PlaylistFallbackTest):
+    """Fetch failure reuses the same contains-playing predicate
+    as the skip path, including collapsed-alternate ItemId."""
+
+    def test_item_id_match_fallback_on_fetch_failure(self):
+        # No media_source_id; playing episode only identifiable
+        # via a source's ItemId inside another entry.
+        caller = [
+            item('e1a', 1, 1, '/m/Show S01E01 - 1080p.mkv',
+                 [dict(source('src-e1a',
+                              '/m/Show S01E01 - 1080p.mkv'),
+                       ItemId='e2')]),
+            item('e3', 1, 3, '/m/Show S01E03 - 1080p.mkv',
+                 [source('src-e3', '/m/Show S01E03 - 1080p.mkv')]),
+        ]
+        data = make_data(item_id='e2', media_source_id=None,
+                         basename='Show S01E02 - 1080p.mkv',
+                         media_title='Show S01E02 - 1080p.mkv',
+                         file_path='/m/Show S01E02 - 1080p.mkv',
+                         episodes_info=caller)
+
+        class FakeThin:
+            def __init__(self, _data):
+                pass
+
+            def list_season_eps(self, season_id, params):
+                raise TimeoutError('slow proxy')
+
+        with mock.patch.object(data_parser, 'EmbyApiThin', FakeThin), \
+                mock.patch.object(data_parser, 'configs', _Configs()), \
+                mock.patch.object(data_parser, 'logger', mock.Mock()):
+            episodes = data_parser.list_episodes(data)
+        self.assertEqual([ep['item_id'] for ep in episodes],
+                         ['e1a', 'e3'])

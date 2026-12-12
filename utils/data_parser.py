@@ -1804,12 +1804,16 @@ def list_episodes(data: dict):
                 episodes = None
             fetched = episodes.get('Items') if isinstance(
                 episodes, dict) else None
-            if not fetched and fallback and any(
-                    id_key(ep.get('Id')) == id_key(data.get('item_id'))
-                    for ep in fallback):
+            if not fetched and fallback and (
+                    contains_playing or any(
+                        id_key(ep.get('Id'))
+                        == id_key(data.get('item_id'))
+                        for ep in fallback)):
                 # Fetch failed: a possibly stale caller list that
-                # at least holds the playing episode still beats
-                # degrading to a single-episode playlist.
+                # at least holds the playing episode (by source
+                # match, collapsed-alternate ItemId, or item id)
+                # still beats degrading to a single-episode
+                # playlist.
                 logger.info('playlist: season fetch failed, using '
                             f'caller episode list ({len(fallback)} '
                             'items)')
