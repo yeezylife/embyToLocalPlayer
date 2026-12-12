@@ -1726,7 +1726,10 @@ PAGE_HTML = r'''
   .panel button { width:100%; margin-top:18px; padding:9px; }
   .saved { margin-top:18px; border-top:1px solid var(--line); padding-top:12px; }
   .saved div { display:flex; justify-content:space-between; align-items:center;
-    padding:6px 0; font-size:14px; }
+    gap:12px; padding:6px 0; font-size:14px; }
+  .saved span { white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; min-width:0; }
+  .saved button { width:auto; margin-top:0; padding:6px 18px; flex:none; }
   .detail { display:flex; gap:20px; flex-wrap:wrap; }
   .detail .poster { width:220px; aspect-ratio:2/3; border-radius:10px;
     overflow:hidden; background:#262a31; flex:none; }
