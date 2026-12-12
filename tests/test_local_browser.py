@@ -809,8 +809,8 @@ class EditServerTest(LocalBrowserTestBase):
         # edit/add panels are history states themselves.
         self.assertIn('navState.server', lb.PAGE_HTML)
         self.assertIn('nav.server !== state.server', lb.PAGE_HTML)
-        self.assertIn('kind: "edit"', lb.PAGE_HTML)
-        self.assertIn('kind: "add"', lb.PAGE_HTML)
+        self.assertIn('pushPanelHistory("edit")', lb.PAGE_HTML)
+        self.assertIn('pushPanelHistory("add")', lb.PAGE_HTML)
         self.assertIn('$("editName").value = state.custom_name || ""',
                       lb.PAGE_HTML)
 
@@ -924,7 +924,7 @@ class ServerOrderTest(LocalBrowserTestBase):
     def test_sort_panel_in_page(self):
         self.assertIn('服务器排序', lb.PAGE_HTML)
         self.assertIn('sortPanel', lb.PAGE_HTML)
-        self.assertIn('kind: "sort"', lb.PAGE_HTML)
+        self.assertIn('pushPanelHistory("sort")', lb.PAGE_HTML)
         # Menu order: edit, then sort.
         self.assertLess(lb.PAGE_HTML.index('编辑当前服务器'),
                         lb.PAGE_HTML.index('服务器排序'))
@@ -1155,3 +1155,33 @@ class ClearAllCacheTest(LocalBrowserTestBase):
         # one api + one image, two images.
         self.assertEqual(self.client.clear_cache('all')['removed'], 3)
         self.assertEqual(self.client.cache_stats()['files'], 0)
+
+
+class FavoritesTest(LocalBrowserTestBase):
+    def test_mark_favorite_and_list(self):
+        self.login()
+        self.client.mark_favorite('item1', True)
+        calls = [c for c in self.transport.calls
+                 if 'FavoriteItems' in c['url']]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]['method'], 'POST')
+        self.client.mark_favorite('item1', False)
+        calls = [c for c in self.transport.calls
+                 if 'FavoriteItems' in c['url']]
+        self.assertEqual(calls[1]['method'], 'POST')
+        self.assertTrue(calls[1]['url'].endswith('/Delete'))
+        with self.assertRaises(lb.LocalBrowserError):
+            self.client.mark_favorite('item1', 'yes')
+        self.client.favorites()
+        call = self.transport.urls('/Items')[-1]
+        self.assertEqual(call['params']['Filters'], 'IsFavorite')
+        self.assertEqual(call['params']['IncludeItemTypes'],
+                         'Movie,Series,Video')
+
+    def test_aggregate_favorites_all_servers(self):
+        self.login('https://one.example.com:8096')
+        self.login('https://two.example.com:8096')
+        result = self.client.aggregate_favorites()
+        self.assertEqual(len(result['groups']), 2)
+        for group in result['groups']:
+            self.assertNotIn('error', group)

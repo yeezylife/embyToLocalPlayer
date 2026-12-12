@@ -517,6 +517,26 @@ class EmbyClient:
                     f'{"played" if played else "unplayed"}: {item_id}')
         return {'ok': True, 'played': played}
 
+    def mark_favorite(self, item_id, favorite):
+        """Emby 收藏/取消收藏, Tsukimi-style: POST FavoriteItems,
+        and POST FavoriteItems/{id}/Delete to unfavorite (Emby has
+        no DELETE route here; Jellyfin does)."""
+        if not isinstance(favorite, bool):
+            raise LocalBrowserError('favorite 参数不对')
+        server, entry = self._session()
+        path = (f"Users/{entry['user_id']}/FavoriteItems/"
+                f"{_valid_id(item_id)}")
+        self._send(path if favorite else path + '/Delete', 'POST')
+        prefix = self._server_prefix(server, entry) + '_'
+        self._delete_cache_files(
+            self.api_cache_dir,
+            lambda name: name.startswith(
+                (prefix + 'favorites_', prefix + 'item_')))
+        logger.info(f'local browser mark '
+                    f'{"favorite" if favorite else "unfavorite"}: '
+                    f'{item_id}')
+        return {'ok': True, 'favorite': favorite}
+
     def _relogin(self, server, stale_entry):
         """Token expired: log in again with the saved credentials.
 
@@ -950,6 +970,67 @@ class EmbyClient:
                     max_workers=min(4, len(picked))) as pool:
                 groups = list(pool.map(search_one, picked))
         return {'term': term, 'groups': groups}
+
+    def _favorites_params(self):
+        return {
+            'Recursive': 'true', 'StartIndex': 0, 'Limit': 200,
+            'Fields': _ITEM_FIELDS,
+            'SortBy': 'SortName', 'SortOrder': 'Ascending',
+            'EnableImageTypes': 'Primary,Backdrop,Thumb',
+            'IncludeItemTypes': 'Movie,Series,Video',
+            'Filters': 'IsFavorite',
+            'CollapseBoxSetItems': 'false',
+        }
+
+    def favorites(self):
+        server, entry = self._session()
+        data = self._cached_get(
+            'favorites', 'list',
+            f"Users/{entry['user_id']}/Items",
+            params=self._favorites_params())
+        return {'items': _items(data),
+                'total': data.get('TotalRecordCount')
+                if isinstance(data, dict) else None}
+
+    def aggregate_favorites(self):
+        """Favorites from every saved server, grouped like
+        aggregate search; one failing server shows its error."""
+        servers = [item['server'] for item in
+                   self.store.public_state()['servers']]
+        def favorites_one(server):
+            entry = self.store.entry(server)
+            name = self.store._display_name(server, entry or {})
+            if not entry or not entry.get('user_id'):
+                return {'server': server, 'name': name, 'items': [],
+                        'error': '该服务器尚未登录'}
+            try:
+                data = self._cached_get(
+                    'favorites', 'list',
+                    f"Users/{entry['user_id']}/Items",
+                    params=self._favorites_params(),
+                    server=server, entry=entry)
+            except LocalBrowserError as e:
+                return {'server': server, 'name': name, 'items': [],
+                        'error': str(e)}
+            except Exception as e:
+                logger.info(f'aggregate favorites failed for {server}: '
+                            f'{type(e).__name__}: {e}')
+                return {'server': server, 'name': name, 'items': [],
+                        'error': '加载失败，看本地日志'}
+            items = [dict(item, _server=server, _server_name=name)
+                     for item in _items(data)
+                     if isinstance(item, dict)]
+            return {'server': server, 'name': name, 'items': items,
+                    'total': data.get('TotalRecordCount')
+                    if isinstance(data, dict) else len(items)}
+        if len(servers) <= 1:
+            groups = [favorites_one(server) for server in servers]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(
+                    max_workers=min(4, len(servers))) as pool:
+                groups = list(pool.map(favorites_one, servers))
+        return {'groups': groups}
 
     def item(self, item_id):
         server, entry = self._session()
@@ -1526,6 +1607,8 @@ def handle_local_request(handler, method, play_callback, client=None):
                 'nextup': lambda: client.next_up(query.get('series_id')),
                 'aggregate_search': lambda: client.aggregate_search(
                     query.get('term')),
+                'favorites': client.favorites,
+                'aggregate_favorites': client.aggregate_favorites,
             }
             if action not in routes:
                 raise LocalBrowserError('not found', 404)
@@ -1580,6 +1663,9 @@ def handle_local_request(handler, method, play_callback, client=None):
                                             body.get('played'))
                 threading.Thread(target=client.refresh_resume,
                                  daemon=True).start()
+            elif action == 'mark_favorite':
+                result = client.mark_favorite(body.get('item_id'),
+                                              body.get('favorite'))
             elif action == 'play':
                 payload = client.build_play_payload(
                     body.get('item_id'),
@@ -1637,6 +1723,19 @@ PAGE_HTML = r'''
   #settingsBtn { padding:5px 8px; line-height:0; }
   #settingsBtn svg { width:18px; height:18px; fill:var(--muted); }
   #settingsBtn:hover svg { fill:var(--text); }
+  .header-right { display:flex; gap:8px; align-items:center;
+                  justify-self:end; }
+  .heart-btn { padding:5px 8px; line-height:0; }
+  .heart-btn svg { width:18px; height:18px; fill:var(--muted); }
+  .heart-btn:hover svg { fill:var(--text); }
+  #ctxMenu { position:fixed; z-index:30; min-width:150px;
+    background:var(--panel); border:1px solid var(--line);
+    border-radius:10px; padding:6px;
+    box-shadow:0 10px 28px rgba(0,0,0,.45);
+    display:flex; flex-direction:column; }
+  #ctxMenu button { text-align:left; border:none;
+    background:transparent; padding:9px 10px; border-radius:6px; }
+  #ctxMenu button:hover { background:#2a2f37; }
   #settingsMenu { position:absolute; top:calc(100% + 8px); left:0;
     min-width:190px; background:var(--panel);
     border:1px solid var(--line); border-radius:10px; padding:6px;
@@ -1779,8 +1878,24 @@ PAGE_HTML = r'''
   <div class="header-search">
     <input id="searchInput" class="hidden" placeholder="搜索片名" size="30">
   </div>
-  <div></div>
+  <div class="header-right">
+    <button id="favBtn" class="heart-btn hidden" title="我的收藏"
+      aria-label="我的收藏"><svg viewBox="0 0 24 24"
+      aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg></button>
+    <button id="aggFavBtn" class="heart-btn hidden" title="聚合收藏"
+      aria-label="聚合收藏"><svg viewBox="0 0 24 24"
+      aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
+      transform="translate(-3.5 -3) scale(.72)"/><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
+      transform="translate(7 1) scale(.6)" opacity=".75"/><path
+      d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" transform="translate(6.5 8.5) scale(.62)"
+      opacity=".55"/></svg></button>
+  </div>
 </header>
+<div id="ctxMenu" class="hidden">
+  <button id="ctxPlay">开始播放</button>
+  <button id="ctxPlayed">标记为已看</button>
+  <button id="ctxFav">收藏</button>
+</div>
 <main>
   <section id="loginPanel" class="panel hidden">
     <h2>登录 Emby 服务器</h2>
@@ -1928,7 +2043,10 @@ function cardHtml(item) {
   const badge = item._server_name
     ? `<div class="server-badge">${esc(item._server_name)}</div>` : "";
   return `<div class="card" data-id="${esc(item.Id)}" data-type="${esc(item.Type)}"
-      data-server="${esc(item._server || "")}">
+      data-server="${esc(item._server || "")}"
+      data-played="${ud.Played ? "1" : ""}"
+      data-series="${esc(item.SeriesId || "")}"
+      data-fav="${ud.IsFavorite ? "1" : ""}">
     <div class="poster">${url
       ? `<img loading="lazy" src="${esc(url)}" alt="">`
       : `<div class="noimg">${esc(item.Name || "")}</div>`}${progress}${badge}
@@ -1980,6 +2098,138 @@ async function playCard(id, type) {
     else { toast("没有下一集，进详情页看看"); openItem(id, type); }
   } catch (e) { toast(e.message); }
 }
+
+let ctxCard = null;
+function hideCtxMenu() { $("ctxMenu").classList.add("hidden"); }
+document.addEventListener("contextmenu", e => {
+  // No browser menu on the page (inputs keep theirs for paste);
+  // posters get ours.
+  if (e.target.closest &&
+      e.target.closest("input, textarea, select")) return;
+  e.preventDefault();
+  const card = e.target.closest ? e.target.closest(".card") : null;
+  if (!card) { hideCtxMenu(); return; }
+  ctxCard = card;
+  $("ctxPlayed").textContent =
+    card.dataset.played ? "标记为未看" : "标记为已看";
+  $("ctxFav").textContent = card.dataset.type === "Episode"
+    ? (card.dataset.fav ? "取消收藏整部剧" : "收藏整部剧")
+    : (card.dataset.fav ? "取消收藏" : "收藏");
+  if (card.dataset.type === "Episode" && card.dataset.series &&
+      (!card.dataset.server || card.dataset.server === state.server)) {
+    api("item?id=" + encodeURIComponent(card.dataset.series))
+      .then(data => {
+        card.dataset.fav =
+          (data.item.UserData || {}).IsFavorite ? "1" : "";
+        if (ctxCard === card)
+          $("ctxFav").textContent =
+            card.dataset.fav ? "取消收藏整部剧" : "收藏整部剧";
+      }).catch(() => {});
+  }
+  const menu = $("ctxMenu");
+  menu.classList.remove("hidden");
+  menu.style.left = Math.min(e.clientX,
+    innerWidth - menu.offsetWidth - 8) + "px";
+  menu.style.top = Math.min(e.clientY,
+    innerHeight - menu.offsetHeight - 8) + "px";
+});
+document.addEventListener("click", e => {
+  if (!e.target.closest || !e.target.closest("#ctxMenu"))
+    hideCtxMenu();
+});
+addEventListener("scroll", hideCtxMenu, true);
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") hideCtxMenu();
+});
+$("ctxPlay").addEventListener("click", async () => {
+  hideCtxMenu();
+  if (ctxCard && await ensureServer(ctxCard.dataset.server))
+    playCard(ctxCard.dataset.id, ctxCard.dataset.type);
+});
+$("ctxPlayed").addEventListener("click", async () => {
+  hideCtxMenu();
+  if (!ctxCard || !await ensureServer(ctxCard.dataset.server)) return;
+  const played = !ctxCard.dataset.played;
+  try {
+    await api("mark_played", {method: "POST", body: {
+      item_id: ctxCard.dataset.id, played}});
+    ctxCard.dataset.played = played ? "1" : "";
+    toast(played ? "已标记为已看" : "已标记为未看");
+  } catch (e) { toast(e.message); }
+});
+$("ctxFav").addEventListener("click", async () => {
+  hideCtxMenu();
+  if (!ctxCard || !await ensureServer(ctxCard.dataset.server)) return;
+  const favorite = !ctxCard.dataset.fav;
+  // Episodes favorite their whole series, never the episode.
+  const targetId = ctxCard.dataset.type === "Episode" &&
+    ctxCard.dataset.series ? ctxCard.dataset.series
+    : ctxCard.dataset.id;
+  try {
+    await api("mark_favorite", {method: "POST", body: {
+      item_id: targetId, favorite}});
+    ctxCard.dataset.fav = favorite ? "1" : "";
+    toast(favorite ? "已收藏" : "已取消收藏");
+  } catch (e) { toast(e.message); }
+});
+
+function showBrowse() {
+  for (const id of ["loginPanel", "editPanel", "sortPanel",
+                    "aggregatePanel"])
+    $(id).classList.add("hidden");
+  $("browse").classList.remove("hidden");
+  currentDetailId = null;
+}
+async function renderFavorites() {
+  showBrowse();
+  const seq = ++renderSeq;
+  $("content").innerHTML =
+    `<div class="row-title">我的收藏</div><p class="muted">正在加载…</p>`;
+  const data = await api("favorites");
+  if (seq !== renderSeq) return;
+  $("content").innerHTML =
+    `<div class="row-title">我的收藏${data.total > data.items.length
+      ? `<span class="muted" style="font-size:12px"> 显示 ${
+        data.items.length} / 共 ${data.total} 个</span>` : ""}</div>` +
+    (data.items.length
+      ? `<div class="grid">${data.items.map(cardHtml).join("")}</div>`
+      : `<p class="muted">还没有收藏，在海报上右键收藏</p>`);
+  bindCards($("content"));
+  window.scrollTo(0, 0);
+}
+async function renderAggregateFavorites() {
+  showBrowse();
+  const seq = ++renderSeq;
+  $("content").innerHTML =
+    `<div class="row-title">聚合收藏</div><p class="muted">正在加载…</p>`;
+  const data = await api("aggregate_favorites");
+  if (seq !== renderSeq) return;
+  let html = `<div class="row-title">聚合收藏</div>`;
+  for (const group of data.groups) {
+    html += `<div class="row-title" style="font-size:15px">${
+      esc(group.name)}<span class="muted" style="font-size:12px">
+      ${group.error ? "" : " · " + (group.total > group.items.length
+        ? "显示 " + group.items.length + " / 共 " + group.total + " 个收藏"
+        : group.items.length + " 个收藏")}</span></div>`;
+    if (group.error)
+      html += `<p class="muted">加载失败：${esc(group.error)}</p>`;
+    else if (!group.items.length)
+      html += `<p class="muted">没有收藏</p>`;
+    else
+      html += `<div class="grid">${group.items.map(cardHtml).join("")}</div>`;
+  }
+  $("content").innerHTML = html;
+  bindCards($("content"));
+  window.scrollTo(0, 0);
+}
+$("favBtn").addEventListener("click", () => {
+  pushHistory({kind: "favorites"});
+  renderFavorites().catch(e => toast(e.message));
+});
+$("aggFavBtn").addEventListener("click", () => {
+  pushHistory({kind: "aggregate-favorites"});
+  renderAggregateFavorites().catch(e => toast(e.message));
+});
 
 async function play(itemId, mediaSourceId, startTicks,
                     audioIndex, subtitleIndex) {
@@ -2038,7 +2288,10 @@ function renderDetail(item, defaults = {}) {
     ? Math.floor(ud.PlaybackPositionTicks / 600000000) : 0;
   const isSeries = item.Type === "Series";
   const markBtn = `<button id="markPlayedBtn">${
-    ud.Played ? "标记为未看" : "标记为已看"}</button>`;
+    ud.Played ? "标记为未看" : "标记为已看"}</button>
+    <button id="favDetailBtn">${
+    item.Type === "Episode" ? "收藏整部剧"
+    : ud.IsFavorite ? "取消收藏" : "收藏"}</button>`;
   const playButtons = isSeries ? markBtn :
     `<button class="primary" id="playBtn">${resumeMin
         ? "继续播放（" + resumeMin + " 分钟处）" : "播放"}</button>
@@ -2135,6 +2388,35 @@ function renderDetail(item, defaults = {}) {
       } catch (e) { toast(e.message); }
       btn.disabled = false;
     });
+  if ($("favDetailBtn")) {
+    const btn = $("favDetailBtn");
+    const isEpisode = item.Type === "Episode" && item.SeriesId;
+    const favId = isEpisode ? item.SeriesId : item.Id;
+    let favState = !!ud.IsFavorite;
+    const favLabel = () => btn.textContent = isEpisode
+      ? (favState ? "取消收藏整部剧" : "收藏整部剧")
+      : (favState ? "取消收藏" : "收藏");
+    if (isEpisode) {
+      // Episode UserData says nothing about the series: read the
+      // series item (meta-cached) for its favorite state.
+      api("item?id=" + encodeURIComponent(favId)).then(data => {
+        favState = !!(data.item.UserData || {}).IsFavorite;
+        favLabel();
+      }).catch(() => {});
+    }
+    btn.addEventListener("click", async () => {
+      const target = !favState;
+      btn.disabled = true;
+      try {
+        await api("mark_favorite", {method: "POST",
+          body: {item_id: favId, favorite: target}});
+        favState = target;
+        favLabel();
+        toast(target ? "已收藏" : "已取消收藏");
+      } catch (e) { toast(e.message); }
+      btn.disabled = false;
+    });
+  }
   // Series detail and episode detail both carry season/episode lists.
   const seriesId = isSeries ? item.Id : item.SeriesId;
   if (seriesId)
@@ -2294,7 +2576,7 @@ function renderState() {
     $("aggregatePanel").classList.add("hidden");
   }
   for (const id of ["serverSelect", "settingsBtn", "aggregateInput",
-                    "searchInput"])
+                    "searchInput", "favBtn", "aggFavBtn"])
     $(id).classList.toggle("hidden", !loggedIn);
   if (!loggedIn) $("settingsMenu").classList.add("hidden");
   $("sortServersBtn").disabled =
@@ -2335,6 +2617,15 @@ window.addEventListener("popstate", async e => {
     // Aggregate results span servers; Back from a detail page on
     // a switched-to server must land here, not on home.
     renderAggregate(nav.term).catch(err => toast(err.message));
+    return;
+  }
+  if (nav.kind === "aggregate-favorites") {
+    renderAggregateFavorites().catch(err => toast(err.message));
+    return;
+  }
+  if (nav.kind === "favorites" &&
+      (!nav.server || nav.server === state.server)) {
+    renderFavorites().catch(err => toast(err.message));
     return;
   }
   if (nav.server && nav.server !== state.server) {
