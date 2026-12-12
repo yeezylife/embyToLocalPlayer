@@ -222,12 +222,40 @@ class SessionStore:
             can_login = bool(entry.get('token') or (
                 entry.get('username') and 'password' in entry))
             return {'logged_in': bool(active and can_login),
+                    'aggregate_servers': self._aggregate_locked(),
                     'server': active,
                     'name': self._display_name(active, entry)
                     if active else '',
                     'custom_name': entry.get('custom_name', ''),
                     'username': entry.get('username', ''),
                     'servers': servers}
+
+    def _aggregate_locked(self):
+        # Unset means every saved server participates; once the
+        # user picks, only the picked ones do (new servers added
+        # later stay out until picked).
+        picked = self._data.get('aggregate_servers')
+        servers = list(self._data['servers'])
+        if not isinstance(picked, list):
+            return servers
+        return [url for url in servers if url in picked]
+
+    def aggregate_servers(self):
+        with self._lock:
+            return self._aggregate_locked()
+
+    def set_aggregate_servers(self, picked):
+        if not isinstance(picked, list) or not all(
+                isinstance(url, str) for url in picked):
+            raise LocalBrowserError('聚合搜索选择不对')
+        with self._lock:
+            unknown = [url for url in picked
+                       if url not in self._data['servers']]
+            if unknown:
+                raise LocalBrowserError('聚合搜索选择不对')
+            self._data['aggregate_servers'] = [
+                url for url in self._data['servers'] if url in picked]
+            self._save_locked()
 
     def rename(self, server, name):
         if name is not None and not isinstance(name, str):
@@ -275,6 +303,11 @@ class SessionStore:
                 for url, existing in self._data['servers'].items()}
             if self._data.get('active') == old_server:
                 self._data['active'] = new_server
+            picked = self._data.get('aggregate_servers')
+            if isinstance(picked, list):
+                self._data['aggregate_servers'] = [
+                    new_server if url == old_server else url
+                    for url in picked]
             self._save_locked()
 
     def reorder(self, order):
@@ -292,6 +325,10 @@ class SessionStore:
         with self._lock:
             server = server or self._data.get('active')
             self._data['servers'].pop(server, None)
+            picked = self._data.get('aggregate_servers')
+            if isinstance(picked, list):
+                self._data['aggregate_servers'] = [
+                    url for url in picked if url != server]
             if self._data.get('active') == server:
                 self._data['active'] = next(iter(self._data['servers']), None)
             self._save_locked()
@@ -422,8 +459,10 @@ class EmbyClient:
             raise LocalBrowserError('尚未登录', 401)
         return server, entry
 
-    def _get(self, path, params=None, timeout=15):
-        server, entry = self._session()
+    def _get(self, path, params=None, timeout=15, server=None,
+             entry=None):
+        if server is None:
+            server, entry = self._session()
         if not entry.get('token'):
             entry = self._relogin(server, entry)
         try:
@@ -641,11 +680,13 @@ class EmbyClient:
         return min(caps[tier], self.api_cache_days) * 86400
 
     def _cached_get(self, kind, tier, path, params=None, timeout=15,
-                    force=False):
-        server, entry = self._session()
+                    force=False, server=None, entry=None):
+        if server is None:
+            server, entry = self._session()
         ttl = self._tier_ttl(tier)
         if not ttl:
-            return self._get(path, params=params, timeout=timeout)
+            return self._get(path, params=params, timeout=timeout,
+                             server=server, entry=entry)
         self._prune_cache_once()
         cache_file = self._api_cache_file(server, entry, kind, path, params)
         stale = None
@@ -660,7 +701,8 @@ class EmbyClient:
         except Exception:
             pass
         try:
-            data = self._get(path, params=params, timeout=timeout)
+            data = self._get(path, params=params, timeout=timeout,
+                             server=server, entry=entry)
         except LocalBrowserError as e:
             if stale is not None and e.status == 502:
                 logger.info(f'local browser serving stale cache: {kind}')
@@ -845,6 +887,62 @@ class EmbyClient:
                 'total': data.get('TotalRecordCount') if isinstance(data, dict)
                 else None}
 
+    def aggregate_search(self, term):
+        """Search every picked server; one failing server shows
+        its error in its group instead of sinking the rest."""
+        term = str(term or '').strip()[:200]
+        if not term:
+            raise LocalBrowserError('请输入搜索词')
+        picked = self.store.aggregate_servers()
+        if not picked:
+            raise LocalBrowserError(
+                '还没有选择参与聚合搜索的服务器，在设置里勾选')
+        def search_one(server):
+            entry = self.store.entry(server)
+            name = self.store._display_name(server, entry or {})
+            if not entry or not entry.get('user_id'):
+                return {'server': server, 'name': name, 'items': [],
+                        'error': '该服务器尚未登录'}
+            params = {
+                'Recursive': 'true', 'StartIndex': 0, 'Limit': 60,
+                'Fields': _ITEM_FIELDS,
+                'SortBy': 'SortName', 'SortOrder': 'Ascending',
+                'EnableImageTypes': 'Primary,Backdrop,Thumb',
+                'SearchTerm': term.encode(
+                    'utf-8', 'replace').decode('utf-8'),
+                'IncludeItemTypes': 'Movie,Series,Episode,Video',
+            }
+            try:
+                data = self._cached_get(
+                    'search', 'list',
+                    f"Users/{entry['user_id']}/Items", params=params,
+                    server=server, entry=entry)
+            except LocalBrowserError as e:
+                return {'server': server, 'name': name, 'items': [],
+                        'error': str(e)}
+            except Exception as e:  # one bad server, not all
+                logger.info(f'aggregate search failed for {server}: '
+                            f'{type(e).__name__}: {e}')
+                return {'server': server, 'name': name, 'items': [],
+                        'error': '搜索失败，看本地日志'}
+            items = []
+            for item in _items(data):
+                if isinstance(item, dict):
+                    item = dict(item, _server=server,
+                                _server_name=name)
+                    items.append(item)
+            return {'server': server, 'name': name, 'items': items,
+                    'total': data.get('TotalRecordCount')
+                    if isinstance(data, dict) else len(items)}
+        if len(picked) == 1:
+            groups = [search_one(picked[0])]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(
+                    max_workers=min(4, len(picked))) as pool:
+                groups = list(pool.map(search_one, picked))
+        return {'term': term, 'groups': groups}
+
     def item(self, item_id):
         server, entry = self._session()
         data = self._cached_get(
@@ -1017,8 +1115,14 @@ class EmbyClient:
             raise LocalBrowserError('图片过大', 502)
         return payload, content_type
 
-    def image(self, item_id, image_type='Primary', tag=None, width=400):
-        server, entry = self._session()
+    def image(self, item_id, image_type='Primary', tag=None, width=400,
+              server=None):
+        if server:
+            entry = self.store.entry(server)
+            if not entry:
+                raise LocalBrowserError('该服务器尚未登录', 404)
+        else:
+            server, entry = self._session()
         item_id = _valid_id(item_id)
         if image_type not in _IMAGE_TYPES:
             raise LocalBrowserError('图片类型不对')
@@ -1378,7 +1482,8 @@ def handle_local_request(handler, method, play_callback, client=None):
                 raise LocalBrowserError('method not allowed', 405)
             payload, content_type = client.image(
                 query.get('item'), query.get('type', 'Primary'),
-                query.get('tag'), query.get('w', 400))
+                query.get('tag'), query.get('w', 400),
+                server=query.get('server'))
             _send(handler, 200, payload, content_type,
                   [('Cache-Control', 'private, max-age=86400')])
             return True
@@ -1411,6 +1516,8 @@ def handle_local_request(handler, method, play_callback, client=None):
                 'episodes': lambda: client.episodes(
                     query.get('series_id'), query.get('season_id')),
                 'nextup': lambda: client.next_up(query.get('series_id')),
+                'aggregate_search': lambda: client.aggregate_search(
+                    query.get('term')),
             }
             if action not in routes:
                 raise LocalBrowserError('not found', 404)
@@ -1456,6 +1563,9 @@ def handle_local_request(handler, method, play_callback, client=None):
                 client.store.rename(
                     body.get('server') or client.store.active()[0],
                     body.get('name'))
+                result = _state_with_cache(client)
+            elif action == 'aggregate_select':
+                client.store.set_aggregate_servers(body.get('servers'))
                 result = _state_with_cache(client)
             elif action == 'mark_played':
                 result = client.mark_played(body.get('item_id'),
@@ -1567,11 +1677,17 @@ PAGE_HTML = r'''
   }
   @media (max-width:720px) {
     header { grid-template-columns:1fr; }
+    .header-left { flex-wrap:wrap; }
+    .header-left input { flex:1; min-width:0; }
     .header-search { justify-self:stretch; }
     .header-search input { flex:1; min-width:0; }
   }
   .card .noimg { display:flex; align-items:center; justify-content:center;
     height:100%; color:var(--muted); padding:8px; text-align:center; }
+  .server-badge { position:absolute; top:6px; left:6px; z-index:2;
+    background:rgba(20,22,26,.78); color:#fff; font-size:11px;
+    padding:2px 7px; border-radius:20px; max-width:calc(100% - 12px);
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .card .name { margin-top:6px; font-size:14px; line-height:1.35;
     display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
     overflow:hidden; }
@@ -1626,6 +1742,7 @@ PAGE_HTML = r'''
     <div id="settingsMenu" class="hidden">
       <button id="editServerBtn">编辑当前服务器</button>
       <button id="sortServersBtn">服务器排序</button>
+      <button id="aggregateSelectBtn">聚合搜索选择</button>
       <button id="addServerBtn">添加服务器</button>
       <button id="removeServerBtn">删除当前服务器</button>
       <button id="refreshBtn"
@@ -1633,6 +1750,10 @@ PAGE_HTML = r'''
       <button id="clearCacheBtn"
         title="清掉当前服务器的全部缓存，包括图片">清除缓存</button>
     </div>
+    <input id="aggregateInput" class="hidden" size="16"
+      placeholder="聚合搜索"
+      title="在勾选的服务器里一起搜索（设置里选服务器）">
+    <button id="aggregateBtn" class="hidden">聚合搜索</button>
   </div>
   <div class="header-search">
     <input id="searchInput" class="hidden" placeholder="搜索片名" size="30">
@@ -1683,6 +1804,14 @@ PAGE_HTML = r'''
     <div id="sortList"></div>
     <button id="sortSaveBtn" class="primary">保存</button>
     <button id="sortCancelBtn">取消，返回选片</button>
+  </section>
+  <section id="aggregatePanel" class="panel hidden">
+    <h2>聚合搜索选择</h2>
+    <p class="muted" style="font-size:13px">勾选参与聚合搜索的服务器，
+      页眉的聚合搜索框会同时搜这些服务器。</p>
+    <div id="aggregateList"></div>
+    <button id="aggregateSaveBtn" class="primary">保存</button>
+    <button id="aggregateCancelBtn">取消，返回选片</button>
   </section>
   <section id="browse" class="hidden">
     <div class="tabs" id="viewTabs"></div>
@@ -1740,8 +1869,11 @@ function imgUrl(item, type = "Primary", w = 400) {
   if (!tag && type === "Backdrop")
     tag = item.BackdropImageTags && item.BackdropImageTags[0];
   if (!tag) return null;
-  return "/local/img?item=" + encodeURIComponent(item.Id) +
+  let url = "/local/img?item=" + encodeURIComponent(item.Id) +
          "&type=" + type + "&tag=" + encodeURIComponent(tag) + "&w=" + w;
+  if (item._server && (!state || item._server !== state.server))
+    url += "&server=" + encodeURIComponent(item._server);
+  return url;
 }
 
 function subText(item) {
@@ -1766,10 +1898,13 @@ function cardHtml(item) {
     const pct = Math.min(100, ud.PlaybackPositionTicks / item.RunTimeTicks * 100);
     progress = `<div class="progress"><div style="width:${pct}%"></div></div>`;
   }
-  return `<div class="card" data-id="${esc(item.Id)}" data-type="${esc(item.Type)}">
+  const badge = item._server_name
+    ? `<div class="server-badge">${esc(item._server_name)}</div>` : "";
+  return `<div class="card" data-id="${esc(item.Id)}" data-type="${esc(item.Type)}"
+      data-server="${esc(item._server || "")}">
     <div class="poster">${url
       ? `<img loading="lazy" src="${esc(url)}" alt="">`
-      : `<div class="noimg">${esc(item.Name || "")}</div>`}${progress}
+      : `<div class="noimg">${esc(item.Name || "")}</div>`}${progress}${badge}
       <button class="play-overlay" title="直接播放"
         aria-label="直接播放"></button></div>
     <div class="name">${esc(item.Name || "")}</div>
@@ -1782,14 +1917,30 @@ function bindCards(root) {
     el._bound = true;
     // Poster (outside the button) opens the detail page; the
     // centred play button plays straight away, like Emby.
-    el.addEventListener("click",
-      () => openItem(el.dataset.id, el.dataset.type));
+    el.addEventListener("click", async () => {
+      if (await ensureServer(el.dataset.server))
+        openItem(el.dataset.id, el.dataset.type);
+    });
     const btn = el.querySelector(".play-overlay");
-    if (btn) btn.addEventListener("click", e => {
+    if (btn) btn.addEventListener("click", async e => {
       e.stopPropagation();
-      playCard(el.dataset.id, el.dataset.type);
+      if (await ensureServer(el.dataset.server))
+        playCard(el.dataset.id, el.dataset.type);
     });
   });
+}
+
+async function ensureServer(server) {
+  // Aggregate results may belong to another server: detail/play
+  // APIs act on the active server, so switch first (the header
+  // selector follows).  Returns false when the switch failed.
+  if (!server || (state && server === state.server)) return true;
+  try {
+    state = await api("switch", {method: "POST", body: {server}});
+    renderState();
+    await refreshTabs();
+    return true;
+  } catch (e) { toast(e.message); return false; }
 }
 
 async function playCard(id, type) {
@@ -2103,9 +2254,10 @@ function renderState() {
   if (loggedIn) {
     $("editPanel").classList.add("hidden");
     $("sortPanel").classList.add("hidden");
+    $("aggregatePanel").classList.add("hidden");
   }
-  for (const id of ["serverSelect", "settingsBtn",
-                    "searchInput", "searchBtn"])
+  for (const id of ["serverSelect", "settingsBtn", "aggregateInput",
+                    "aggregateBtn", "searchInput", "searchBtn"])
     $(id).classList.toggle("hidden", !loggedIn);
   if (!loggedIn) $("settingsMenu").classList.add("hidden");
   $("sortServersBtn").disabled =
@@ -2137,9 +2289,20 @@ async function switchServer(server) {
 window.addEventListener("popstate", async e => {
   const nav = e.state || {kind: "home"};
   if (!state || !state.logged_in) return;
+  if (nav.kind === "aggregate-select") {
+    showAggregatePanel(); return;
+  }
+  if (nav.kind === "aggregate" && nav.term) {
+    // Aggregate results span servers; Back from a detail page on
+    // a switched-to server must land here, not on home.
+    $("aggregateInput").value = nav.term;
+    renderAggregate(nav.term).catch(err => toast(err.message));
+    return;
+  }
   if (nav.server && nav.server !== state.server) {
     $("editPanel").classList.add("hidden");
     $("sortPanel").classList.add("hidden");
+    $("aggregatePanel").classList.add("hidden");
     $("loginPanel").classList.add("hidden");
     $("browse").classList.remove("hidden");
     await showView(null, false);
@@ -2150,6 +2313,7 @@ window.addEventListener("popstate", async e => {
   if (nav.kind === "add") { showAddPanel(); return; }
   $("editPanel").classList.add("hidden");
   $("sortPanel").classList.add("hidden");
+    $("aggregatePanel").classList.add("hidden");
   $("loginPanel").classList.add("hidden");
   $("browse").classList.remove("hidden");
   try {
@@ -2231,6 +2395,7 @@ function showEditPanel() {
   $("browse").classList.add("hidden");
   $("loginPanel").classList.add("hidden");
   $("sortPanel").classList.add("hidden");
+    $("aggregatePanel").classList.add("hidden");
   $("editPanel").classList.remove("hidden");
 }
 $("editServerBtn").addEventListener("click", () => {
@@ -2263,6 +2428,7 @@ function showAddPanel() {
   $("browse").classList.add("hidden");
   $("editPanel").classList.add("hidden");
   $("sortPanel").classList.add("hidden");
+    $("aggregatePanel").classList.add("hidden");
   $("loginPanel").classList.remove("hidden");
   $("cancelAddBtn").classList.remove("hidden");
 }
@@ -2320,7 +2486,8 @@ $("sortServersBtn").addEventListener("click", () => {
 });
 $("sortCancelBtn").addEventListener("click", () => {
   if (history.state && history.state.kind === "sort") history.back();
-  else { $("sortPanel").classList.add("hidden"); renderState(); }
+  else { $("sortPanel").classList.add("hidden");
+    $("aggregatePanel").classList.add("hidden"); renderState(); }
 });
 $("sortSaveBtn").addEventListener("click", async () => {
   try {
@@ -2331,6 +2498,7 @@ $("sortSaveBtn").addEventListener("click", async () => {
     if (history.state && history.state.kind === "sort") history.back();
     else {
       $("sortPanel").classList.add("hidden");
+    $("aggregatePanel").classList.add("hidden");
       await showView(currentView, false);
     }
   } catch (e) {
@@ -2341,6 +2509,96 @@ $("sortSaveBtn").addEventListener("click", async () => {
     } catch (err) { toast(e.message); }
   }
 });
+function showAggregatePanel() {
+  const picked = new Set(state.aggregate_servers || []);
+  $("aggregateList").innerHTML = (state.servers || []).map(sv => `
+    <label style="display:flex;gap:8px;align-items:center;padding:6px 0">
+      <input type="checkbox" data-server="${esc(sv.server)}"
+        ${picked.has(sv.server) ? "checked" : ""}>
+      <span style="flex:1">${esc(sv.name)}<br>
+        <span class="muted" style="font-size:12px">${esc(sv.server)}</span>
+      </span></label>`).join("");
+  $("browse").classList.add("hidden");
+  $("loginPanel").classList.add("hidden");
+  $("editPanel").classList.add("hidden");
+  $("sortPanel").classList.add("hidden");
+  $("aggregatePanel").classList.remove("hidden");
+}
+$("aggregateSelectBtn").addEventListener("click", () => {
+  pushHistory({kind: "aggregate-select"});
+  showAggregatePanel();
+});
+$("aggregateCancelBtn").addEventListener("click", () => {
+  if (history.state && history.state.kind === "aggregate-select")
+    history.back();
+  else { $("aggregatePanel").classList.add("hidden"); renderState(); }
+});
+$("aggregateSaveBtn").addEventListener("click", async () => {
+  const picked = [...$("aggregateList")
+    .querySelectorAll("input[type=checkbox]:checked")]
+    .map(el => el.dataset.server);
+  try {
+    state = await api("aggregate_select",
+      {method: "POST", body: {servers: picked}});
+    renderState();
+    toast(picked.length
+      ? `已保存，聚合搜索将搜 ${picked.length} 台服务器`
+      : "已保存，未勾选任何服务器");
+    if (history.state && history.state.kind === "aggregate-select")
+      history.back();
+    else {
+      $("aggregatePanel").classList.add("hidden");
+      await showView(currentView, false);
+    }
+  } catch (e) { toast(e.message); }
+});
+async function renderAggregate(term) {
+  $("editPanel").classList.add("hidden");
+  $("sortPanel").classList.add("hidden");
+  $("aggregatePanel").classList.add("hidden");
+  $("loginPanel").classList.add("hidden");
+  $("browse").classList.remove("hidden");
+  currentDetailId = null;
+  const seq = ++renderSeq;
+  $("content").innerHTML =
+    `<div class="row-title">聚合搜索：${esc(term)}</div>
+     <p class="muted">正在搜索…</p>`;
+  const data = await api(
+    "aggregate_search?term=" + encodeURIComponent(term));
+  if (seq !== renderSeq) return;
+  let html = `<div class="row-title">聚合搜索：${esc(term)}</div>`;
+  for (const group of data.groups) {
+    html += `<div class="row-title" style="font-size:15px">${
+      esc(group.name)}<span class="muted" style="font-size:12px">
+      ${group.error ? "" : " · " + (group.total > group.items.length
+        ? "显示 " + group.items.length + " / 共 " + group.total + " 个结果"
+        : group.items.length + " 个结果")}</span></div>`;
+    if (group.error)
+      html += `<p class="muted">搜索失败：${esc(group.error)}</p>`;
+    else if (!group.items.length)
+      html += `<p class="muted">没有结果</p>`;
+    else
+      html += `<div class="grid">${group.items.map(cardHtml).join("")}</div>`;
+  }
+  $("content").innerHTML = html;
+  bindCards($("content"));
+  window.scrollTo(0, 0);
+}
+async function doAggregateSearch() {
+  const term = $("aggregateInput").value.trim();
+  if (!term) return;
+  if (!(state.aggregate_servers || []).length) {
+    toast("还没有勾选参与聚合搜索的服务器，在设置里选");
+    pushHistory({kind: "aggregate-select"});
+    showAggregatePanel();
+    return;
+  }
+  pushHistory({kind: "aggregate", term});
+  try { await renderAggregate(term); } catch (e) { toast(e.message); }
+}
+$("aggregateBtn").addEventListener("click", doAggregateSearch);
+$("aggregateInput").addEventListener("keydown",
+  e => { if (e.key === "Enter") doAggregateSearch(); });
 $("addServerBtn").addEventListener("click", () => {
   pushHistory({kind: "add"});
   showAddPanel();

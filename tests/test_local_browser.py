@@ -65,6 +65,13 @@ class FakeTransport:
                     'PlaySessionId': 'ps1'}
         if '/Episodes' in url:
             return {'Items': [{'Id': 'ep1'}, {'Id': 'ep2'}]}
+        if (params or {}).get('SearchTerm'):
+            if 'bad.example' in url:
+                raise http_error(500)
+            host = url.split('/')[2]
+            return {'Items': [{'Id': f'item-{host}', 'Name': 'Found',
+                               'Type': 'Movie'}],
+                    'TotalRecordCount': 1}
         if '/Views' in url:
             return {'Items': [{'Id': 'lib1', 'Name': 'Movies'}]}
         if '/Items/' in url:
@@ -1051,3 +1058,61 @@ class WireIdentityHardeningTest(unittest.TestCase):
         self.assertNotIn(',Version=0', headers['X-Emby-authorization'])
         self.assertNotIn('\r', headers['X-Emby-Token'])
         self.assertNotIn('\n', headers['X-Emby-Token'])
+
+
+class AggregateSearchTest(LocalBrowserTestBase):
+    def login_two(self):
+        self.login('https://one.example.com:8096')
+        self.login('https://two.example.com:8096')
+
+    def test_default_all_servers_participate(self):
+        self.login_two()
+        self.assertEqual(
+            self.store.public_state()['aggregate_servers'],
+            ['https://one.example.com:8096',
+             'https://two.example.com:8096'])
+        result = self.client.aggregate_search('found')
+        self.assertEqual(len(result['groups']), 2)
+        for group in result['groups']:
+            self.assertEqual(len(group['items']), 1)
+            self.assertEqual(group['items'][0]['_server'],
+                             group['server'])
+            self.assertTrue(group['items'][0]['_server_name'])
+
+    def test_selection_limits_search_and_persists(self):
+        self.login_two()
+        self.store.set_aggregate_servers(
+            ['https://one.example.com:8096'])
+        result = self.client.aggregate_search('found')
+        self.assertEqual([g['server'] for g in result['groups']],
+                         ['https://one.example.com:8096'])
+        # Reload from disk: selection survives.
+        store2 = lb.SessionStore(path=self.store.path)
+        self.assertEqual(store2.aggregate_servers(),
+                         ['https://one.example.com:8096'])
+        with self.assertRaises(lb.LocalBrowserError):
+            self.store.set_aggregate_servers(['https://nope.example'])
+        self.store.set_aggregate_servers([])
+        with self.assertRaises(lb.LocalBrowserError):
+            self.client.aggregate_search('found')
+
+    def test_one_server_failure_does_not_sink_others(self):
+        self.login('https://one.example.com:8096')
+        self.login('https://bad.example.com:8096')
+        result = self.client.aggregate_search('found')
+        by_server = {g['server']: g for g in result['groups']}
+        self.assertEqual(
+            len(by_server['https://one.example.com:8096']['items']), 1)
+        self.assertIn('error',
+                      by_server['https://bad.example.com:8096'])
+
+    def test_image_from_non_active_server(self):
+        self.login_two()  # active = two
+        payload, _ = self.client.image(
+            'item-x', server='https://one.example.com:8096')
+        self.assertEqual(payload, self.transport.image_payload)
+        self.assertTrue(any('one.example.com' in c['url']
+                            for c in self.transport.urls('/Images/')))
+        with self.assertRaises(lb.LocalBrowserError):
+            self.client.image('item-x',
+                              server='https://nope.example.com')
