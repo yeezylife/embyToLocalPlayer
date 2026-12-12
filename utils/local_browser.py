@@ -1704,6 +1704,16 @@ PAGE_HTML = r'''
   .panel label { display:block; margin:12px 0 4px; color:var(--muted);
     font-size:13px; }
   .panel input { width:100%; }
+  .panel input[type="checkbox"] { width:auto; flex:none; }
+  #aggregatePanel { max-width:560px; }
+  .agg-row { display:flex; gap:10px; align-items:center;
+    padding:8px 0; margin:0; cursor:pointer; color:var(--text);
+    font-size:14px; }
+  /* Same width:100% panel rule would stretch the sort rows'
+     up/down buttons across the row. */
+  #sortList button { width:auto; margin-top:0; flex:none; }
+  .agg-row .agg-name { flex:1; min-width:0; overflow:hidden;
+    text-overflow:ellipsis; white-space:nowrap; }
   .panel button { width:100%; margin-top:18px; padding:9px; }
   .saved { margin-top:18px; border-top:1px solid var(--line); padding-top:12px; }
   .saved div { display:flex; justify-content:space-between; align-items:center;
@@ -2512,10 +2522,10 @@ $("sortSaveBtn").addEventListener("click", async () => {
 function showAggregatePanel() {
   const picked = new Set(state.aggregate_servers || []);
   $("aggregateList").innerHTML = (state.servers || []).map(sv => `
-    <label style="display:flex;gap:8px;align-items:center;padding:6px 0">
+    <label class="agg-row">
       <input type="checkbox" data-server="${esc(sv.server)}"
         ${picked.has(sv.server) ? "checked" : ""}>
-      <span style="flex:1">${esc(sv.name)}<br>
+      <span class="agg-name">${esc(sv.name)}<br>
         <span class="muted" style="font-size:12px">${esc(sv.server)}</span>
       </span></label>`).join("");
   $("browse").classList.add("hidden");
